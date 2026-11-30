@@ -2464,6 +2464,11 @@
 "Off scheduled tasks group" = "关闭";
 "Completed scheduled tasks group" = "已完成";
 "%lld scheduled tasks" = "%lld 个定时任务";
+"%lld runs" = "运行 %lld 次";
+"Opens the latest run" = "打开最近一次运行";
+"Show earlier runs" = "显示更早的运行";
+"Hide earlier runs" = "隐藏更早的运行";
+"Run of %@" = "%@ 的运行";
 "%@ options" = "%@ 选项";
 "Delete All…" = "全部删除…";
 "Delete %lld completed scheduled tasks?" = "删除 %lld 个已完成的定时任务？";

@@ -2464,6 +2464,11 @@
 "Off scheduled tasks group" = "꺼짐";
 "Completed scheduled tasks group" = "완료";
 "%lld scheduled tasks" = "예약된 작업 %lld개";
+"%lld runs" = "%lld회 실행";
+"Opens the latest run" = "최근 실행을 엽니다";
+"Show earlier runs" = "이전 실행 보기";
+"Hide earlier runs" = "이전 실행 숨기기";
+"Run of %@" = "%@ 실행";
 "%@ options" = "%@ 옵션";
 "Delete All…" = "모두 삭제…";
 "Delete %lld completed scheduled tasks?" = "끝난 예약된 작업 %lld개를 삭제할까요?";

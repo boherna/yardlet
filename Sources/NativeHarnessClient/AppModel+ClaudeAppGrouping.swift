@@ -55,8 +55,8 @@ extension AppModel {
         }.value
         let parents = ScheduledRunGrouping.parents(runs: runs, sessions: store.sessions)
         if !parents.isEmpty { try? await store.setScheduledRunParents(parents) }
-        // The heads of the families, whose runs the sidebar keeps folded until the person opens them.
-        let heads = ScheduledRunGrouping.heads(runs: runs, sessions: store.sessions)
-        if heads != scheduleFamilyHeads { scheduleFamilyHeads = heads }
+        // The schedules with their runs, for the Scheduled tasks list, and the families' heads, folded until opened.
+        let schedules = ScheduledRunGrouping.schedules(runs: runs, sessions: store.sessions)
+        if schedules != claudeAppSchedules { claudeAppSchedules = schedules }
     }
 }

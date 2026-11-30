@@ -219,7 +219,12 @@ struct MainWindow: View {
     /// The tasks as the task list orders them: every task where it was while the pointer is over the
     /// list, and the shown task while the list is scrolled away from its top (`SidebarOrderHold`).
     private var listedSessions: [SessionRecord] {
-        sidebarOrderHold.listing(model.store.listedSessions)
+        let listed = sidebarOrderHold.listing(model.store.listedSessions)
+        // Hardened fork: the Claude app's scheduled runs are listed in Scheduled tasks, by project, not among the
+        // person's tasks; a pinned run stays pinned, and a search still finds them.
+        let runs = model.claudeAppSchedules.runTaskIDs
+        guard !runs.isEmpty, searchQuery == nil else { return listed }
+        return listed.filter { !runs.contains($0.id) || $0.isPinned }
     }
 
     /// Holds every row's place while the pointer is over the list, and the shown task's while the
@@ -2349,7 +2354,7 @@ struct MainWindow: View {
         .onDisappear { model.mailbox.setVisible(false, window: windowID) }
         // A new mail's notification was clicked: this window shows its thread.
         // Hardened fork: the Claude app's scheduled runs start folded under their latest run.
-        .onChange(of: model.scheduleFamilyHeads, initial: true) { _, heads in
+        .onChange(of: model.claudeAppSchedules.heads, initial: true) { _, heads in
             sidebarDisclosure.defaultCollapsedKeys = Set(heads.map(SidebarProjection.familyKey(for:)))
         }
         .onChange(of: model.mailReveal, initial: true) { _, thread in

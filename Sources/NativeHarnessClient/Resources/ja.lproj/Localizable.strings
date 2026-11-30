@@ -2464,6 +2464,11 @@
 "Off scheduled tasks group" = "オフ";
 "Completed scheduled tasks group" = "完了";
 "%lld scheduled tasks" = "%lld 件のスケジュールタスク";
+"%lld runs" = "%lld 回実行";
+"Opens the latest run" = "最新の実行を開きます";
+"Show earlier runs" = "以前の実行を表示";
+"Hide earlier runs" = "以前の実行を隠す";
+"Run of %@" = "%@ の実行";
 "%@ options" = "%@ のオプション";
 "Delete All…" = "すべて削除…";
 "Delete %lld completed scheduled tasks?" = "完了した %lld 件のスケジュールタスクを削除しますか？";
