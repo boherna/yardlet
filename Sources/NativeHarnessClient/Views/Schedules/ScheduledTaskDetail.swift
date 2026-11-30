@@ -342,6 +342,8 @@ struct ScheduledTaskDetail: View {
 struct ScheduledTaskEmptyDetail: View {
     @Environment(\.yardletInterfaceScale) private var interfaceScale
     let hasSchedules: Bool
+    /// Hardened fork: the list holds the Claude app's schedules, which the app runs; the pane says so.
+    var listsClaudeAppSchedules = false
     let actions: ScheduledTaskActions
 
     var body: some View {
@@ -356,6 +358,13 @@ struct ScheduledTaskEmptyDetail: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 420)
+            if listsClaudeAppSchedules {
+                Text(L10n.string("Schedules from the Claude app run there; each of their runs opens here as a task."))
+                    .font(.yardlet(.callout, scale: interfaceScale))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 420)
+            }
             HStack(spacing: 10) {
                 Button(L10n.string("New scheduled task"), action: actions.create)
                     .disabled(!actions.canEdit)

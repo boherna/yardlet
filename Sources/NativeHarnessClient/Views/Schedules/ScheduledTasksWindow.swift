@@ -14,6 +14,7 @@ struct ScheduledTasksSidebar: View {
             schedules: center.schedules,
             sessionJobs: model.scheduledSessionJobs,
             claudeAppGroups: claudeAppGroups(),
+            openedRunTaskID: state.openedRunTaskID,
             selection: state.selection,
             startingIDs: center.startingIDs,
             now: center.displayNow,
@@ -68,7 +69,9 @@ struct ScheduledTasksMain: View {
                     isStarting: center.startingIDs.contains(id), now: center.displayNow,
                     context: context, actions: actions)
             } else {
-                ScheduledTaskEmptyDetail(hasSchedules: !center.schedules.isEmpty, actions: actions)
+                ScheduledTaskEmptyDetail(
+                    hasSchedules: !center.schedules.isEmpty || !model.claudeAppSchedules.schedules.isEmpty,
+                    listsClaudeAppSchedules: !model.claudeAppSchedules.schedules.isEmpty, actions: actions)
             }
         }
         .sheet(item: $state.editor) { request in
@@ -170,11 +173,15 @@ struct ScheduledTasksMain: View {
 
 extension ScheduledTasksWindowState {
     /// The actions the window's schedule views take, against the model's center.
-    func actions(model: AppModel, newDraft: @escaping () -> ScheduleDraft, openTask: @escaping (UUID) -> Void)
+    func actions(model: AppModel, newDraft: @escaping () -> ScheduleDraft, openTask: @escaping (UUID) -> Void,
+                 openClaudeAppRun: @escaping (UUID) -> Void = { _ in })
         -> ScheduledTaskActions {
         let center = model.scheduledTasks
         return ScheduledTaskActions(
-            select: { [weak self] id in self?.selection = id },
+            select: { [weak self] id in
+                self?.selection = id
+                self?.openedRunTaskID = nil
+            },
             create: { [weak self] in self?.editor = EditorRequest(draft: newDraft(), existing: nil) },
             importFromApps: { [weak self] in
                 self?.importListing = nil
@@ -190,6 +197,7 @@ extension ScheduledTasksWindowState {
             deleteCompleted: { [weak self] in
                 self?.pendingDeleteCompleted = Set(center.sections.finished.map(\.id))
             },
-            openTask: openTask)
+            openTask: openTask,
+            openClaudeAppRun: openClaudeAppRun)
     }
 }

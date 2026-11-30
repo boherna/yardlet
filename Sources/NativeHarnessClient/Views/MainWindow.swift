@@ -633,6 +633,13 @@ struct MainWindow: View {
         schedulesWindow.actions(model: model, newDraft: newScheduleDraft, openTask: { id in
             closeStandIns()
             activateTask(id)
+        }, openClaudeAppRun: { id in
+            // Hardened fork: the run shows in the schedule detail's place and Scheduled tasks stays in the sidebar.
+            guard sessionRecord(id) != nil else { return }
+            archivedReading = nil
+            schedulesWindow.openedRunTaskID = id
+            model.splits.activate(.session(id))
+            focusCurrentContent()
         })
     }
 
@@ -800,7 +807,13 @@ struct MainWindow: View {
     /// list in the sidebar leaves the item shown until an archived task is chosen to read in its place.
     private var showsWindowTabBar: Bool {
         hasTabBar && sidebarSection == .tasks && !model.isRestoringIndex
-            && !(isShowingArchivedTasks && archivedReading != nil) && !schedulesWindow.isShowing
+            && !(isShowingArchivedTasks && archivedReading != nil) && !showsScheduleDetail
+    }
+
+    /// Hardened fork: Scheduled tasks stands in for the window's item, unless a Claude app run opened from its list
+    /// is shown there instead (`ScheduledTasksWindowState.openedRunTaskID`).
+    private var showsScheduleDetail: Bool {
+        schedulesWindow.isShowing && schedulesWindow.openedRunTaskID == nil
     }
 
     /// The window's top row, which the sidebar's top part and the window's buttons line up with.
@@ -1406,8 +1419,8 @@ struct MainWindow: View {
         if !hasPresentedModal, sidebarSection == .tasks, let layout = lists.layout {
             targets = TaskCommandTargets.make(
                 layout: sidebarActivity.map(\.layout) ?? layout,
-                selection: schedulesWindow.isShowing ? .home : model.splits.selection,
-                shownSession: schedulesWindow.isShowing ? nil : model.store.selectedSession,
+                selection: showsScheduleDetail ? .home : model.splits.selection,
+                shownSession: showsScheduleDetail ? nil : model.store.selectedSession,
                 sidebarSessions: sidebarSessions,
                 splits: model.splits.splits,
                 details: model.taskAttentionDetails,
@@ -1978,6 +1991,21 @@ struct MainWindow: View {
     /// notice line's limits, the usage band, the window's height, and Scheduled tasks and the calendar.
     private var newTaskHomeActivity: NewTaskHomeActivity {
         var activity = model.newTaskHomeActivity()
+        // Hardened fork: the Claude app's scheduled runs are Scheduled tasks' to list, not the home's projects; a run
+        // that is pinned, working or waiting on the person still shows.
+        let runs = model.claudeAppSchedules.runTaskIDs
+        if !runs.isEmpty {
+            let details = activity.details
+            func kept(_ session: SessionRecord) -> Bool {
+                !runs.contains(session.id) || session.isPinned || session.status == .running
+                    || details[session.id]?.pendingRequest != nil
+            }
+            activity.sessions = activity.sessions.filter(kept)
+            activity.chats = activity.chats.filter(kept)
+            activity.groups = activity.groups.map {
+                WorkspaceGroup(workspaceURL: $0.workspaceURL, sessions: $0.sessions.filter(kept), project: $0.project)
+            }
+        }
         activity.notices = {
             NewTaskHomeListsProjection.usageNotices(
                 choices: model.connections.menuBarUsageChoices(for: HarnessCatalog.builtIns.map(\.id)))
@@ -2051,7 +2079,7 @@ struct MainWindow: View {
 
     /// The split view the tab shows: its sidebar row's name and actions, for its window tab.
     private var titleBarSplitTitle: SplitViewTitleMenu? {
-        guard !schedulesWindow.isShowing, let split = model.splits.activeSplit else { return nil }
+        guard !showsScheduleDetail, let split = model.splits.activeSplit else { return nil }
         return SplitViewTitleMenu(
             title: splitName(split),
             isPinned: split.isPinned,
@@ -2065,7 +2093,7 @@ struct MainWindow: View {
     /// The task the View menu's rail key, Find and the palette's task commands act on: the shown task
     /// (the focused pane's in a split view), none while scheduled tasks are shown in its place.
     private var commandTaskID: UUID? {
-        schedulesWindow.isShowing || sidebarSection != .tasks ? nil : model.store.selectedSessionID
+        showsScheduleDetail || sidebarSection != .tasks ? nil : model.store.selectedSessionID
     }
 
     /// Task › Stop: the shown task's turn, as the composer's Stop and the palette's Stop stop it. Nil
@@ -2081,7 +2109,7 @@ struct MainWindow: View {
     private var panelOwnerID: UUID? {
         guard sidebarSection == .tasks else { return nil }
         if let commandTaskID { return commandTaskID }
-        return !schedulesWindow.isShowing && model.splits.selection == .home ? TaskWorkspaceStore.draftID : nil
+        return !showsScheduleDetail && model.splits.selection == .home ? TaskWorkspaceStore.draftID : nil
     }
 
     private func windowContent(_ lists: SidebarLists) -> some View {
@@ -2292,7 +2320,7 @@ struct MainWindow: View {
                             guard archived?.contains(where: { $0.id == archivedReading.record.id }) == false else { return }
                             self.archivedReading = nil
                         }
-                    } else if schedulesWindow.isShowing {
+                    } else if showsScheduleDetail {
                         VStack(spacing: 0) {
                             titleBar(for: nil)
                             ScheduledTasksMain(model: model, state: schedulesWindow, actions: scheduleActions,
