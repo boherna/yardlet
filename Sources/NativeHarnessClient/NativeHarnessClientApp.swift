@@ -476,6 +476,9 @@ struct NativeHarnessClientApp: App {
                             model.startTokenUsage(defaults: model.preferences, watch: TokenUsageWatcher.watch)
                         }
                         await model.linkTasksStartedInTheClaudeAppOnce()
+                        // Hardened fork: Claude app sessions by repository, each schedule's runs under its latest.
+                        await model.mergeSubfolderProjectsIntoRepositoriesOnce()
+                        await model.groupScheduledRunsFromTheClaudeApp()
                         // The Claude app's and Codex's lists, now that the index is loaded.
                         Task {
                             await newestRuntimes.value

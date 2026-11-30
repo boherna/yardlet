@@ -76,4 +76,98 @@ final class HardenedForkTests: XCTestCase {
         }
         XCTAssertNil(CrossOriginRedirectGuard.redirect(request, from: nil).value(forHTTPHeaderField: "Authorization"))
     }
+
+    // MARK: Claude app sessions by repository
+
+    func testARepositoryIsFoundAboveItsSubfolderButNotAtHome() {
+        let home = URL(filePath: "/Users/someone")
+        let repo = "/Users/someone/w/Tofuli"
+        func exists(_ path: String) -> Bool { path == repo + "/.git" || path == "/Users/someone/.git" }
+        XCTAssertEqual(GitRepositoryRoot.of(URL(filePath: repo + "/COO"), home: home, exists: exists)?.path(percentEncoded: false),
+                       repo + "/")
+        XCTAssertEqual(GitRepositoryRoot.of(URL(filePath: repo), home: home, exists: exists)?.path(percentEncoded: false), repo + "/")
+        XCTAssertNil(GitRepositoryRoot.of(URL(filePath: "/Users/someone/w/loose"), home: home, exists: exists),
+                     "A repository at home takes in nothing")
+        XCTAssertNil(GitRepositoryRoot.of(URL(filePath: "/opt/elsewhere"), home: home, exists: { _ in true }))
+    }
+
+    func testAConversationInARepositorysSubfolderJoinsTheRepositorysProject() {
+        let home = URL(filePath: "/Users/someone")
+        let repo = URL(filePath: "/Users/someone/w/Tofuli", directoryHint: .isDirectory)
+        let repositoryRoot: (URL) -> URL? = { folder in
+            PathRules.current.isInside(folder, folder: repo) ? repo : nil
+        }
+        func conversation(_ path: String) -> ImportableConversation {
+            ImportableConversation(harness: .claudeCode, providerSessionID: UUID().uuidString.lowercased(), title: "t",
+                                   workspaceURL: URL(filePath: path, directoryHint: .isDirectory),
+                                   updatedAt: Date(), isOpenElsewhere: false)
+        }
+        XCTAssertEqual(ConversationImportPlacement.of(conversation("/Users/someone/w/Tofuli/COO"), home: home,
+                                                      repositoryRoot: repositoryRoot), .project(root: repo))
+        XCTAssertEqual(ConversationImportPlacement.of(conversation("/Users/someone/w/Tofuli/CTO"), home: home,
+                                                      enclosingRoots: [URL(filePath: "/Users/someone/w/Tofuli/CTO")],
+                                                      repositoryRoot: repositoryRoot), .project(root: repo),
+                       "Its own folder in the same import does not make a project of it")
+        XCTAssertEqual(ConversationImportPlacement.of(conversation("/Users/someone/w/Tofuli"), home: home,
+                                                      repositoryRoot: repositoryRoot), .project(root: repo))
+        XCTAssertEqual(ConversationImportPlacement.of(conversation("/Users/someone/w/Tofuli/COO"), home: home,
+                                                      hiddenProjectRoots: [repo], repositoryRoot: repositoryRoot),
+                       .project(root: URL(filePath: "/Users/someone/w/Tofuli/COO", directoryHint: .isDirectory)),
+                       "A hidden repository project is not taken")
+        XCTAssertEqual(ConversationImportPlacement.of(conversation("/Users/someone/w/Other/app"), home: home,
+                                                      repositoryRoot: repositoryRoot),
+                       .project(root: URL(filePath: "/Users/someone/w/Other/app", directoryHint: .isDirectory)),
+                       "Outside a repository, the folder itself")
+    }
+
+    // MARK: Claude app scheduled runs
+
+    func testTheCatalogReadsAScheduledRun() throws {
+        let data = Data(#"""
+        {"sessionId": "local_1", "cliSessionId": "11111111-2222-4333-8444-555555555555", "cwd": "/tmp/w",
+         "scheduledTaskId": "familion-coo-daily-brief", "createdAt": 1796031674654}
+        """#.utf8)
+        let session = try XCTUnwrap(ClaudeDesktopSessionCatalog.session(from: data))
+        XCTAssertEqual(session.scheduledTaskID, "familion-coo-daily-brief")
+        XCTAssertEqual(session.createdAt, Date(timeIntervalSince1970: 1_796_031_674.654))
+    }
+
+    func testAScheduleFoldsItsRunsUnderTheLatest() {
+        func task(_ provider: String, parent: UUID? = nil, detached: Bool = false) -> SessionRecord {
+            SessionRecord(harness: .claudeCode, workspaceURL: URL(filePath: "/tmp"), runtimeExecutableURL: URL(filePath: "/tmp/c"),
+                          title: provider, providerSessionID: provider, parentTaskID: parent, isLineageDetached: detached)
+        }
+        let first = task("a"), second = task("b"), latest = task("c"), placed = task("d", detached: true)
+        let person = task("main"), other = task("x")
+        let started = task("e", parent: person.id)
+        func run(_ schedule: String, _ day: Double) -> ScheduledRunGrouping.Run {
+            .init(scheduledTaskID: schedule, createdAt: Date(timeIntervalSince1970: day * 86_400))
+        }
+        let runs = ["a": run("brief", 1), "b": run("brief", 2), "c": run("brief", 3), "d": run("brief", 0),
+                    "e": run("brief", 4), "x": run("watch", 1)]
+        let parents = ScheduledRunGrouping.parents(runs: runs, sessions: [first, second, latest, placed, person, other, started])
+        XCTAssertEqual(parents[first.id], .some(latest.id))
+        XCTAssertEqual(parents[second.id], .some(latest.id))
+        XCTAssertNil(parents[latest.id], "The latest run is already at the top level")
+        XCTAssertNil(parents[placed.id], "A run the person placed keeps its place")
+        XCTAssertNil(parents[person.id], "Not a run")
+        XCTAssertNil(parents[other.id], "A schedule with one run stays as it is")
+        XCTAssertNil(parents[started.id], "A run another session started keeps its lineage")
+
+        // The next run takes the family over: the old head goes under it.
+        let regrouped = [first, second, latest].map { task -> SessionRecord in
+            var task = task
+            task.parentTaskID = task.id == latest.id ? nil : latest.id
+            return task
+        }
+        let newer = SessionRecord(harness: .claudeCode, workspaceURL: URL(filePath: "/tmp"),
+                                  runtimeExecutableURL: URL(filePath: "/tmp/c"), title: "f", providerSessionID: "f")
+        var next = runs
+        next["f"] = run("brief", 5)
+        let moved = ScheduledRunGrouping.parents(runs: next, sessions: regrouped + [newer])
+        XCTAssertEqual(moved[latest.id], .some(newer.id))
+        XCTAssertEqual(moved[first.id], .some(newer.id))
+        XCTAssertEqual(moved[second.id], .some(newer.id))
+        XCTAssertNil(moved[newer.id])
+    }
 }

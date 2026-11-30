@@ -363,6 +363,13 @@ final class ProjectStore {
         return didChange
     }
 
+    /// Hardened fork: takes a project out of the list, for the one-time merge of a repository's subfolder projects
+    /// into the repository's (`AppModel.mergeSubfolderProjectsIntoRepositories`), once no task is listed in it.
+    func delete(_ id: UUID) {
+        projects.removeAll { $0.id == id }
+        schedulePersist()
+    }
+
     func togglePinned(_ id: UUID) {
         update(id) { $0.isPinned.toggle() }
     }
