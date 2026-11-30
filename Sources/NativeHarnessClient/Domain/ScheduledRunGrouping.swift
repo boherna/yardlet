@@ -11,6 +11,25 @@ enum ScheduledRunGrouping {
         let createdAt: Date?
     }
 
+    /// The tasks that head a schedule's family as `sessions` stand: a run at the top level with another run of its
+    /// schedule nested under it.
+    static func heads(runs: [String: Run], sessions: [SessionRecord]) -> Set<UUID> {
+        let byProvider = Dictionary(runs.map { ($0.key.lowercased(), $0.value.scheduledTaskID) },
+                                    uniquingKeysWith: { first, _ in first })
+        func schedule(_ session: SessionRecord) -> String? {
+            guard session.harness == .claudeCode, let provider = session.providerSessionID?.lowercased() else { return nil }
+            return byProvider[provider]
+        }
+        let byID = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var heads = Set<UUID>()
+        for session in sessions {
+            guard let parentID = session.parentTaskID, let parent = byID[parentID], parent.parentTaskID == nil,
+                  let own = schedule(session), schedule(parent) == own else { continue }
+            heads.insert(parent.id)
+        }
+        return heads
+    }
+
     /// Each Yardlet task's new place among its schedule's runs: nil for the latest run (top level), the latest run's
     /// task for every earlier one. Only Claude tasks whose provider session is a run (`runs`, by CLI session ID) are
     /// placed, and only when they are at the top level or already under another run of the same schedule: a run the
