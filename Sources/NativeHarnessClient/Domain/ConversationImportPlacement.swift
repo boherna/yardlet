@@ -19,12 +19,15 @@ enum ConversationImportPlacement: Equatable, Sendable {
     ///     conversation in a subfolder joins its enclosing folder instead of creating a second project.
     ///   - hiddenProjectRoots: roots of projects the person hid; a conversation in one (when no
     ///     shown project owns its folder) stays in Chats so the project stays hidden.
+    ///   - repositoryRoot: the Git repository a folder is in (`GitRepositoryRoot`). Hardened fork: a conversation
+    ///     in a repository's subfolder joins the repository's project, as the Claude app groups its sessions.
     static func of(
         _ conversation: ImportableConversation,
         home: URL = FileManager.default.homeDirectoryForCurrentUser,
         projectRoots: [URL] = [],
         enclosingRoots: [URL] = [],
-        hiddenProjectRoots: [URL] = []
+        hiddenProjectRoots: [URL] = [],
+        repositoryRoot: (URL) -> URL? = { GitRepositoryRoot.of($0) }
     ) -> ConversationImportPlacement {
         let folder = folder(of: conversation)
         for candidate in [folder, conversation.workspaceURL] {
@@ -43,6 +46,16 @@ enum ConversationImportPlacement: Equatable, Sendable {
         if ChatWorkspaces.isChat(conversation.workspaceURL, home: home)
             || ChatWorkspaces.isChat(folder, home: home) {
             return .chat
+        }
+        // The repository the folder is in, when it is above the folder: the repository's project, or a shown project
+        // above it. A repository the person hid as a project, or a chat's folder, is not taken.
+        if let repository = repositoryRoot(folder), !Project.isSamePath(repository, folder),
+           !hiddenProjectRoots.contains(where: { Project.isSamePath($0, repository) }),
+           !ChatWorkspaces.isChat(repository, home: home) {
+            if let root = projectRoots.first(where: { Project.isSamePath($0, repository) }) {
+                return .project(root: root)
+            }
+            return .project(root: nearestEnclosing(repository, in: projectRoots, home: home) ?? repository)
         }
         return .project(root: nearestEnclosing(folder, in: projectRoots + enclosingRoots, home: home) ?? folder)
     }

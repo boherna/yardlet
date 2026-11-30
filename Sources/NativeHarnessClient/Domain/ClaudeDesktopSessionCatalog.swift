@@ -37,6 +37,10 @@ enum ClaudeDesktopSessionCatalog {
         /// The other folders the session was given besides `cwd` (`additionalDirectories`), as the
         /// app's "Add folder" adds them.
         var additionalDirectories: [URL] = []
+        /// The scheduled task whose run this session is (`scheduledTaskId`), nil for a session the person started.
+        var scheduledTaskID: String? = nil
+        /// When the app made the session (`createdAt`), which orders a schedule's runs.
+        var createdAt: Date? = nil
     }
 
     static func defaultRoot(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
@@ -60,11 +64,14 @@ enum ClaudeDesktopSessionCatalog {
             let folder = ProjectSidebarPresentation.normalizedPath(for: workspace)
             return PathRules.current.isStrictlyInside(folder, folder: base) ? origin : nil
         }
-        let activity = (value["lastActivityAt"] as? NSNumber).flatMap { number -> Date? in
-            // A JSON boolean is an NSNumber too; it is not a time.
-            guard !number.isJSONBoolean, number.doubleValue > 0 else { return nil }
-            return Date(timeIntervalSince1970: number.doubleValue / 1_000)
+        func time(_ key: String) -> Date? {
+            (value[key] as? NSNumber).flatMap { number -> Date? in
+                // A JSON boolean is an NSNumber too; it is not a time.
+                guard !number.isJSONBoolean, number.doubleValue > 0 else { return nil }
+                return Date(timeIntervalSince1970: number.doubleValue / 1_000)
+            }
         }
+        let activity = time("lastActivityAt")
         return Session(
             cliSessionID: id.lowercased(), title: SessionTitleProjection.normalizedProviderTitle(text(value["title"])),
             workspaceURL: workspace, originWorkspaceURL: origin,
@@ -75,7 +82,8 @@ enum ClaudeDesktopSessionCatalog {
             desktopSessionID: text(value["sessionId"]),
             startedFromDesktopSessionID: (value["lineageDetached"] as? Bool) == true ? nil
                 : text((value["spawnedFrom"] as? [String: Any])?["sessionId"]) ?? text(value["forkedFromSessionId"]),
-            additionalDirectories: additionalDirectories(value["additionalDirectories"], besides: workspace))
+            additionalDirectories: additionalDirectories(value["additionalDirectories"], besides: workspace),
+            scheduledTaskID: text(value["scheduledTaskId"]), createdAt: time("createdAt"))
     }
 
     /// The absolute folders of an `additionalDirectories` array, each once and without the session's

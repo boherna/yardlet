@@ -4750,6 +4750,7 @@ final class AppModel {
         }
         if conversations.contains(where: { $0.harness == .claudeCode }) {
             await linkTasksStartedInTheClaudeApp()
+            await groupScheduledRunsFromTheClaudeApp()
         }
     }
 
