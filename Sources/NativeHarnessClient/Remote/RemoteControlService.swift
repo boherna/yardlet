@@ -255,7 +255,12 @@ final class RemoteControlService {
         return (current.macs ?? []).filter { $0.room != local.room }
     }
 
+    /// Hardened fork: no grant is asked for, so linking to another Mac always takes the number both screens show,
+    /// which also checks the Mac's key the account server handed over.
+    static let requestsAccountGrants = false
+
     func accountGrant(for mac: RemoteAccountClient.Mac, key: Data, accountID: String) async throws -> String? {
+        guard Self.requestsAccountGrants else { return nil }
         guard let client = accountClient, account?.id == accountID,
               let token = await withAccountToken({ $0.load() }) else { throw CancellationError() }
         let grant = try await client.linkGrant(token: token, room: mac.room, clientKey: key)

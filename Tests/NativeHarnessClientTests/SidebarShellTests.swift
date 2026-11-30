@@ -65,16 +65,14 @@ final class SidebarShellTests: XCTestCase {
             .settings, .settingsSection(.accounts), .settingsSection(.connectors), .settingsSection(.remote),
             .settingsSection(.harnesses), .accountUsage(.claudeCode), .accountUsage(.codex), .addAccount,
             .archivedTasks, .taskResourceUsage, .importConversation, .importFromOtherApps, .refreshFromOtherApps,
-            .installUpdate,
         ])
         XCTAssertEqual(menu.items.map(\.title), [
             L10n.string("Settings…"), L10n.string("Harness Accounts"), L10n.string("Connectors"), L10n.string("Remote"),
             L10n.string("Harnesses"), Self.usage[0].line, Self.usage[1].line, L10n.string("Add account…"),
             L10n.string("Archived tasks"), L10n.string("Task Resource Usage"), L10n.string("Import conversation…"),
             L10n.string("Import Conversations from Other Apps…"), L10n.string("Refresh from the Claude App and Codex"),
-            L10n.string("Install Update…"),
         ])
-        XCTAssertEqual(menu.sections.map(\.title), [nil, L10n.string("Usage"), nil, nil, nil])
+        XCTAssertEqual(menu.sections.map(\.title), [nil, L10n.string("Usage"), nil, nil], "Hardened fork: no update section")
         let settings = try XCTUnwrap(menu.items.first)
         XCTAssertEqual(settings.shortcut?.key, MacShortcut.settings.defaultBinding().key)
         XCTAssertEqual(settings.shortcut?.modifiers, .command)
@@ -90,7 +88,7 @@ final class SidebarShellTests: XCTestCase {
             settingsSections: SettingsSection.available(hasAccounts: true, hasConnectors: false))
         XCTAssertEqual(bare.items.map(\.destination), [
             .settings, .settingsSection(.accounts), .settingsSection(.harnesses), .usage, .addAccount, .archivedTasks,
-            .taskResourceUsage, .importConversation, .importFromOtherApps, .refreshFromOtherApps, .installUpdate,
+            .taskResourceUsage, .importConversation, .importFromOtherApps, .refreshFromOtherApps,
         ])
         XCTAssertEqual(bare.items[3].title, L10n.string("Usage"))
         XCTAssertNotNil(bare.items[3].systemName.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) })
@@ -99,11 +97,11 @@ final class SidebarShellTests: XCTestCase {
         XCTAssertTrue(bareMenu.items.filter { $0.action != nil }.allSatisfy { $0.image != nil })
 
         // The places the person asked the menu to hold, whatever the window offers: Settings ⌘,,
-        // the accounts, archived tasks, connectors, remote, usage and updates.
+        // the accounts, archived tasks, connectors, remote and usage.
         for menu in [menu, bare] {
             let destinations = Set(menu.items.map(\.destination))
             XCTAssertTrue(destinations.isSuperset(of: [.settings, .settingsSection(.accounts), .addAccount,
-                                                       .archivedTasks, .installUpdate]))
+                                                       .archivedTasks]))
             XCTAssertTrue(destinations.contains(.usage)
                 || destinations.contains { if case .accountUsage = $0 { true } else { false } })
         }
@@ -337,11 +335,10 @@ final class SidebarShellTests: XCTestCase {
             XCTAssertTrue(captures.allSatisfy { WindowlessRender.drawsContent($0.bitmap, step: 6) })
         }
 
-        // A staged build ready to install: the strip over the account button.
+        // Hardened fork: no update strip over the account button.
         let chosen = Chosen()
         var feedback: [PrivateFeedbackContext] = []
-        let ready = SidebarAccountMenuContext(identity: Self.identity, update: { .ready(build: "abc1234") },
-                                              onSelect: { chosen.destinations.append($0) })
+        let ready = SidebarAccountMenuContext(identity: Self.identity, onSelect: { chosen.destinations.append($0) })
         let update = try WindowlessRender.hostedInBothAppearances("sidebar-update-240", in: directory,
                                                                    size: NSSize(width: 240 + 1 + 140, height: 820)) { appearance in
             HStack(spacing: 0) {
@@ -357,7 +354,7 @@ final class SidebarShellTests: XCTestCase {
         XCTAssertTrue(update.allSatisfy { WindowlessRender.drawsContent($0.bitmap, step: 6) })
 
         // What the sidebar exposes: the account button by the person's name, Settings and Feedback each
-        // its own button, the projects as headings, and "Restart to update" while a staged build is ready.
+        // its own button and the projects as headings.
         let host = WindowlessRender.Host(
             fixture.sidebar(accountMenu: ready)
                 .environment(\.yardletSendFeedback, YardletSendFeedbackAction { feedback.append($0) })
@@ -375,7 +372,7 @@ final class SidebarShellTests: XCTestCase {
         XCTAssertFalse(elements.contains { $0.label == L10n.string("Archived tasks") },
                        "Archived tasks moved into the account menu: \(elements)")
         XCTAssertTrue(elements.contains { $0.label == L10n.format("Project %@", "Website") })
-        XCTAssertTrue(elements.contains { $0.label == L10n.string("Restart to update") }, "\(elements)")
+        XCTAssertFalse(elements.contains { $0.label == L10n.string("Restart to update") }, "\(elements)")
         let renamingRow = try XCTUnwrap(elements.first { $0.label.hasPrefix(fixture.renaming.title) }, "\(elements)")
         XCTAssertTrue(renamingRow.value.contains(L10n.string("Renaming…")), "\(renamingRow)")
 
@@ -423,9 +420,6 @@ final class SidebarShellTests: XCTestCase {
         try WindowlessRender.hostedInBothAppearances("account-button", in: directory,
                                                      size: NSSize(width: 240, height: 340)) { appearance in
             VStack(alignment: .leading, spacing: 8) {
-                SidebarUpdateStripLabel(line: .ready(build: "abc1234"))
-                SidebarUpdateStripLabel(line: .ready(build: "abc1234"), isHovering: true)
-                SidebarUpdateStripLabel(line: .waiting)
                 HStack(spacing: 2) {
                     SidebarAccountButtonLabel(identity: Self.identity, isHovering: true)
                     SidebarIconButtonLabel(systemName: "gearshape", isHovering: true)

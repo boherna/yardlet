@@ -35,7 +35,7 @@ final class GitHubDeviceSignInTests: XCTestCase {
         XCTAssertEqual(code.interval, 5)
         let request = try XCTUnwrap(github.requests.first)
         XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "application/json")
-        XCTAssertEqual(FakeConnectorServer.form(request), ["client_id": Self.clientID, "scope": "repo read:org workflow"])
+        XCTAssertEqual(FakeConnectorServer.form(request), ["client_id": Self.clientID, "scope": "repo read:org"])
 
         let waits = Waits()
         let credential = try await GitHubDeviceSignIn.waitForToken(

@@ -188,15 +188,13 @@ let appTarget: Target = windowsApp
             .product(name: "Crypto", package: "swift-crypto"),
             .product(name: "Markdown", package: "swift-markdown"),
             .product(name: "SwiftTerm", package: "SwiftTerm"),
-            .product(name: "Sparkle", package: "Sparkle", condition: .when(platforms: [.macOS])),
             qrCode
         ],
         exclude: otherPlatformLayers + windowsLayers + linuxLayers,
         resources: [
             .process("Resources")
         ],
-        // build-app.sh puts the frameworks SwiftPM links beside the executable (Sparkle) in the
-        // bundle's Contents/Frameworks.
+        // build-app.sh puts any framework SwiftPM links beside the executable in the bundle's Contents/Frameworks.
         linkerSettings: [
             .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"],
                          .when(platforms: [.macOS]))
@@ -261,14 +259,8 @@ let package = Package(
         .package(
             url: "https://github.com/migueldeicaza/SwiftTerm.git",
             exact: "1.18.0"
-        ),
-        // Updates for public builds (README "Updates"). A binary target whose checksum Sparkle's
-        // own manifest pins; build-app.sh places the framework in Contents/Frameworks, and only a
-        // bundle built with a feed URL and key turns it on.
-        .package(
-            url: "https://github.com/sparkle-project/Sparkle",
-            exact: "2.10.1"
         )
+        // Hardened fork: no Sparkle. Yardlet does not update itself; it is built from source.
     ]),
     targets: [
         // macOS supplies SQLite in the SDK and at /usr/lib/libsqlite3.dylib. pkg-config can

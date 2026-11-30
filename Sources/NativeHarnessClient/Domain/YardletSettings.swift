@@ -166,7 +166,7 @@ enum GeneralSettingsGroup: CaseIterable {
 }
 
 /// A switch the app keeps outside Yardlet's defaults and objects, read and set as its Settings control
-/// does: Sparkle's automatic update checks in a public build.
+/// does.
 struct YardletSettingSwitch {
     var get: @MainActor () -> Bool
     var set: @MainActor (Bool) -> Void
@@ -188,7 +188,6 @@ struct YardletSettingsContext {
     /// Whether this copy counts token usage (Settings › Usage).
     var hasUsage = false
     var lidHelper: LidSleepHelper?
-    var updateChecks: YardletSettingSwitch?
     /// Yardlet as a login item; nil where this copy cannot be one.
     var launchAtLogin: LaunchAtLogin?
 }
@@ -442,7 +441,7 @@ extension YardletSetting {
         id: "search_suggestions", section: .browser, symbol: "magnifyingglass",
         title: L10n.string("Autocomplete searches and URLs"),
         detail: L10n.string("Sends what you type in the address field to Google."),
-        values: .onOff, storage: .flag(key: SearchSuggestionPreference.key, defaultValue: true),
+        values: .onOff, storage: .flag(key: SearchSuggestionPreference.key, defaultValue: SearchSuggestionPreference.defaultValue),
         keywords: "address bar, Google, URL suggestions")
 
     /// Turned off, each task's saved pages go.
@@ -562,16 +561,6 @@ extension YardletSetting {
         values: choices(PullRequestAutoFixPrompt.self, title: \.title),
         storage: .choice(key: PullRequestAutoFixPrompt.preferenceKey, defaultValue: PullRequestAutoFixPrompt.ask.rawValue),
         keywords: "pull request, PR, checks, GitHub Actions, CI")
-
-    static let checkForUpdates = YardletSetting(
-        id: "check_for_updates", section: .general, generalGroup: .app, symbol: "arrow.down.circle",
-        title: L10n.string("Automatically check for updates"),
-        values: .onOff,
-        storage: appSwitch({ $0.updateChecks?.get() }, { context, checks in
-            context.updateChecks?.set(checks)
-            return nil
-        }),
-        keywords: "update Yardlet, new version")
 }
 
 // MARK: - Appearance and Notifications
@@ -819,7 +808,7 @@ extension YardletSetting {
 @MainActor
 enum YardletSettingCatalog {
     static let all: [YardletSetting] = [
-        .language, .showInMenuBar, .launchAtLogin, .mailbox, .calendar, .simulator, .checkForUpdates,
+        .language, .showInMenuBar, .launchAtLogin, .mailbox, .calendar, .simulator,
         .sendShortcut, .followUpBehavior, .antigravityLiveSteer, .nextMessageSuggestions, .claudeContextLimit, .idleCompaction, .agentCodeMode, .autoFixFailingCI, .showTaskServers, .continueAfterRestart,
         .keepScreenUnlocked, .keepWorkingWithLidClosed,
         .shareTerminal, .terminalLocation,

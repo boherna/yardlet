@@ -37,7 +37,7 @@ fi
 for helper in "$destination"/Contents/Helpers/*.app(N); do rename_and_sign "$helper"; done
 /usr/libexec/PlistBuddy -c "Set :CFBundleName ${destination:t:r}" "$destination/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName ${destination:t:r}" "$destination/Contents/Info.plist"
-# A QA copy never updates itself: without a feed and key Sparkle stays off (YardletSparkle).
+# A QA copy never updates itself; no Yardlet build does (hardened fork).
 for key in SUFeedURL SUPublicEDKey; do
     /usr/libexec/PlistBuddy -c "Delete :$key" "$destination/Contents/Info.plist" 2>/dev/null || true
 done

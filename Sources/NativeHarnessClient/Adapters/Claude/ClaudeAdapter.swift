@@ -804,6 +804,14 @@ actor ClaudeAdapter:
             // A restored task already launched in its saved mode; asking again changes nothing.
             let current = providerStateByLocalSessionID[session.localSessionID]?.selectors
                 .first { $0.id == id }?.currentValue
+            // Hardened fork: a running process can enter Bypass permissions only when it was launched with
+            // `--allow-dangerously-skip-permissions`, which only a launch in that mode passes.
+            if ClaudePermissionMode.isElevated(value),
+               !ClaudePermissionMode.isElevated(permissionModeByLocalSessionID[session.localSessionID]) {
+                throw HarnessAdapterError.capabilityUnavailable(
+                    L10n.string("Bypass permissions can only be chosen when a Claude Code task starts")
+                )
+            }
             if current != value {
                 _ = try await transport.request(
                     ClaudeProtocol.setPermissionMode(id: requestID, mode: value), id: requestID

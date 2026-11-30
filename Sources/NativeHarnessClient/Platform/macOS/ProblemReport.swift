@@ -11,6 +11,8 @@ enum ProblemReport {
     static let template = "bug_report.yml"
     /// GitHub refuses a longer address with 414 URI Too Long; an error's message is shortened to fit.
     static let maximumURLLength = 6000
+    /// Hardened fork: off, so the form opens with versions only and the person pastes what they choose.
+    static let includesErrorMessage = false
     /// The agents the form names when no error points at one.
     static let reportedHarnesses: [HarnessKind] = [.claudeCode, .codex, .antigravityCLI]
 
@@ -65,7 +67,11 @@ enum ProblemReport {
     }
 
     static func url(facts: Facts, problem: Problem? = nil, redaction: Redaction = .current) -> URL {
-        guard let problem else { return address(fields(facts: facts, problem: nil, redaction: redaction)) }
+        // Hardened fork: an error's message never goes into the address. GitHub receives the address as soon as the
+        // page opens, before the person submits, and the redaction below cannot catch every secret a message holds.
+        guard let problem, includesErrorMessage else {
+            return address(fields(facts: facts, problem: nil, redaction: redaction))
+        }
         // Taken out before it is shortened, so a cut never splits a path or a name it would have caught.
         let message = redaction.apply(problem.message.trimmingCharacters(in: .whitespacesAndNewlines))
         func url(keeping count: Int) -> URL {
@@ -166,7 +172,7 @@ extension ProblemReport.Facts {
 // MARK: - Actions
 
 /// Opens the bug report form, from the Help menu or from an error card. Equal to every other, as
-/// `YardletInstallUpdateAction` is, so the window is not evaluated again for a new closure.
+/// `YardletRelaunchAction` is, so the window is not evaluated again for a new closure.
 struct YardletReportProblemAction: Equatable {
     let report: @MainActor (_ harness: HarnessKind?, _ message: String?) -> Void
 

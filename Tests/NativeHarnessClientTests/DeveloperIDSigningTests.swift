@@ -151,23 +151,6 @@ final class DeveloperIDSigningTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: binary), patched)
     }
 
-    func testAnUpdateMustMeetTheInstalledSignersRequirement() throws {
-        let installed = try assembledBundle(at: work.appending(path: "Installed/Yardlet.app"), withBrowser: false)
-        let staged = try assembledBundle(at: work.appending(path: "Staged/Yardlet.app"), withBrowser: false)
-        for bundle in [installed, staged] {
-            XCTAssertEqual(try run("/usr/bin/codesign", ["--force", "--sign", "-", bundle.path]).status, 0)
-        }
-        XCTAssertNil(try YardletUpdater.signerRequirement(of: installed), "an ad-hoc app has no team")
-        XCTAssertNoThrow(try YardletUpdater.verifySignature(of: staged, replacing: installed))
-        XCTAssertNoThrow(try YardletUpdater.verify(staged, satisfies: #"identifier "com.zzunkie.yardlet""#))
-        for requirement in [#"identifier "com.example.other""#, "anchor apple generic and certificate leaf[subject.OU] = \"CS8S8523XJ\""] {
-            XCTAssertThrowsError(try YardletUpdater.verify(staged, satisfies: requirement)) {
-                XCTAssertEqual($0 as? YardletUpdater.Problem, .otherSigner)
-            }
-        }
-        XCTAssertTrue(YardletUpdater.installerScript.contains(#"codesign --verify --strict -R "=$requirement" "$pending""#))
-    }
-
     // MARK: - Fixtures
 
     /// The bundle layout build-app.sh assembles, with /usr/bin/true standing in for each Mach-O.

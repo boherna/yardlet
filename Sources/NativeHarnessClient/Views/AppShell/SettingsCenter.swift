@@ -127,8 +127,6 @@ struct SettingsCenterView: View {
     @State private var language = AppLanguagePreference.stored()
     /// Quits and opens Yardlet again, for a language chosen since it opened; nil without an app (tests).
     @Environment(\.yardletRelaunch) private var relaunch
-    /// Sparkle in a public build: General's automatic update check. Nil in a development build.
-    @Environment(\.yardletSparkle) private var sparkle
 
     /// The sheet's size; it must fit inside the window it is shown on.
     let size: CGSize
@@ -743,9 +741,6 @@ struct SettingsCenterView: View {
             vault: vault, remote: remote, cliUpdates: cliUpdates, instructions: instructions, evaluation: evaluation,
             connections: accounts?.connections, hasConnectors: connectors != nil, hasUsage: usage != nil,
             lidHelper: lidHelper,
-            updateChecks: sparkle.map { sparkle in
-                YardletSettingSwitch(get: { sparkle.checksAutomatically }, set: { sparkle.checksAutomatically = $0 })
-            },
             launchAtLogin: launchAtLogin)
     }
 
@@ -809,8 +804,6 @@ struct SettingsCenterView: View {
             }
         case YardletSetting.memorySaver.id:
             memorySaverRow(setting)
-        case YardletSetting.checkForUpdates.id:
-            if let sparkle { updateChecksRow(sparkle, setting: setting) }
         default:
             preferenceRow(setting)
         }
@@ -840,18 +833,6 @@ struct SettingsCenterView: View {
                 .fixedSize()
                 .controlSize(.small)
             }
-        }
-    }
-
-    /// Sparkle's own switch, in a public build.
-    private func updateChecksRow(_ sparkle: YardletSparkle, setting: YardletSetting) -> some View {
-        SettingsRow(setting: setting) {
-            Toggle(setting.title, isOn: Binding(
-                get: { sparkle.checksAutomatically },
-                set: { sparkle.checksAutomatically = $0 }))
-                .labelsHidden()
-                .toggleStyle(.paritySwitch)
-                .controlSize(.small)
         }
     }
 

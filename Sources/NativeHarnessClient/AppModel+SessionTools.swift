@@ -2020,9 +2020,17 @@ extension AppModel: SessionToolHandling, AgentToolApprovalHandling {
     /// app's session tools ask "except … in bypass permissions mode (it does not ask)"; every other level
     /// asks. A message that would raise another task's permission comes only from a lower level, so it
     /// still asks. The scheduled-task tools keep their own rule (`ScheduleToolApproval`).
+    ///
+    /// Hardened fork: every level asks. Bypass permissions and Full access still skip the agent's own checks,
+    /// but Yardlet's tools (other projects' tasks, archiving, subagents, new sites and downloads in the browser,
+    /// connector writes such as sending mail, schedule changes) keep their cards, so a prompt injection in an
+    /// elevated task cannot reach past it unseen.
     func sessionToolAsksPerson(_ caller: SessionToolCaller) -> Bool {
-        caller.permission < .elevated
+        Self.elevatedTasksAsk || caller.permission < .elevated
     }
+
+    /// Hardened fork: true in the app. Only tests of upstream's card-free paths for elevated tasks turn it off.
+    static var elevatedTasksAsk = true
 
     /// Who made an agent tool call, for Yardlet's own approvals (`AgentToolBroker+Approvals`).
     func agentToolPolicy(callerID: UUID) -> AgentToolCallerPolicy? {

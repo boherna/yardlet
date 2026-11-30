@@ -29,15 +29,14 @@ import XCTest
             Claude Code exited: /Users/jdoe/.local/bin/claude could not read /Users/shared-mac/work/plan.md \
             for jane.doe+work@example.com (Jane Doe, jdoe) with key sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789 C++
             """
+        // Hardened fork: the error's message stays out of the address; the redaction is still kept for any later use.
         let url = ProblemReport.url(facts: facts, problem: .init(harness: "Claude Code", message: message),
                                     redaction: redaction)
         let report = try fields(url)
-        XCTAssertEqual(report["agent"], "Claude Code 2.1.304", "The agent the error came from")
-        let whatHappened = try XCTUnwrap(report["what-happened"])
-        XCTAssertTrue(whatHappened.contains(
-            "~/.local/bin/claude could not read /Users/<user>/work/plan.md for <email> (<user>, <user>) with key <redacted> C++"),
-            whatHappened)
-        for leak in ["jdoe", "Jane", "example.com", "sk-ant", "shared-mac"] {
+        XCTAssertNil(report["what-happened"])
+        XCTAssertTrue(redaction.apply(message).contains(
+            "~/.local/bin/claude could not read /Users/<user>/work/plan.md for <email> (<user>, <user>) with key <redacted> C++"))
+        for leak in ["jdoe", "Jane", "example.com", "sk-ant", "shared-mac", "plan.md"] {
             XCTAssertFalse(url.absoluteString.removingPercentEncoding!.contains(leak), "\(leak) in \(url)")
         }
         XCTAssertFalse(url.query!.contains("+"), "A plus sign is encoded, since GitHub reads it as a space")
@@ -47,9 +46,7 @@ import XCTest
         let message = String(repeating: "작업을 시작하지 못했습니다. ", count: 600)
         let url = ProblemReport.url(facts: facts, problem: .init(harness: "Codex", message: message), redaction: redaction)
         XCTAssertLessThanOrEqual(url.absoluteString.count, ProblemReport.maximumURLLength)
-        let whatHappened = try XCTUnwrap(fields(url)["what-happened"])
-        XCTAssertTrue(whatHappened.hasPrefix("Codex showed this error in Yardlet:\n\n```text\n작업을"), whatHappened)
-        XCTAssertTrue(whatHappened.hasSuffix("\n…\n```\n"), "The cut is marked and the block still closes")
+        XCTAssertNil(try fields(url)["what-happened"], "Hardened fork: no message at all")
     }
 
 }

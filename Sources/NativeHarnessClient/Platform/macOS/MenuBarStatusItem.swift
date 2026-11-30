@@ -8,8 +8,7 @@ import SwiftUI
 /// Running, Unread, Pinned and Recent each list three tasks (the sidebar's state mark, the title,
 /// then the project or "Chats" under it) and the rest under More; Usage lists one plain line per
 /// account with its harness's mark. Then New task, Open Yardlet and Quit Yardlet, as the Codex menu
-/// ends with New Chat, Open and Quit; a staged build ready to install adds "Restart to update" before
-/// Quit (`MenuBarMenu.UpdateLine`).
+/// ends with New Chat, Open and Quit.
 @MainActor
 final class MenuBarMenuController: NSObject, NSMenuDelegate {
     struct Actions {
@@ -18,8 +17,6 @@ final class MenuBarMenuController: NSObject, NSMenuDelegate {
         var newTask: @MainActor () -> Void = {}
         var openApp: @MainActor () -> Void = {}
         var quit: @MainActor () -> Void = {}
-        /// "Restart to update": Yardlet › Install Update….
-        var installUpdate: @MainActor () -> Void = {}
 
         /// What the items do in the app: a task opens as a notification click opens it.
         static func routing(to model: AppModel) -> Actions {
@@ -109,11 +106,6 @@ final class MenuBarMenuController: NSObject, NSMenuDelegate {
         items.append(.separator())
         items.append(actionItem(L10n.format("Open %@", YardletProduct.name), #selector(chooseOpenApp(_:))))
         items.append(.separator())
-        if let update = contents.update {
-            let item = update == .waiting ? plainItem(update.title) : actionItem(update.title, #selector(chooseInstallUpdate(_:)))
-            item.toolTip = update.help
-            items.append(item)
-        }
         items.append(actionItem(L10n.format("Quit %@", YardletProduct.name), #selector(chooseQuit(_:))))
         return items
     }
@@ -166,7 +158,6 @@ final class MenuBarMenuController: NSObject, NSMenuDelegate {
     @objc func chooseNewTask(_ sender: NSMenuItem) { actions.newTask() }
     @objc func chooseOpenApp(_ sender: NSMenuItem) { actions.openApp() }
     @objc func chooseQuit(_ sender: NSMenuItem) { actions.quit() }
-    @objc func chooseInstallUpdate(_ sender: NSMenuItem) { actions.installUpdate() }
     @objc func chooseLetScreenLock(_ sender: NSMenuItem) { UserDefaults.yardlet.set(false, forKey: KeepScreenAwakePreference.key) }
     @objc func chooseLetLidSleep(_ sender: NSMenuItem) { UserDefaults.yardlet.set(false, forKey: LidClosedWorkPreference.key) }
 }
@@ -198,18 +189,10 @@ final class MenuBarStatusItem {
         update()
     }
 
-    /// `update` is the staged build's line, read as the menu opens, and `installUpdate` what it does.
-    static func live(model: AppModel, update: @escaping @MainActor () -> MenuBarMenu.UpdateLine? = { nil },
-                     installUpdate: @escaping @MainActor () -> Void = {}) -> MenuBarStatusItem {
-        var actions = MenuBarMenuController.Actions.routing(to: model)
-        actions.installUpdate = installUpdate
-        return MenuBarStatusItem(controller: MenuBarMenuController(
-            content: { [weak model] in
-                var menu = model?.menuBarMenu() ?? .empty
-                menu.update = update()
-                return menu
-            },
-            actions: actions,
+    static func live(model: AppModel) -> MenuBarStatusItem {
+        MenuBarStatusItem(controller: MenuBarMenuController(
+            content: { [weak model] in model?.menuBarMenu() ?? .empty },
+            actions: MenuBarMenuController.Actions.routing(to: model),
             checkUsage: { [weak model] in await model?.checkUsageAccounts() }
         ))
     }

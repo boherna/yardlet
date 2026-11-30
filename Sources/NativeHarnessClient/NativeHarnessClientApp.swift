@@ -84,33 +84,8 @@ private struct YardletSettingsCommands: Commands {
     }
 }
 
-/// Yardlet › Install Update…, one action from the app. The scene makes it again each time its body runs;
-/// as a closure it was a new environment value each time, so the whole main window was evaluated again
-/// with it, and at launch the window published its menu commands twice in one frame ("FocusedValue
-/// update tried to update multiple times per frame").
-struct YardletInstallUpdateAction: Equatable {
-    let install: @MainActor @Sendable () -> Void
-
-    @MainActor func callAsFunction() { install() }
-
-    static func == (lhs: Self, rhs: Self) -> Bool { true }
-}
-
-private struct YardletInstallUpdateKey: EnvironmentKey {
-    static let defaultValue: YardletInstallUpdateAction? = nil
-}
-
-extension EnvironmentValues {
-    /// Yardlet › Install Update…, for the places in the window that offer it too (the sidebar's
-    /// account menu). Nil where there is no app to install into, as in a test's window.
-    var yardletInstallUpdate: YardletInstallUpdateAction? {
-        get { self[YardletInstallUpdateKey.self] }
-        set { self[YardletInstallUpdateKey.self] = newValue }
-    }
-}
-
 /// Settings › Language's Relaunch: quits as Quit does and opens Yardlet again once it has exited. Equatable
-/// for the reason `YardletInstallUpdateAction` is.
+/// so the window is not evaluated again for a new closure each time the scene's body runs.
 struct YardletRelaunchAction: Equatable {
     let relaunch: @MainActor @Sendable () -> Void
 
@@ -131,69 +106,6 @@ extension EnvironmentValues {
     }
 }
 
-private struct YardletUpdateWaitKey: EnvironmentKey {
-    static let defaultValue: YardletUpdateWait? = nil
-}
-
-private struct YardletSparkleKey: EnvironmentKey {
-    static let defaultValue: YardletSparkle? = nil
-}
-
-private struct YardletStagedUpdateKey: EnvironmentKey {
-    static let defaultValue: YardletStagedUpdate? = nil
-}
-
-extension EnvironmentValues {
-    /// Sparkle in a public build, for the account menu's Check for Updates… and Settings' switch.
-    /// Nil in a development build and where there is no app, as in a test's window.
-    var yardletSparkle: YardletSparkle? {
-        get { self[YardletSparkleKey.self] }
-        set { self[YardletSparkleKey.self] = newValue }
-    }
-}
-
-extension EnvironmentValues {
-    /// An update waiting for tasks to finish, which the account menu shows and cancels as the app
-    /// menu does. Nil where there is no app to install into.
-    var yardletUpdateWait: YardletUpdateWait? {
-        get { self[YardletUpdateWaitKey.self] }
-        set { self[YardletUpdateWaitKey.self] = newValue }
-    }
-
-    /// A staged build ready to install, for the sidebar's "Restart to update". Nil where there is no
-    /// app to install into.
-    var yardletStagedUpdate: YardletStagedUpdate? {
-        get { self[YardletStagedUpdateKey.self] }
-        set { self[YardletStagedUpdateKey.self] = newValue }
-    }
-}
-
-/// Yardlet > Install Update…: installs a build staged by `scripts/stage-update.sh` and restarts,
-/// now or once tasks finish. A build that updates with Sparkle has Check for Updates… there instead.
-/// While an update waits for tasks the menu says so and offers Cancel Update.
-private struct YardletUpdateCommands: Commands {
-    let appDelegate: NativeHarnessClientAppDelegate
-    let updateWait: YardletUpdateWait
-
-    var body: some Commands {
-        CommandGroup(after: .appInfo) {
-            ForEach(YardletUpdateMenu.items(isWaiting: updateWait.isWaiting,
-                                            checksForUpdates: appDelegate.sparkle != nil), id: \.self) { item in
-                Button(item.title) {
-                    switch item {
-                    case .install: appDelegate.offerStagedUpdate()
-                    case .checkForUpdates: appDelegate.sparkle?.checkForUpdates()
-                    case .cancelWaiting: updateWait.cancel()
-                    case .waiting: break
-                    }
-                }
-                .disabled(!item.isEnabled || item == .checkForUpdates && appDelegate.sparkle?.canCheckForUpdates != true)
-                .help(item.help ?? "")
-            }
-        }
-    }
-}
-
 @MainActor
 final class NativeHarnessClientAppDelegate: NSObject, NSApplicationDelegate {
     weak var model: AppModel? {
@@ -210,25 +122,6 @@ final class NativeHarnessClientAppDelegate: NSObject, NSApplicationDelegate {
     let networkWatch = NetworkWatch()
     /// Yardlet's menu bar item, made once the app model is ready.
     var menuBar: MenuBarStatusItem?
-    /// A staged build the person chose to install. The installer starts only once quitting is
-    /// confirmed, so cancelling the quit leaves the installed app as it is.
-    private var updateToInstall: YardletUpdater.Candidate?
-    /// Install Update… › Restart When Tasks Finish, waiting for no task to run.
-    let updateWait = YardletUpdateWait()
-    /// A staged build ready to install, shown in the sidebar and the menu bar menu. It looks only in a
-    /// build without Sparkle (started with the window).
-    let stagedUpdate = YardletStagedUpdate()
-    /// The quit was started by that wait, which never stops a task: a task running when it comes
-    /// cancels the quit and the wait goes on.
-    private var quitIsForWaitedUpdate = false
-    /// Sparkle in a public build; nil in a development build, which keeps Install Update….
-    let sparkle = YardletSparkle()
-    /// The next quit is the one Sparkle asks for after Install and Relaunch. With tasks running it
-    /// waits for them instead of offering to stop them.
-    private var quitIsForSparkleRelaunch = false
-    /// Sparkle's installer waits for Yardlet to exit to install the update and open it again, from
-    /// Install and Relaunch until its update session ends, whichever quit comes.
-    private var sparkleRelaunchIsPending = false
     /// The quit is Relaunch's (`relaunch()`): once it has stopped everything, Yardlet opens again.
     private var reopensAfterQuit = false
     /// Test seam for the destructive termination decision. Production leaves this nil and uses
@@ -255,11 +148,6 @@ final class NativeHarnessClientAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if let sparkle {
-            sparkle.willRelaunch = { [weak self] in self?.sparkleWillRelaunch() }
-            sparkle.updateCycleEnded = { [weak self] in self?.sparkleUpdateEnded() }
-            sparkle.start()
-        }
         WindowTooltipRelease.start()
         InterfaceZoomCommands.watchAlternateZoomInKey()
 #if DEBUG
@@ -329,33 +217,13 @@ final class NativeHarnessClientAppDelegate: NSObject, NSApplicationDelegate {
         if isShuttingDown { return .terminateLater }
         // A visual fixture's running tasks are only pictures: quitting it, or logging out, never asks.
         let activeSessions = model.usesVisualFixture ? [] : model.activeLocalSessions
-        let isForWaitedUpdate = quitIsForWaitedUpdate
-        let isForSparkleRelaunch = quitIsForSparkleRelaunch
-        quitIsForWaitedUpdate = false
-        quitIsForSparkleRelaunch = false
         if !activeSessions.isEmpty {
-            // The update waits for tasks to finish and never stops one: a task that started after
-            // the wait last looked cancels this quit, and the wait goes on.
-            if isForWaitedUpdate {
-                updateToInstall = nil
-                reopensAfterQuit = false
-                updateWait.keepWaiting()
-                return .terminateCancel
-            }
-            // Sparkle's installer waits for Yardlet to exit, so refusing its quit costs nothing:
-            // Yardlet waits for the tasks and then quits on its own.
-            if isForSparkleRelaunch {
-                reopensAfterQuit = false
-                waitForTasks(then: .sparkle)
-                return .terminateCancel
-            }
             let shouldTerminate = terminationPrompt?(activeSessions) ?? {
                 QuitConfirmation(active: activeSessions, continuing: model.tasksContinuingAfterRestart(),
                                  enabledSchedules: model.scheduledTasks.enabledCount)
                     .alert().runModal() == .alertFirstButtonReturn
             }()
             guard shouldTerminate else {
-                updateToInstall = nil
                 reopensAfterQuit = false
                 return .terminateCancel
             }
@@ -363,7 +231,7 @@ final class NativeHarnessClientAppDelegate: NSObject, NSApplicationDelegate {
 
         isShuttingDown = true
         // Before anything stops: which turns this quit cuts off, for the next launch to continue.
-        model.recordWorkForRestart(trigger: updateToInstall == nil && !sparkleRelaunchIsPending ? .quit : .update)
+        model.recordWorkForRestart(trigger: .quit)
         Task { @MainActor in
             NativeSurfaceResourceRegistry.shared.stopAll()
             await model.remoteControl?.shutdown()
@@ -374,106 +242,6 @@ final class NativeHarnessClientAppDelegate: NSObject, NSApplicationDelegate {
         return .terminateLater
     }
 
-    func offerStagedUpdate() {
-        Task { @MainActor in
-            let installed = Bundle.main.bundleURL
-            let identifier = Bundle.main.bundleIdentifier
-            let result = await Task.detached(priority: .userInitiated) {
-                Result<(YardletUpdater.Candidate, makerIsUnknown: Bool), Error> {
-                    let candidate = try YardletUpdater.pending(bundleIdentifier: identifier, installedBundle: installed)
-                    try YardletUpdater.verifySignature(of: candidate.bundleURL, replacing: installed)
-                    return (candidate, YardletUpdater.makerIsUnknown(installed: installed))
-                }
-            }.value
-            let alert: NSAlert
-            let candidate: YardletUpdater.Candidate?
-            // Asked as the alert opens: a task that started or ended since still counts right.
-            let hasRunningTasks = !(model?.activeLocalSessions.isEmpty ?? true)
-            switch result {
-            case let .failure(error):
-                alert = NSAlert()
-                alert.messageText = L10n.string("No update to install")
-                alert.informativeText = error.localizedDescription
-                candidate = nil
-            case let .success((value, makerIsUnknown)):
-                let date = value.builtAt?.formatted(date: .abbreviated, time: .shortened) ?? "-"
-                alert = YardletUpdateOffer.alert(build: value.build ?? "-", date: date, hasRunningTasks: hasRunningTasks,
-                                                 makerIsUnknown: makerIsUnknown)
-                candidate = value
-            }
-            // A sheet on the main window stays in front of the task it concerns; a free-standing
-            // alert can open behind other apps' windows.
-            if !QABackground.isOn { NSApp.activate(ignoringOtherApps: true) }
-            let response: NSApplication.ModalResponse
-            if let window = NSApp.mainWindow ?? NSApp.windows.first(where: { $0.canBecomeMain && $0.isVisible }) {
-                response = await alert.beginSheetModal(for: window)
-            } else {
-                response = alert.runModal()
-            }
-            guard let candidate else { return }
-            switch YardletUpdateOffer.choice(for: response, hasRunningTasks: hasRunningTasks) {
-            case .installNow:
-                updateToInstall = candidate
-                quitToInstall()
-            case .waitForTasks:
-                waitForTasks(then: .staged(candidate))
-            case .cancel:
-                return
-            }
-        }
-    }
-
-    /// The staged build's line in the sidebar and the menu bar menu.
-    var stagedUpdateLine: MenuBarMenu.UpdateLine? {
-        MenuBarMenu.UpdateLine(ready: stagedUpdate.ready, isWaiting: updateWait.isWaiting)
-    }
-
-    private func waitForTasks(then update: YardletUpdateWait.Update) {
-        updateWait.start(update, activeTasks: { [weak self] in self?.model?.activeLocalSessions.count ?? 0 },
-                         install: { [weak self] chosen in await self?.installWaitedUpdate(chosen) ?? .stop })
-    }
-
-    /// Sparkle is about to ask Yardlet to quit, to install its update and open it again.
-    func sparkleWillRelaunch() {
-        quitIsForSparkleRelaunch = true
-        sparkleRelaunchIsPending = true
-    }
-
-    /// Sparkle's update session ended without Yardlet quitting for it, as when the installer failed.
-    private func sparkleUpdateEnded() {
-        quitIsForSparkleRelaunch = false
-        sparkleRelaunchIsPending = false
-        if updateWait.update == .sparkle { updateWait.cancel() }
-    }
-
-    /// The wait found no task running: installs the update, a staged build only if it is still the
-    /// one staged.
-    private func installWaitedUpdate(_ chosen: YardletUpdateWait.Update) async -> YardletUpdateWait.Outcome {
-        guard case let .staged(chosen) = chosen else { return quitForWaitedUpdate(.sparkle) }
-        let installed = Bundle.main.bundleURL
-        let identifier = Bundle.main.bundleIdentifier
-        let staged = await Task.detached(priority: .userInitiated) { () -> YardletUpdater.Candidate? in
-            guard let candidate = try? YardletUpdater.pending(bundleIdentifier: identifier, installedBundle: installed),
-                  (try? YardletUpdater.verifySignature(of: candidate.bundleURL, replacing: installed)) != nil else { return nil }
-            return candidate
-        }.value
-        guard YardletUpdateWaitPolicy.isStillChosen(chosen, staged: staged) else {
-            NSLog("Yardlet stopped waiting to update: the staged build is no longer the one chosen")
-            return .stop
-        }
-        return quitForWaitedUpdate(.staged(chosen))
-    }
-
-    /// Quits to install `chosen` if no task runs now; otherwise the wait goes on. Sparkle's
-    /// installer, already waiting, installs its update once Yardlet has exited.
-    func quitForWaitedUpdate(_ chosen: YardletUpdateWait.Update) -> YardletUpdateWait.Outcome {
-        guard model?.activeLocalSessions.isEmpty ?? true else { return .keepWaiting }
-        if case let .staged(candidate) = chosen { updateToInstall = candidate }
-        quitIsForWaitedUpdate = true
-        quitToInstall()
-        return .quitting
-    }
-
     /// Asks AppKit to quit. Quitting waits in a nested run loop for `model.shutdown()`, which runs
     /// on the main queue. Called from a main-queue block (a task, or `DispatchQueue.main.async`),
     /// the queue cannot drain until that block returns, so nothing ever answers. A run-loop timer
@@ -482,12 +250,8 @@ final class NativeHarnessClientAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.perform(#selector(NSApplication.terminate(_:)), with: nil, afterDelay: 0)
     }
 
-    private func quitToInstall() {
-        requestTermination()
-    }
-
     /// Quits through the same path as Quit, which asks about running tasks, and opens Yardlet again once
-    /// it has exited, as the restart after an update does: drafts, windows and the turns the quit cuts
+    /// it has exited: drafts, windows and the turns the quit cuts
     /// off come back the same way.
     func relaunch() {
         Task { @MainActor in
@@ -503,25 +267,15 @@ final class NativeHarnessClientAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Starts what the quit was chosen for: the staged build's installer, which opens Yardlet again
-    /// itself, or Relaunch's reopener.
+    /// Starts what the quit was chosen for: Relaunch's reopener. Hardened fork: Yardlet installs no updates.
     private func startWhatTheQuitIsFor() {
         let reopens = reopensAfterQuit
         reopensAfterQuit = false
-        guard updateToInstall != nil else {
-            guard reopens else { return }
-            do {
-                try YardletUpdater.launchReopener(target: Bundle.main.bundleURL, processID: ProcessInfo.processInfo.processIdentifier)
-            } catch {
-                NSLog("Yardlet could not arrange to open again: %@", error.localizedDescription)
-            }
-            return
-        }
-        updateToInstall = nil
+        guard reopens else { return }
         do {
-            try YardletUpdater.launchInstaller(target: Bundle.main.bundleURL, processID: ProcessInfo.processInfo.processIdentifier)
+            try YardletRelauncher.launchReopener(target: Bundle.main.bundleURL, processID: ProcessInfo.processInfo.processIdentifier)
         } catch {
-            NSLog("Yardlet update installer could not start: %@", error.localizedDescription)
+            NSLog("Yardlet could not arrange to open again: %@", error.localizedDescription)
         }
     }
 }
@@ -551,17 +305,12 @@ struct NativeHarnessClientApp: App {
                 // open window takes it, where SwiftUI would otherwise open a window for each one. A link that launches
                 // Yardlet still gets the first window.
                 .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
-                .environment(\.yardletInstallUpdate, YardletInstallUpdateAction { [appDelegate] in appDelegate.offerStagedUpdate() })
                 .environment(\.yardletRelaunch, YardletRelaunchAction { [appDelegate] in appDelegate.relaunch() })
-                .environment(\.yardletUpdateWait, appDelegate.updateWait)
-                .environment(\.yardletSparkle, appDelegate.sparkle)
-                .environment(\.yardletStagedUpdate, appDelegate.stagedUpdate)
                 .environment(\.yardletReportProblem, reportProblem)
                 .environment(\.yardletSendFeedback, sendFeedback)
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                     model.resourceMonitor.setApplicationActive(true)
                     model.pullRequests.setApplicationActive(true)
-                    appDelegate.stagedUpdate.checkNow()
                     // The person may have changed Yardlet's badge setting in System Settings.
                     Task { await model.refreshNotificationPermission() }
                 }
@@ -600,14 +349,7 @@ struct NativeHarnessClientApp: App {
                     }
                     appDelegate.workActivity.follow(model)
                     if !model.usesVisualFixture, appDelegate.menuBar == nil {
-                        appDelegate.menuBar = MenuBarStatusItem.live(
-                            model: model, update: { [appDelegate] in appDelegate.stagedUpdateLine },
-                            installUpdate: { [appDelegate] in appDelegate.offerStagedUpdate() })
-                    }
-                    // Sparkle shows its own window for an update; a fixture or QA run never shows the
-                    // person's staged build.
-                    if !model.usesVisualFixture, !QABackground.isOn, appDelegate.sparkle == nil {
-                        appDelegate.stagedUpdate.start()
+                        appDelegate.menuBar = MenuBarStatusItem.live(model: model)
                     }
                     model.agentTools = MacAgentToolService.shared.broker
                     // The agent's first browser call finds the tabs the task's side panel saved.
@@ -624,12 +366,8 @@ struct NativeHarnessClientApp: App {
                         broker?.toolsMayHaveChanged()
                     }
                     MacAgentToolService.shared.broker.handoffs = model
-                    // The settings tools change the vault's and Sparkle's switches as Settings does.
+                    // The settings tools change the vault's switches as Settings does.
                     model.settingsVault = MacAgentToolService.shared.vault
-                    if let sparkle = appDelegate.sparkle {
-                        model.settingsUpdateChecks = YardletSettingSwitch(get: { sparkle.checksAutomatically },
-                                                                          set: { sparkle.checksAutomatically = $0 })
-                    }
                     // A browser tab waiting on the person marks its task, tells them once, and waits in its tab.
                     model.followBrowserWaits(of: MacBrowserHost.shared.client)
 #if DEBUG
@@ -775,7 +513,6 @@ struct NativeHarnessClientApp: App {
         .windowStyle(.hiddenTitleBar)
         .commands {
             YardletSettingsCommands()
-            YardletUpdateCommands(appDelegate: appDelegate, updateWait: appDelegate.updateWait)
             YardletTaskCommands()
             InterfaceZoomCommands()
             YardletWindowLayerCommands()

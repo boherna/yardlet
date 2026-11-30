@@ -418,7 +418,7 @@ final class ClaudeProviderStatusTests: XCTestCase {
         await adapter.close(handle)
     }
 
-    func testATaskLaunchesInItsSavedModeAndCanSwitchToTheBypass() async throws {
+    func testATaskLaunchesInItsSavedModeAndEntersTheBypassOnlyByLaunchingInIt() async throws {
         for (saved, launched) in [("acceptEdits", "acceptEdits"), ("manual", "default"), ("plan", "plan"),
                                   ("bypassPermissions", "bypassPermissions")] {
             let transport = FakeClaudeTransport(initializeResponse: .object([
@@ -435,8 +435,9 @@ final class ClaudeProviderStatusTests: XCTestCase {
             let arguments = ClaudeProcessTransport.arguments(for: configuration)
             let index = try XCTUnwrap(arguments.firstIndex(of: "--permission-mode"))
             XCTAssertEqual(arguments[index + 1], launched, saved)
-            // Every launch lets the session switch to the bypass later, without turning it on.
-            XCTAssertEqual(arguments.filter { $0 == "--allow-dangerously-skip-permissions" }.count, 1, saved)
+            // Hardened fork: only a launch in the bypass allows it; no other launch can be switched into it later.
+            XCTAssertEqual(arguments.filter { $0 == "--allow-dangerously-skip-permissions" }.count,
+                           launched == "bypassPermissions" ? 1 : 0, saved)
             XCTAssertFalse(arguments.contains("--dangerously-skip-permissions"), saved)
 
             // Restoring the saved option asks the CLI for nothing it already launched with.
@@ -444,14 +445,14 @@ final class ClaudeProviderStatusTests: XCTestCase {
             let subtypes = await transport.requestSubtypes
             XCTAssertFalse(subtypes.contains("set_permission_mode"), saved)
 
-            // Switching to the bypass in the running session is the CLI's own mode change.
+            // Hardened fork: a running session enters the bypass only if it launched in it; the CLI is asked nothing.
             if saved != ClaudePermissionMode.bypassPermissions {
-                let state = try await adapter.setProviderOption(id: "permissionMode", value: "bypassPermissions",
-                                                                in: handle)
+                do {
+                    _ = try await adapter.setProviderOption(id: "permissionMode", value: "bypassPermissions", in: handle)
+                    XCTFail("A session launched in \(saved) entered the bypass")
+                } catch HarnessAdapterError.capabilityUnavailable {}
                 let requests = await transport.requestedValues
-                let request = requests.last { $0["request"]?["subtype"]?.stringValue == "set_permission_mode" }
-                XCTAssertEqual(request?["request"]?["mode"]?.stringValue, "bypassPermissions", saved)
-                XCTAssertEqual(state.selectors.first { $0.id == "permissionMode" }?.currentValue, "bypassPermissions")
+                XCTAssertFalse(requests.contains { $0["request"]?["subtype"]?.stringValue == "set_permission_mode" }, saved)
             }
             do {
                 _ = try await adapter.setProviderOption(id: "permissionMode", value: "bypass", in: handle)
