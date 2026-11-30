@@ -132,85 +132,6 @@ final class HardenedForkTests: XCTestCase {
         XCTAssertEqual(session.createdAt, Date(timeIntervalSince1970: 1_796_031_674.654))
     }
 
-    func testAScheduleFoldsItsRunsUnderTheLatest() {
-        func task(_ provider: String, parent: UUID? = nil, detached: Bool = false) -> SessionRecord {
-            SessionRecord(harness: .claudeCode, workspaceURL: URL(filePath: "/tmp"), runtimeExecutableURL: URL(filePath: "/tmp/c"),
-                          title: provider, providerSessionID: provider, parentTaskID: parent, isLineageDetached: detached)
-        }
-        let first = task("a"), second = task("b"), latest = task("c"), placed = task("d", detached: true)
-        let person = task("main"), other = task("x")
-        let started = task("e", parent: person.id)
-        func run(_ schedule: String, _ day: Double) -> ScheduledRunGrouping.Run {
-            .init(scheduledTaskID: schedule, createdAt: Date(timeIntervalSince1970: day * 86_400))
-        }
-        let runs = ["a": run("brief", 1), "b": run("brief", 2), "c": run("brief", 3), "d": run("brief", 0),
-                    "e": run("brief", 4), "x": run("watch", 1)]
-        let parents = ScheduledRunGrouping.parents(runs: runs, sessions: [first, second, latest, placed, person, other, started])
-        XCTAssertEqual(parents[first.id], .some(latest.id))
-        XCTAssertEqual(parents[second.id], .some(latest.id))
-        XCTAssertNil(parents[latest.id], "The latest run is already at the top level")
-        XCTAssertNil(parents[placed.id], "A run the person placed keeps its place")
-        XCTAssertNil(parents[person.id], "Not a run")
-        XCTAssertNil(parents[other.id], "A schedule with one run stays as it is")
-        XCTAssertNil(parents[started.id], "A run another session started keeps its lineage")
-
-        // The next run takes the family over: the old head goes under it.
-        let regrouped = [first, second, latest].map { task -> SessionRecord in
-            var task = task
-            task.parentTaskID = task.id == latest.id ? nil : latest.id
-            return task
-        }
-        let newer = SessionRecord(harness: .claudeCode, workspaceURL: URL(filePath: "/tmp"),
-                                  runtimeExecutableURL: URL(filePath: "/tmp/c"), title: "f", providerSessionID: "f")
-        var next = runs
-        next["f"] = run("brief", 5)
-        let moved = ScheduledRunGrouping.parents(runs: next, sessions: regrouped + [newer])
-        XCTAssertEqual(moved[latest.id], .some(newer.id))
-        XCTAssertEqual(moved[first.id], .some(newer.id))
-        XCTAssertEqual(moved[second.id], .some(newer.id))
-        XCTAssertNil(moved[newer.id])
-    }
-
-    func testAScheduleFamilyStartsCollapsedAndAClickStillOpensIt() throws {
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: "HardenedForkTests-\(UUID().uuidString)"))
-        let store = SidebarDisclosureStore(defaults: defaults)
-        let schedule = SidebarProjection.familyKey(for: UUID()), other = SidebarProjection.familyKey(for: UUID())
-        store.defaultCollapsedKeys = [schedule]
-        XCTAssertTrue(store.isCollapsed(schedule))
-        XCTAssertFalse(store.isCollapsed(other), "Other families start open, as before")
-        XCTAssertTrue(store.disclosure.collapsedKeys.contains(schedule))
-        store.toggle(schedule)
-        XCTAssertFalse(store.isCollapsed(schedule))
-        XCTAssertFalse(store.disclosure.collapsedKeys.contains(schedule))
-        XCTAssertEqual(SidebarDisclosureStore(defaults: defaults).collapsedKeys, [schedule], "Opening it is remembered")
-        store.toggle(schedule)
-        XCTAssertTrue(store.isCollapsed(schedule))
-        store.toggle(other)
-        XCTAssertTrue(store.isCollapsed(other))
-        XCTAssertEqual(store.disclosure.collapsedKeys, [schedule, other])
-    }
-
-    func testTheHeadsAreTheRunsWithEarlierRunsUnderThem() {
-        let head = SessionRecord(harness: .claudeCode, workspaceURL: URL(filePath: "/tmp"),
-                                 runtimeExecutableURL: URL(filePath: "/tmp/c"), title: "h", providerSessionID: "h")
-        let earlier = SessionRecord(harness: .claudeCode, workspaceURL: URL(filePath: "/tmp"),
-                                    runtimeExecutableURL: URL(filePath: "/tmp/c"), title: "e", providerSessionID: "e",
-                                    parentTaskID: head.id)
-        let alone = SessionRecord(harness: .claudeCode, workspaceURL: URL(filePath: "/tmp"),
-                                  runtimeExecutableURL: URL(filePath: "/tmp/c"), title: "a", providerSessionID: "a")
-        let person = SessionRecord(harness: .claudeCode, workspaceURL: URL(filePath: "/tmp"),
-                                   runtimeExecutableURL: URL(filePath: "/tmp/c"), title: "p", providerSessionID: "p")
-        let spawned = SessionRecord(harness: .claudeCode, workspaceURL: URL(filePath: "/tmp"),
-                                    runtimeExecutableURL: URL(filePath: "/tmp/c"), title: "s", providerSessionID: "s",
-                                    parentTaskID: person.id)
-        let runs: [String: ScheduledRunGrouping.Run] = [
-            "h": .init(scheduledTaskID: "brief", createdAt: nil), "e": .init(scheduledTaskID: "brief", createdAt: nil),
-            "a": .init(scheduledTaskID: "once", createdAt: nil), "s": .init(scheduledTaskID: "watch", createdAt: nil),
-        ]
-        XCTAssertEqual(ScheduledRunGrouping.heads(runs: runs, sessions: [head, earlier, alone, person, spawned]), [head.id],
-                       "A lone run and a person's session with a run under it head no schedule family")
-    }
-
     func testTheSchedulesListEachScheduleWithItsRunsLatestFirst() {
         func task(_ provider: String, harness: HarnessKind = .claudeCode) -> SessionRecord {
             SessionRecord(harness: harness, workspaceURL: URL(filePath: "/tmp"), runtimeExecutableURL: URL(filePath: "/tmp/c"),
@@ -225,5 +146,28 @@ final class HardenedForkTests: XCTestCase {
         XCTAssertEqual(schedules.schedules.map(\.id), ["brief", "read"])
         XCTAssertEqual(schedules.schedules.first?.runTaskIDs, [new.id, old.id], "Latest first; a Codex task is no Claude run")
         XCTAssertEqual(schedules.runTaskIDs, [old.id, new.id, once.id], "The person's own task stays in the task list")
+    }
+
+    func testRunsNestedUnderTheirScheduleGoBackToTheTopLevel() {
+        func task(_ provider: String, parent: UUID? = nil, detached: Bool = false) -> SessionRecord {
+            SessionRecord(harness: .claudeCode, workspaceURL: URL(filePath: "/tmp"), runtimeExecutableURL: URL(filePath: "/tmp/c"),
+                          title: provider, providerSessionID: provider, parentTaskID: parent, isLineageDetached: detached)
+        }
+        let latest = task("latest"), person = task("person")
+        let earlier = task("earlier", parent: latest.id)
+        let placed = task("placed", parent: latest.id, detached: true)
+        let started = task("started", parent: person.id)
+        let other = task("other", parent: latest.id)
+        let runs: [String: ScheduledRunGrouping.Run] = [
+            "latest": .init(scheduledTaskID: "brief", createdAt: nil), "earlier": .init(scheduledTaskID: "brief", createdAt: nil),
+            "placed": .init(scheduledTaskID: "brief", createdAt: nil), "started": .init(scheduledTaskID: "brief", createdAt: nil),
+            "other": .init(scheduledTaskID: "watch", createdAt: nil),
+        ]
+        let moves = ScheduledRunGrouping.unnesting(runs: runs, sessions: [latest, person, earlier, placed, started, other])
+        XCTAssertEqual(moves.count, 1)
+        XCTAssertEqual(moves[earlier.id], .some(nil), "An earlier run nested under its schedule's run goes back to the top level")
+        XCTAssertNil(moves[placed.id], "A run the person placed keeps its place")
+        XCTAssertNil(moves[started.id], "A run another session started keeps its lineage")
+        XCTAssertNil(moves[other.id], "A run under another schedule's run is not this rule's")
     }
 }

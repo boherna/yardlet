@@ -37,9 +37,9 @@ extension AppModel {
 
     // MARK: - Scheduled runs
 
-    /// Folds each Claude app scheduled task's runs under its latest run (`ScheduledRunGrouping`), reading which
-    /// sessions are runs from the app's session files (read only). Run after imports and at launch, so a new run
-    /// becomes the family's head.
+    /// Reads which tasks are Claude app scheduled runs from the app's session files (read only), for the Scheduled
+    /// tasks list and the task list that leaves them out, and puts any run an earlier build nested under another run
+    /// back at the top level (`ScheduledRunGrouping`). Run after imports and at launch.
     func groupScheduledRunsFromTheClaudeApp() async {
         guard !isVisualFixture, store.sessions.contains(where: { $0.harness == .claudeCode && $0.providerSessionID != nil })
         else { return }
@@ -53,9 +53,9 @@ extension AppModel {
             }
             return runs
         }.value
-        let parents = ScheduledRunGrouping.parents(runs: runs, sessions: store.sessions)
-        if !parents.isEmpty { try? await store.setScheduledRunParents(parents) }
-        // The schedules with their runs, for the Scheduled tasks list, and the families' heads, folded until opened.
+        let unnested = ScheduledRunGrouping.unnesting(runs: runs, sessions: store.sessions)
+        if !unnested.isEmpty { try? await store.setScheduledRunParents(unnested) }
+        // The schedules with their runs, for the Scheduled tasks list.
         let schedules = ScheduledRunGrouping.schedules(runs: runs, sessions: store.sessions)
         if schedules != claudeAppSchedules { claudeAppSchedules = schedules }
     }
