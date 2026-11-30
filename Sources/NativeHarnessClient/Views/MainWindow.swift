@@ -2348,6 +2348,10 @@ struct MainWindow: View {
         }
         .onDisappear { model.mailbox.setVisible(false, window: windowID) }
         // A new mail's notification was clicked: this window shows its thread.
+        // Hardened fork: the Claude app's scheduled runs start folded under their latest run.
+        .onChange(of: model.scheduleFamilyHeads, initial: true) { _, heads in
+            sidebarDisclosure.defaultCollapsedKeys = Set(heads.map(SidebarProjection.familyKey(for:)))
+        }
         .onChange(of: model.mailReveal, initial: true) { _, thread in
             guard let thread else { return }
             model.mailReveal = nil

@@ -300,6 +300,9 @@ final class AppModel {
     @ObservationIgnored var detachedFollowInterval: Duration = .seconds(2)
     /// Where the Claude desktop app keeps its Code sessions, for importing the ones it has open.
     @ObservationIgnored var claudeDesktopSessionsRoot = ClaudeDesktopSessionCatalog.defaultRoot()
+    /// Hardened fork: the tasks heading a Claude app schedule's runs (`groupScheduledRunsFromTheClaudeApp`), whose
+    /// families the sidebar starts collapsed.
+    var scheduleFamilyHeads: Set<UUID> = []
     /// When the next pass following the Claude app's and Codex's lists may run (`SessionListFollow`).
     @ObservationIgnored var sessionListFollowSchedule = SessionListFollow.Schedule()
     /// Set once the index is restored: a pass compares the sources with the tasks Yardlet has.

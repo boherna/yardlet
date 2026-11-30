@@ -9,7 +9,7 @@ import XCTest
 /// why in its pull request.
 final class AppModelStateLintTests: XCTestCase {
     /// Stored instance properties of `AppModel`.
-    private static let storedPropertyLimit = 231
+    private static let storedPropertyLimit = 232
     /// Of those, dictionaries keyed by a `UUID`.
     private static let idKeyedDictionaryLimit = 61
 
