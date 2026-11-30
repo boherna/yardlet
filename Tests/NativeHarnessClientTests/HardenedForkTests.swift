@@ -210,4 +210,20 @@ final class HardenedForkTests: XCTestCase {
         XCTAssertEqual(ScheduledRunGrouping.heads(runs: runs, sessions: [head, earlier, alone, person, spawned]), [head.id],
                        "A lone run and a person's session with a run under it head no schedule family")
     }
+
+    func testTheSchedulesListEachScheduleWithItsRunsLatestFirst() {
+        func task(_ provider: String, harness: HarnessKind = .claudeCode) -> SessionRecord {
+            SessionRecord(harness: harness, workspaceURL: URL(filePath: "/tmp"), runtimeExecutableURL: URL(filePath: "/tmp/c"),
+                          title: provider, providerSessionID: provider)
+        }
+        let old = task("old"), new = task("new"), once = task("once"), mine = task("mine"), codex = task("cx", harness: .codex)
+        func run(_ schedule: String, _ day: Double) -> ScheduledRunGrouping.Run {
+            .init(scheduledTaskID: schedule, createdAt: Date(timeIntervalSince1970: day * 86_400))
+        }
+        let runs = ["old": run("brief", 1), "new": run("brief", 2), "once": run("read", 3), "cx": run("brief", 4)]
+        let schedules = ScheduledRunGrouping.schedules(runs: runs, sessions: [old, new, once, mine, codex])
+        XCTAssertEqual(schedules.schedules.map(\.id), ["brief", "read"])
+        XCTAssertEqual(schedules.schedules.first?.runTaskIDs, [new.id, old.id], "Latest first; a Codex task is no Claude run")
+        XCTAssertEqual(schedules.runTaskIDs, [old.id, new.id, once.id], "The person's own task stays in the task list")
+    }
 }
