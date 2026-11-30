@@ -320,11 +320,10 @@ final class SessionStore {
         return linked
     }
 
-    /// Hardened fork: nests the runs of one scheduled task under its latest run, each task under the task given
-    /// (nil: top level), as `ScheduledRunGrouping` worked out. Unlike a move in the sidebar this is not the person's
-    /// placement, so the next run can move the family under itself; a task the person placed is never touched, nor
-    /// one whose new parent would be under it. Not activity, so the tasks keep their place. Top-level moves go first,
-    /// so the family's new head is free before the others go under it.
+    /// Hardened fork: puts Claude app scheduled runs where `ScheduledRunGrouping` worked out, each under the task given
+    /// (nil: top level). Unlike a move in the sidebar this is not the person's placement; a task the person placed is
+    /// never touched, nor one whose new parent would be under it. Not activity, so the tasks keep their place.
+    /// Top-level moves go first.
     func setScheduledRunParents(_ parents: [UUID: UUID?]) async throws {
         let ordered = parents.sorted { lhs, rhs in
             if (lhs.value == nil) != (rhs.value == nil) { return lhs.value == nil }
