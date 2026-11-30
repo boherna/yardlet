@@ -2465,6 +2465,8 @@
 "Completed scheduled tasks group" = "完了";
 "%lld scheduled tasks" = "%lld 件のスケジュールタスク";
 "%lld runs" = "%lld 回実行";
+"1 run" = "1 回実行";
+"Schedules from the Claude app run there; each of their runs opens here as a task." = "Claude アプリのスケジュールはそちらで実行されます。各実行はここでタスクとして開きます。";
 "Opens the latest run" = "最新の実行を開きます";
 "Show earlier runs" = "以前の実行を表示";
 "Hide earlier runs" = "以前の実行を隠す";

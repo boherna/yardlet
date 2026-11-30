@@ -2465,6 +2465,8 @@
 "Completed scheduled tasks group" = "완료";
 "%lld scheduled tasks" = "예약된 작업 %lld개";
 "%lld runs" = "%lld회 실행";
+"1 run" = "1회 실행";
+"Schedules from the Claude app run there; each of their runs opens here as a task." = "Claude 앱의 일정은 그 앱에서 실행되며, 각 실행은 여기서 작업으로 열립니다.";
 "Opens the latest run" = "최근 실행을 엽니다";
 "Show earlier runs" = "이전 실행 보기";
 "Hide earlier runs" = "이전 실행 숨기기";
