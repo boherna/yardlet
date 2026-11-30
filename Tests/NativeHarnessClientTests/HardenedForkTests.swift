@@ -170,4 +170,44 @@ final class HardenedForkTests: XCTestCase {
         XCTAssertEqual(moved[second.id], .some(newer.id))
         XCTAssertNil(moved[newer.id])
     }
+
+    func testAScheduleFamilyStartsCollapsedAndAClickStillOpensIt() throws {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "HardenedForkTests-\(UUID().uuidString)"))
+        let store = SidebarDisclosureStore(defaults: defaults)
+        let schedule = SidebarProjection.familyKey(for: UUID()), other = SidebarProjection.familyKey(for: UUID())
+        store.defaultCollapsedKeys = [schedule]
+        XCTAssertTrue(store.isCollapsed(schedule))
+        XCTAssertFalse(store.isCollapsed(other), "Other families start open, as before")
+        XCTAssertTrue(store.disclosure.collapsedKeys.contains(schedule))
+        store.toggle(schedule)
+        XCTAssertFalse(store.isCollapsed(schedule))
+        XCTAssertFalse(store.disclosure.collapsedKeys.contains(schedule))
+        XCTAssertEqual(SidebarDisclosureStore(defaults: defaults).collapsedKeys, [schedule], "Opening it is remembered")
+        store.toggle(schedule)
+        XCTAssertTrue(store.isCollapsed(schedule))
+        store.toggle(other)
+        XCTAssertTrue(store.isCollapsed(other))
+        XCTAssertEqual(store.disclosure.collapsedKeys, [schedule, other])
+    }
+
+    func testTheHeadsAreTheRunsWithEarlierRunsUnderThem() {
+        let head = SessionRecord(harness: .claudeCode, workspaceURL: URL(filePath: "/tmp"),
+                                 runtimeExecutableURL: URL(filePath: "/tmp/c"), title: "h", providerSessionID: "h")
+        let earlier = SessionRecord(harness: .claudeCode, workspaceURL: URL(filePath: "/tmp"),
+                                    runtimeExecutableURL: URL(filePath: "/tmp/c"), title: "e", providerSessionID: "e",
+                                    parentTaskID: head.id)
+        let alone = SessionRecord(harness: .claudeCode, workspaceURL: URL(filePath: "/tmp"),
+                                  runtimeExecutableURL: URL(filePath: "/tmp/c"), title: "a", providerSessionID: "a")
+        let person = SessionRecord(harness: .claudeCode, workspaceURL: URL(filePath: "/tmp"),
+                                   runtimeExecutableURL: URL(filePath: "/tmp/c"), title: "p", providerSessionID: "p")
+        let spawned = SessionRecord(harness: .claudeCode, workspaceURL: URL(filePath: "/tmp"),
+                                    runtimeExecutableURL: URL(filePath: "/tmp/c"), title: "s", providerSessionID: "s",
+                                    parentTaskID: person.id)
+        let runs: [String: ScheduledRunGrouping.Run] = [
+            "h": .init(scheduledTaskID: "brief", createdAt: nil), "e": .init(scheduledTaskID: "brief", createdAt: nil),
+            "a": .init(scheduledTaskID: "once", createdAt: nil), "s": .init(scheduledTaskID: "watch", createdAt: nil),
+        ]
+        XCTAssertEqual(ScheduledRunGrouping.heads(runs: runs, sessions: [head, earlier, alone, person, spawned]), [head.id],
+                       "A lone run and a person's session with a run under it head no schedule family")
+    }
 }

@@ -12,6 +12,9 @@ final class SidebarDisclosureStore {
 
     private(set) var collapsedKeys: Set<String>
     private(set) var revealedPages: [String: Int] = [:]
+    /// Hardened fork: keys that start collapsed (the families of the Claude app's scheduled runs). For these the
+    /// remembered key means the person opened it, so a click still flips it; the rest work as before.
+    var defaultCollapsedKeys: Set<String> = []
 
     @ObservationIgnored private let defaults: UserDefaults?
 
@@ -25,14 +28,14 @@ final class SidebarDisclosureStore {
     /// The state the sidebar layout reads, with the Codex app's row limit.
     var disclosure: SidebarDisclosure {
         SidebarDisclosure(
-            collapsedKeys: collapsedKeys,
+            collapsedKeys: collapsedKeys.symmetricDifference(defaultCollapsedKeys),
             revealedPages: revealedPages,
             rowLimit: SidebarDisclosure.codexRowLimit
         )
     }
 
     func isCollapsed(_ key: String) -> Bool {
-        collapsedKeys.contains(key)
+        collapsedKeys.contains(key) != defaultCollapsedKeys.contains(key)
     }
 
     func toggle(_ key: String) {
@@ -42,13 +45,17 @@ final class SidebarDisclosureStore {
     /// Collapsing also forgets "Show more", as the Codex app does.
     func collapse(_ key: String) {
         revealedPages[key] = nil
-        guard collapsedKeys.insert(key).inserted else { return }
-        persist()
+        remember(key, !defaultCollapsedKeys.contains(key))
     }
 
     func expand(_ key: String) {
-        guard collapsedKeys.remove(key) != nil else { return }
-        persist()
+        remember(key, defaultCollapsedKeys.contains(key))
+    }
+
+    /// Keeps `key` among the remembered keys or not, and saves only a change.
+    private func remember(_ key: String, _ kept: Bool) {
+        let changed = kept ? collapsedKeys.insert(key).inserted : collapsedKeys.remove(key) != nil
+        if changed { persist() }
     }
 
     /// Lists ten more of the project's rows.
