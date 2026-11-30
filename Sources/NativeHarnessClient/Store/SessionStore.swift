@@ -320,6 +320,28 @@ final class SessionStore {
         return linked
     }
 
+    /// Hardened fork: nests the runs of one scheduled task under its latest run, each task under the task given
+    /// (nil: top level), as `ScheduledRunGrouping` worked out. Unlike a move in the sidebar this is not the person's
+    /// placement, so the next run can move the family under itself; a task the person placed is never touched, nor
+    /// one whose new parent would be under it. Not activity, so the tasks keep their place. Top-level moves go first,
+    /// so the family's new head is free before the others go under it.
+    func setScheduledRunParents(_ parents: [UUID: UUID?]) async throws {
+        let ordered = parents.sorted { lhs, rhs in
+            if (lhs.value == nil) != (rhs.value == nil) { return lhs.value == nil }
+            return lhs.key.uuidString < rhs.key.uuidString
+        }
+        for (child, parent) in ordered {
+            guard let current = sessions.first(where: { $0.id == child }), !current.isLineageDetached,
+                  current.parentTaskID != parent else { continue }
+            if let parent {
+                guard parent != child, sessions.contains(where: { $0.id == parent }),
+                      !TaskLineage.isAncestor(child, of: parent, in: sessions, archivedParents: archivedParentIDs)
+                else { continue }
+            }
+            try await modify(child) { if !$0.isLineageDetached { $0.parentTaskID = parent } }
+        }
+    }
+
     /// "Detach to top level": the task leaves the family it is listed in and stays at the top level,
     /// as the Claude app records `lineageDetached`; links read later are not recorded for it
     /// (`linkParents`). Detaching is not activity, so the task keeps its place; the tasks started
