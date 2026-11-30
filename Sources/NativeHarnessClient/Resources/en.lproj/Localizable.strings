@@ -2565,6 +2565,11 @@
 "Off scheduled tasks group" = "Off";
 "Completed scheduled tasks group" = "Completed";
 "%lld scheduled tasks" = "%lld scheduled tasks";
+"%lld runs" = "%lld runs";
+"Opens the latest run" = "Opens the latest run";
+"Show earlier runs" = "Show earlier runs";
+"Hide earlier runs" = "Hide earlier runs";
+"Run of %@" = "Run of %@";
 "%@ options" = "%@ options";
 "Delete All…" = "Delete All…";
 "Delete %lld completed scheduled tasks?" = "Delete %lld completed scheduled tasks?";

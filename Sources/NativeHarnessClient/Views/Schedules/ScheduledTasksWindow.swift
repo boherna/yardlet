@@ -13,6 +13,7 @@ struct ScheduledTasksSidebar: View {
         ScheduledTaskList(
             schedules: center.schedules,
             sessionJobs: model.scheduledSessionJobs,
+            claudeAppGroups: claudeAppGroups(),
             selection: state.selection,
             startingIDs: center.startingIDs,
             now: center.displayNow,
@@ -21,6 +22,23 @@ struct ScheduledTasksSidebar: View {
             expandedSections: $state.expandedSections,
             onBack: onBack,
             actions: actions)
+    }
+
+    /// Hardened fork: the Claude app's schedules by the project their runs are listed in, each with its runs latest
+    /// first; projects by name, a project's schedules by their latest run.
+    private func claudeAppGroups() -> [ClaudeAppScheduleGroup] {
+        let schedules = model.claudeAppSchedules.schedules
+        guard !schedules.isEmpty else { return [] }
+        let byID = Dictionary(model.store.sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var groups: [String: [ClaudeAppScheduleItem]] = [:]
+        for schedule in schedules {
+            let runs = schedule.runTaskIDs.compactMap { byID[$0] }
+            guard let latest = runs.first else { continue }
+            groups[model.projects.displayName(for: latest), default: []].append(ClaudeAppScheduleItem(id: schedule.id, runs: runs))
+        }
+        return groups.map { project, items in
+            ClaudeAppScheduleGroup(project: project, schedules: items.sorted { $0.latest.updatedAt > $1.latest.updatedAt })
+        }.sorted { $0.project.localizedStandardCompare($1.project) == .orderedAscending }
     }
 
     /// The titles of the tasks schedules continue, read in one pass over the tasks.

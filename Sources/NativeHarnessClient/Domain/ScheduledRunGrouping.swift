@@ -11,6 +11,24 @@ enum ScheduledRunGrouping {
         let createdAt: Date?
     }
 
+    /// The Claude app's schedules as Yardlet holds their runs: what the Scheduled tasks list shows, grouped by project,
+    /// and what the task list leaves out (`runTaskIDs`).
+    static func schedules(runs: [String: Run], sessions: [SessionRecord]) -> ClaudeAppSchedules {
+        let byProvider = Dictionary(runs.map { ($0.key.lowercased(), $0.value) }, uniquingKeysWith: { first, _ in first })
+        var families: [String: [(task: SessionRecord, run: Run)]] = [:]
+        for session in sessions where session.harness == .claudeCode {
+            guard let provider = session.providerSessionID?.lowercased(), let run = byProvider[provider] else { continue }
+            families[run.scheduledTaskID, default: []].append((session, run))
+        }
+        let schedules = families.map { id, members in
+            ClaudeAppSchedules.Schedule(id: id, runTaskIDs: members.sorted { lhs, rhs in
+                let left = lhs.run.createdAt ?? lhs.task.createdAt, right = rhs.run.createdAt ?? rhs.task.createdAt
+                return left == right ? lhs.task.id.uuidString > rhs.task.id.uuidString : left > right
+            }.map(\.task.id))
+        }.sorted { $0.id < $1.id }
+        return ClaudeAppSchedules(schedules: schedules, heads: heads(runs: runs, sessions: sessions))
+    }
+
     /// The tasks that head a schedule's family as `sessions` stand: a run at the top level with another run of its
     /// schedule nested under it.
     static func heads(runs: [String: Run], sessions: [SessionRecord]) -> Set<UUID> {
@@ -63,4 +81,21 @@ enum ScheduledRunGrouping {
         }
         return result
     }
+}
+
+/// Hardened fork: the Claude app's scheduled tasks as Yardlet holds their runs (`ScheduledRunGrouping.schedules`).
+struct ClaudeAppSchedules: Equatable, Sendable {
+    struct Schedule: Equatable, Sendable, Identifiable {
+        /// The app's `scheduledTaskId`.
+        let id: String
+        /// The tasks of its runs, latest first.
+        var runTaskIDs: [UUID]
+    }
+
+    var schedules: [Schedule] = []
+    /// The runs other runs of the same schedule are nested under, whose families start collapsed.
+    var heads: Set<UUID> = []
+
+    /// Every run's task, which the task list leaves to the Scheduled tasks list.
+    var runTaskIDs: Set<UUID> { Set(schedules.flatMap(\.runTaskIDs)) }
 }

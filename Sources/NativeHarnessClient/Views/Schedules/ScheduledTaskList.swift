@@ -13,6 +13,8 @@ import SwiftUI
 struct ScheduledTaskList: View {
     let schedules: [ScheduledTask]
     var sessionJobs: [ScheduledSessionJob] = []
+    /// Hardened fork: the Claude app's scheduled tasks, by the project their runs belong to.
+    var claudeAppGroups: [ClaudeAppScheduleGroup] = []
     let selection: UUID?
     let startingIDs: Set<UUID>
     let now: Date
@@ -24,6 +26,8 @@ struct ScheduledTaskList: View {
     let onBack: () -> Void
     let actions: ScheduledTaskActions
     var calendar: Calendar = .autoupdatingCurrent
+    /// The Claude app schedules whose earlier runs are listed.
+    @State private var openClaudeAppSchedules: Set<String> = []
     @Environment(\.yardletInterfaceScale) private var interfaceScale
 
     var body: some View {
@@ -53,9 +57,9 @@ struct ScheduledTaskList: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: SidebarMetrics.rowSpacing) {
-                    if schedules.isEmpty, sessionJobs.isEmpty {
+                    if schedules.isEmpty, sessionJobs.isEmpty, claudeAppGroups.isEmpty {
                         emptyLine(L10n.string("No scheduled tasks."))
-                    } else if sections.upcoming.isEmpty, sessionJobs.isEmpty {
+                    } else if sections.upcoming.isEmpty, sessionJobs.isEmpty, claudeAppGroups.isEmpty {
                         emptyLine(L10n.string("No scheduled task will run."))
                     }
                     let days = sections.upcomingByDay(now: now, calendar: calendar)
@@ -70,6 +74,23 @@ struct ScheduledTaskList: View {
                         }) { item in
                             ScheduledSessionJobRow(item: item, now: now, calendar: calendar,
                                                    open: { actions.openTask(item.session.id) })
+                                .padding(.horizontal, 4)
+                        }
+                    }
+                    ForEach(Array(claudeAppGroups.enumerated()), id: \.element.project) { index, group in
+                        groupHeader(group.project, isFirst: days.isEmpty && sessionJobs.isEmpty && index == 0)
+                        ForEach(group.schedules) { item in
+                            ClaudeAppScheduleRow(
+                                item: item, now: now, calendar: calendar,
+                                isOpen: openClaudeAppSchedules.contains(item.id),
+                                toggle: {
+                                    if openClaudeAppSchedules.contains(item.id) {
+                                        openClaudeAppSchedules.remove(item.id)
+                                    } else {
+                                        openClaudeAppSchedules.insert(item.id)
+                                    }
+                                },
+                                open: { actions.openTask($0) })
                                 .padding(.horizontal, 4)
                         }
                     }
@@ -445,5 +466,127 @@ struct ScheduledTaskMenuItems: View {
         Divider()
         Button(L10n.string("Delete…"), role: .destructive) { actions.delete(schedule.id) }
             .disabled(!actions.canEdit)
+    }
+}
+
+/// Hardened fork: one Claude app scheduled task in the Scheduled tasks list, by its runs in Yardlet.
+struct ClaudeAppScheduleItem: Identifiable, Equatable {
+    /// The app's `scheduledTaskId`.
+    let id: String
+    /// Its runs' tasks, latest first; never empty.
+    let runs: [SessionRecord]
+
+    var latest: SessionRecord { runs[0] }
+}
+
+/// Hardened fork: the Claude app's scheduled tasks whose runs are listed in one project.
+struct ClaudeAppScheduleGroup: Equatable {
+    let project: String
+    let schedules: [ClaudeAppScheduleItem]
+}
+
+/// Hardened fork: a Claude app scheduled task: its name with how many times it ran and when it last ran. A click opens
+/// the latest run; the caret lists the earlier ones, each opening its own task.
+struct ClaudeAppScheduleRow: View {
+    let item: ClaudeAppScheduleItem
+    let now: Date
+    var calendar: Calendar = .autoupdatingCurrent
+    let isOpen: Bool
+    let toggle: () -> Void
+    let open: (UUID) -> Void
+    @State private var isHovering = false
+    @Environment(\.yardletInterfaceScale) private var interfaceScale
+
+    private var detail: String {
+        [L10n.format("%lld runs", Int64(item.runs.count)),
+         ScheduleText.lastRun(at: item.latest.updatedAt, now: now, calendar: calendar)].joined(separator: " · ")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: SidebarMetrics.rowSpacing) {
+            HStack(spacing: 0) {
+                Button { open(item.latest.id) } label: {
+                    HStack(spacing: 0) {
+                        SidebarRowLeading {
+                            HarnessIdentityIcon(harness: item.latest.harness,
+                                                size: SidebarMetrics.nestedIconSize * interfaceScale)
+                        }
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(item.latest.title)
+                                .font(.system(size: 13 * interfaceScale))
+                                .lineLimit(1)
+                            Text(detail)
+                                .font(.system(size: 11 * interfaceScale))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help([item.latest.title, detail].joined(separator: "\n"))
+                .accessibilityLabel(item.latest.title)
+                .accessibilityValue(detail)
+                .accessibilityHint(L10n.string("Opens the latest run"))
+                if item.runs.count > 1 {
+                    Button(action: toggle) {
+                        DisclosureCaret(isOpen: isOpen, size: 8 * interfaceScale)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .parityPointer()
+                    .help(L10n.string(isOpen ? "Hide earlier runs" : "Show earlier runs"))
+                    .accessibilityLabel(L10n.string(isOpen ? "Hide earlier runs" : "Show earlier runs"))
+                }
+            }
+            .padding(.trailing, SidebarMetrics.rowTrailingPadding)
+            .frame(height: SidebarMetrics.twoLineRowHeight * interfaceScale)
+            .background(isHovering ? ParityTheme.hoverFill : .clear, in: SidebarMetrics.rowShape())
+            .onHover { isHovering = $0 }
+            if isOpen {
+                ForEach(item.runs.dropFirst(), id: \.id) { run in
+                    ClaudeAppRunRow(run: run, now: now, calendar: calendar) { open(run.id) }
+                }
+            }
+        }
+    }
+}
+
+/// Hardened fork: one earlier run of a Claude app scheduled task, by when it ran; a click opens its task.
+private struct ClaudeAppRunRow: View {
+    let run: SessionRecord
+    let now: Date
+    let calendar: Calendar
+    let open: () -> Void
+    @State private var isHovering = false
+    @Environment(\.yardletInterfaceScale) private var interfaceScale
+
+    var body: some View {
+        let when = ScheduleText.moment(run.updatedAt, relativeTo: now, calendar: calendar)
+        Button(action: open) {
+            HStack(spacing: 6) {
+                Image(systemName: "clock")
+                    .font(.system(size: 10 * interfaceScale))
+                    .foregroundStyle(.tertiary)
+                Text(when)
+                    .font(.system(size: 12 * interfaceScale))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.leading, 34 * interfaceScale)
+            .padding(.trailing, SidebarMetrics.rowTrailingPadding)
+            .frame(height: 24 * interfaceScale)
+            .contentShape(Rectangle())
+            .background(isHovering ? ParityTheme.hoverFill : .clear, in: SidebarMetrics.rowShape())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+        .help(run.title)
+        .accessibilityLabel(L10n.format("Run of %@", when))
     }
 }
