@@ -1,7 +1,6 @@
 #!/bin/zsh
 # Signs an assembled Yardlet bundle from the inside out (docs/BROWSER_HOST.md §7): the CEF
-# framework's libraries, the framework, the helper apps, the browser host, Sparkle's helpers and
-# framework, the MCP server, the lid helper, the simulator host, Yardlet Agents, then the app. Each bundle keeps the
+# framework's libraries, the framework, the helper apps, the browser host, the MCP server, the lid helper, the simulator host, Yardlet Agents, then the app. Each bundle keeps the
 # identifier in its own Info.plist, so a QA copy under another identifier
 # (scripts/browser-host-qa/prepare-qa.sh) signs the same way.
 #
@@ -45,7 +44,6 @@ LID_HELPER="$APP/Contents/Helpers/yardlet-lid-helper"
 SIMULATOR_HOST="$APP/Contents/Helpers/Yardlet Simulator Host.app"
 AGENT_HOST="$APP/Contents/Helpers/Yardlet Agents.app"
 LAUNCH_DAEMONS="$APP/Contents/Library/LaunchDaemons"
-SPARKLE="$APP/Contents/Frameworks/Sparkle.framework"
 
 if [[ "$IDENTITY" == "-" ]]; then
     [[ -z "$PROFILE" ]] || { print -u2 "error: YARDLET_PROVISIONING_PROFILE needs YARDLET_SIGNING_IDENTITY"; exit 1; }
@@ -69,7 +67,6 @@ if [[ "$IDENTITY" == "-" ]]; then
         rm -f "$HOST_APP/Contents/embedded.provisionprofile"
         sign "$(plist_value CFBundleIdentifier "$HOST_APP/Contents/Info.plist")" "$HOST_APP"
     fi
-    # Sparkle comes signed ad-hoc by its authors and stays so.
     # A bare executable has no Info.plist to name it, so the identifier is given explicitly.
     [[ -f "$MCP" ]] && sign "$APP_IDENTIFIER.mcp" "$MCP" --identifier "$APP_IDENTIFIER.mcp"
     # The lid helper's identifier is its launchd label, which the app's XPC connection requires.
@@ -196,23 +193,6 @@ if [[ -d "$HOST_APP" ]]; then
         esac
     done
     sign_runtime --entitlements "$HOST_ENTITLEMENTS" "$HOST_APP"
-fi
-if [[ -d "$SPARKLE" ]]; then
-    # Sparkle's documented order for signing it with your own identity
-    # (sparkle-project.org/documentation/sandboxing/#code-signing): its XPC services, the installer
-    # and its progress app, then the framework. Its installer must carry this team's signature for
-    # the update to be swapped in atomically. The Downloader service keeps the entitlements Sparkle
-    # gave it; the installer's ad-hoc application identifier, which only a provisioning profile
-    # could grant under Developer ID, is not kept.
-    for service in "$SPARKLE"/Versions/B/XPCServices/*.xpc(N); do
-        case ${service:t} in
-            Downloader.xpc) sign_runtime --preserve-metadata=entitlements "$service" ;;
-            *) sign_runtime "$service" ;;
-        esac
-    done
-    sign_runtime "$SPARKLE/Versions/B/Autoupdate"
-    sign_runtime "$SPARKLE/Versions/B/Updater.app"
-    sign_runtime "$SPARKLE"
 fi
 [[ -f "$MCP" ]] && sign_runtime --identifier "$APP_IDENTIFIER.mcp" "$MCP"
 [[ -f "$LID_HELPER" ]] && sign_runtime --identifier "$APP_IDENTIFIER.lid-helper" "$LID_HELPER"

@@ -249,14 +249,18 @@ final class RemoteAccountTests: XCTestCase {
         StubRelay.grantKey = RemoteEncoding.base64url(peer.publicKey)
         let localMac = try JSONDecoder().decode(RemoteAccountClient.Mac.self,
                                                 from: JSONSerialization.data(withJSONObject: StubRelay.macs[0]))
+        // Hardened fork: no grant is asked for, and one a device brings enrolls nothing: the link waits for the number.
         let grant = try await service.accountGrant(for: localMac, key: peer.publicKey, accountID: "ACC")
+        XCTAssertNil(grant)
+        XCTAssertFalse(StubRelay.calls.contains { $0.hasSuffix("/link-grants") })
         var hello = RemoteHandshakeHello(name: "Laptop", platform: "macos", link: true,
                                          linkCommit: RemoteEncoding.base64url(Data(RemoteRandom.bytes(32))))
-        hello.accountGrant = try XCTUnwrap(grant)
+        hello.accountGrant = String(repeating: "A", count: 43)
         let enrolled = try await PipePhone.connect(server: service.server, macStatic: identity.noise, phoneKey: peer,
                                                     hello: hello, targetKey: identity.noise.publicKey, expectsReply: true)
-        XCTAssertTrue(enrolled.reply.ok)
-        XCTAssertTrue(StubRelay.calls.contains("POST /v1/account/macs/\(identity.room)/link-grants/redeem"))
+        XCTAssertFalse(enrolled.reply.ok, "Waiting for the person, not enrolled")
+        XCTAssertFalse(StubRelay.calls.contains { $0.hasSuffix("/link-grants/redeem") })
+        await service.answerLink(approve: false)
 
         await service.signOut()
         XCTAssertNil(service.account)

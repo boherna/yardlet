@@ -12,12 +12,7 @@ final class MenuBarRenderingTests: XCTestCase {
     func testTheMenuDrawsWithItsSectionsUsageAndEndInBothAppearances() throws {
         let directory = try WindowlessRender.directory("menu-bar-qa")
         let model = fixtureModel()
-        // With a staged build ready to install: "Restart to update" before Quit.
-        let controller = MenuBarMenuController(content: {
-            var menu = model.menuBarMenu(now: self.now)
-            menu.update = .ready(build: "abc1234")
-            return menu
-        }, actions: .init())
+        let controller = MenuBarMenuController(content: { model.menuBarMenu(now: self.now) }, actions: .init())
         controller.menuNeedsUpdate(controller.menu)
         let lines = MenuLine.lines(controller.menu.items)
         let empty = MenuBarMenuController(content: { .empty }, actions: .init())
@@ -73,25 +68,7 @@ final class MenuBarRenderingTests: XCTestCase {
         let switches = elements.filter { $0.role == NSAccessibility.Role.checkBox.rawValue }
         XCTAssertEqual(switches.first?.label, L10n.string("Show Yardlet in the menu bar"), elements.description)
         XCTAssertFalse(switches.contains { $0.label == L10n.string("Automatically check for updates") },
-                       "A development build has no Sparkle switch")
-
-        // A build with Sparkle's feed and key; the updater is made but never started.
-        let sparkle = try XCTUnwrap(YardletSparkle(info: ["SUFeedURL": "https://example.invalid/appcast.xml",
-                                                          "SUPublicEDKey": "AAAA"]))
-        XCTAssertNil(YardletSparkle(info: ["SUFeedURL": "https://example.invalid/appcast.xml"]), "No key, no updater")
-        try WindowlessRender.hostedInBothAppearances("settings-general-updates", in: directory, size: size) { appearance in
-            SettingsCenterView(notificationCenter: MenuBarQuietNotificationCenter())
-                .environment(\.yardletSparkle, sparkle)
-                .environment(\.colorScheme, appearance.colorScheme)
-        }
-        let updates = WindowlessRender.Host(SettingsCenterView(notificationCenter: MenuBarQuietNotificationCenter())
-            .environment(\.yardletSparkle, sparkle), size: size)
-        defer { updates.close() }
-        updates.settle()
-        let updateSwitches = updates.accessibilityElements().filter { $0.role == NSAccessibility.Role.checkBox.rawValue }
-        XCTAssertEqual(updateSwitches.prefix(5).map(\.label), [L10n.string("Show Yardlet in the menu bar"), L10n.string("Mailbox"),
-            L10n.string("Calendar"), L10n.string("Simulator"), L10n.string("Automatically check for updates")],
-            "Sparkle's switch closes the App heading's rows")
+                       "Hardened fork: no update switch in any build")
     }
 
     func testTheLidSettingAndItsMenuLinesDraw() throws {

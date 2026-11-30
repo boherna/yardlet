@@ -464,11 +464,9 @@ final class AppModel {
     var lidSleepHelper: LidSleepHelper?
     /// Settings › General › "Launch at login"; nil in a fixture, a test or a copy that cannot be a login item.
     var launchAtLogin: LaunchAtLogin?
-    /// The vault for agents and Sparkle's automatic update checks, as Settings binds them, for the agent's
-    /// settings tools (`settingsContext`). The app sets them; nil in tests and fixtures, and in a build without
-    /// Sparkle, where those settings are left out.
+    /// The vault for agents, as Settings binds it, for the agent's settings tools (`settingsContext`). The app sets
+    /// it; nil in tests and fixtures, where those settings are left out.
     @ObservationIgnored var settingsVault: VaultCenter?
-    @ObservationIgnored var settingsUpdateChecks: YardletSettingSwitch?
     /// Harness CLI update checks (Settings › CLI Updates). The app sets it after restoring the index;
     /// nil in tests and fixtures.
     var cliUpdates: CLIUpdateCenter?

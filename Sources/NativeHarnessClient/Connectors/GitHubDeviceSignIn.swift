@@ -25,9 +25,10 @@ enum GitHubDeviceSignIn {
         )
     }
 
-    /// The scopes a personal access token for GitHub's MCP server usually has: repositories,
-    /// organization membership, and Actions workflows. The server offers the tools these allow.
-    static let scope = "repo read:org workflow"
+    /// The scopes a personal access token for GitHub's MCP server usually has: repositories and
+    /// organization membership. The server offers the tools these allow. Hardened fork: no `workflow`,
+    /// so an agent using the connector cannot rewrite a repository's GitHub Actions workflows.
+    static let scope = "repo read:org"
 
     /// The client ID a build carries, from `YardletGitHubOAuthClientID` in Info.plist.
     static let clientIDKey = "YardletGitHubOAuthClientID"

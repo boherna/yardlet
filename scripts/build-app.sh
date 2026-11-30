@@ -47,10 +47,13 @@ else
     fi
     case ${ARCHS[1]:-$(/usr/bin/uname -m)} in
         arm64)
-            CEF_NAME="cef_binary_${CEF_VERSION}_macosarm64_yardlet_minimal"
-            CEF_ARCHIVE_URL="https://github.com/zzunkie/yardlet/releases/download/cef-154.0.28-yardlet/cef_binary_154.0.28%2Bg564dd6c%2Bchromium-154.0.8037.58_macosarm64_yardlet_minimal.tar.bz2"
-            CEF_ARCHIVE_SHA256="e5934e060d50c548e8a19247215f047a6d8cbe15414d61ecc4b7c3e74692fae3"
-            CEF_FRAMEWORK_SHA256="5b5913af6eb22b43c1c6ab4f7f7467a1a775fa4a2e7d99c6a4337bc7b122c994"
+            # Hardened fork: CEF's own minimal distribution from CEF's download site, as on Intel, instead of
+            # upstream's build from its maintainer. Its SHA-1 matched f7c50c2719deb8aa0c78de517c1228d0b8c3fced in
+            # https://cef-builds.spotifycdn.com/index.json. No H.264/AAC and no Touch ID passkeys in the browser.
+            CEF_NAME="cef_binary_${CEF_VERSION}_macosarm64_minimal"
+            CEF_ARCHIVE_URL="https://cef-builds.spotifycdn.com/cef_binary_154.0.28%2Bg564dd6c%2Bchromium-154.0.8037.58_macosarm64_minimal.tar.bz2"
+            CEF_ARCHIVE_SHA256="fbdb08cd675c39ce9d5877e34331bc5c29a6c62897bb8358a9eab8100bf21230"
+            CEF_FRAMEWORK_SHA256="e2f817695b598f92dcc671238e508a7d7b984983072c36d5257d6c67ff776112"
             ;;
         x86_64)
             CEF_NAME="cef_binary_${CEF_VERSION}_macosx64_minimal"
@@ -209,25 +212,8 @@ else
     echo "Microsoft app: none built in (Packaging/MicrosoftOAuthClient.json is absent)" >&2
 fi
 
-# Sparkle updates (README "Updates") only in a bundle built with both the appcast's address and the
-# public EdDSA key, as scripts/release.sh builds it. Without them the bundle carries Sparkle's
-# framework unused: no Sparkle item, no update request, and Install Update… as before.
-SPARKLE_FEED_URL=${YARDLET_SPARKLE_FEED_URL:-}
-SPARKLE_PUBLIC_KEY=${YARDLET_SPARKLE_PUBLIC_KEY:-}
-if [[ -n "$SPARKLE_FEED_URL" || -n "$SPARKLE_PUBLIC_KEY" ]]; then
-    [[ -n "$SPARKLE_FEED_URL" && -n "$SPARKLE_PUBLIC_KEY" ]] || {
-        echo "error: Sparkle needs both YARDLET_SPARKLE_FEED_URL and YARDLET_SPARKLE_PUBLIC_KEY" >&2; exit 1; }
-    # Checking and downloading in the background are on by default, as in the Codex and Claude apps;
-    # Settings › General turns checking off.
-    /usr/libexec/PlistBuddy -c "Add :SUFeedURL string $SPARKLE_FEED_URL" \
-        -c "Add :SUPublicEDKey string $SPARKLE_PUBLIC_KEY" \
-        -c "Add :SUEnableAutomaticChecks bool true" \
-        -c "Add :SUAutomaticallyUpdate bool true" \
-        -c "Add :SUVerifyUpdateBeforeExtraction bool true" "$CONTENTS_DIR/Info.plist"
-    echo "Sparkle updates: $SPARKLE_FEED_URL" >&2
-else
-    echo "Sparkle updates: off (no YARDLET_SPARKLE_FEED_URL and YARDLET_SPARKLE_PUBLIC_KEY)" >&2
-fi
+# Hardened fork: no Sparkle and no update feed. Yardlet never updates itself; rebuild it from source.
+
 # The Yardlet relay for phones away from this network (relay/README.md):
 # YARDLET_RELAY_URL, which scripts/release.sh sets to https://relay.yardlet.app, or the first line of
 # Packaging/RelayURL (out of git, for other builds). Without either the bundle carries none and phones
@@ -422,7 +408,6 @@ if [[ -n "$CEF_DIR" ]]; then
         "$PROJECT_ROOT/Packaging/CEF/BrowserHost-Info.plist" > "$HOST_APP/Contents/Info.plist"
 fi
 mkdir -p "$FRAMEWORKS_DIR"
-/usr/bin/ditto "$BIN_DIR/Sparkle.framework" "$FRAMEWORKS_DIR/Sparkle.framework"
 
 # Inside out, ad-hoc unless YARDLET_SIGNING_IDENTITY names an identity (hardened runtime,
 # entitlements, and the browser host's provisioning profile; see the script).

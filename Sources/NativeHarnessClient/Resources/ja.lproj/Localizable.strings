@@ -593,6 +593,7 @@
 "Skills, agents, plugins, hooks, and MCP remain owned by Claude Code settings." = "スキル、エージェント、プラグイン、フック、および MCP は引き続き Claude Code の設定で管理されます。";
 "Claude Code session setting updated" = "Claude Code セッション設定を更新しました";
 "Claude Code does not expose that setting" = "Claude Code はその設定に対応していません";
+"Bypass permissions can only be chosen when a Claude Code task starts" = "「権限をバイパス」は Claude Code のタスクを開始するときにのみ選べます";
 "Claude Code does not expose that action in this session protocol" = "Claude Code はこのセッションプロトコルでそのアクションに対応していません";
 "This harness does not expose live session controls" = "このハーネスはライブセッションコントロールを公開していません";
 "%@ preserves its model and mode inside the harness; its current headless protocol does not expose live selectors." = "%@ はハーネス内でモデルとモードを保持しますが、現在のヘッドレスプロトコルではライブセレクタを公開していません。";

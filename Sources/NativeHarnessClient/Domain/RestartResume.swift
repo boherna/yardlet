@@ -11,8 +11,8 @@ enum RestartResumePreference {
     }
 }
 
-/// Why Yardlet quit, as the record says it. Only a quit to install an update (Install Update…, or
-/// Sparkle's Install and Relaunch) sets `.update`.
+/// Why Yardlet quit, as the record says it. Hardened fork: Yardlet installs no updates, so nothing sets `.update`;
+/// the case stays so records written by upstream builds still read.
 enum RestartTrigger: String, Codable, Equatable, Sendable {
     case quit
     case update

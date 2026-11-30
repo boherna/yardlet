@@ -494,12 +494,6 @@ struct TaskSidebar: View {
 
             Rectangle().fill(ParityTheme.separator).frame(height: 1)
 
-            // A staged build ready to install, over the footer as the Claude app's update strip is.
-            if let update = accountMenu.update() {
-                SidebarUpdateStrip(line: update) { accountMenu.onSelect(.installUpdate) }
-                    .padding(.horizontal, 4)
-                    .padding(.top, 6)
-            }
             // The person on this Mac, whose menu holds Settings, the accounts, archived tasks and the
             // other app-wide places, then Settings and Feedback as icons.
             Group {

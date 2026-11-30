@@ -593,6 +593,7 @@
 "Skills, agents, plugins, hooks, and MCP remain owned by Claude Code settings." = "技能、代理、插件、钩子和 MCP 仍由 Claude Code 设置管理。";
 "Claude Code session setting updated" = "Claude Code 会话设置已更新";
 "Claude Code does not expose that setting" = "Claude Code 不支持该设置";
+"Bypass permissions can only be chosen when a Claude Code task starts" = "“绕过权限”只能在 Claude Code 任务开始时选择";
 "Claude Code does not expose that action in this session protocol" = "Claude Code 在此会话协议中不支持该操作";
 "This harness does not expose live session controls" = "此引擎不提供实时会话控制项";
 "%@ preserves its model and mode inside the harness; its current headless protocol does not expose live selectors." = "%@ 会在引擎内部保留其模型和模式；其当前的无头协议不提供实时选择器。";

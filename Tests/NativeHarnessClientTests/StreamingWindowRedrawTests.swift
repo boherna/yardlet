@@ -516,7 +516,6 @@ private struct SceneRoot: View {
         YardletAppearancePreference.system.rawValue
     @AppStorage(YardletPreferenceKeys.interfaceSize) private var interfaceSizeRawValue =
         YardletInterfaceSizePreference.standard.rawValue
-    private let updateWait = YardletUpdateWait()
 
     init(model: AppModel, runs: SceneRuns) {
         window = MainWindow(model: model)
@@ -527,8 +526,8 @@ private struct SceneRoot: View {
         let _ = runs.runs
         window
             .environment(\.yardletInterfaceScale, 1)
-            .environment(\.yardletInstallUpdate, YardletInstallUpdateAction { [updateWait] in _ = updateWait })
-            .environment(\.yardletUpdateWait, updateWait)
+            // An action the scene makes again on every run, as the app's Relaunch is.
+            .environment(\.yardletRelaunch, YardletRelaunchAction {})
     }
 }
 

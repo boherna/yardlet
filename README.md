@@ -1,5 +1,28 @@
 # Yardlet
 
+> **This is a hardened fork of [zzunkie/yardlet](https://github.com/zzunkie/yardlet)** (`hardened` branch). It changes:
+>
+> - **Remote:** an account grant from the Yardlet account server never adds a device to this Mac on its own. Linking
+>   always waits for the 6-digit number to be compared and allowed on the Mac, and this Mac never asks for a grant
+>   when it links to another one.
+> - **Claude Code Bypass permissions:** `--allow-dangerously-skip-permissions` is passed only to a task launched in
+>   Bypass permissions, so a running task can't be switched into it.
+> - **Yardlet's own approvals in every mode:** tasks in Bypass permissions or Full access still get Yardlet's cards
+>   for other projects' tasks, subagents, new sites and downloads in the browser, connector writes and schedule
+>   changes.
+> - **Connectors:** a redirect to another origin drops the bearer token. GitHub sign-in no longer asks for the
+>   `workflow` scope.
+> - **Privacy:** address-field suggestions (which send what you type to Google) start off. Report a Problem no
+>   longer puts the error message into the GitHub address.
+> - **Browser engine:** on Apple silicon, CEF's own distribution from cef-builds.spotifycdn.com replaces upstream's
+>   self-built CEF. The built-in browser plays no H.264/AAC and has no Touch ID passkeys.
+>
+> - **No updates of any kind:** Sparkle, Check for Updates…, Install Update…, "Restart to update", the update
+>   setting and the release/staging scripts are gone. Yardlet never checks for, downloads or installs a build. To
+>   change versions, rebuild from source and replace the app (see [Development](#development)).
+>
+> The downloads and Homebrew cask under [Install](#install) are upstream's builds, not this fork.
+
 [![CI](https://github.com/zzunkie/yardlet/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/zzunkie/yardlet/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/zzunkie/yardlet?label=release)](https://github.com/zzunkie/yardlet/releases/latest)
 [![License: MIT](https://img.shields.io/github/license/zzunkie/yardlet)](LICENSE)
@@ -98,7 +121,7 @@ which picks the one for your Mac:
 brew install --cask zzunkie/tap/yardlet
 ```
 
-Either way, Yardlet then updates itself (see [Updates](#updates)).
+Either way, that is upstream's build, which updates itself; this fork does not (see [Updates](#updates)).
 
 The `main` branch can be ahead of the latest release, so a feature described in this repository may
 not be in the app you installed yet. **Yardlet > About Yardlet** shows the installed version, and
@@ -108,19 +131,9 @@ To build from source, see [Development](#development).
 
 ### Updates
 
-Yardlet updates itself with [Sparkle](https://sparkle-project.org). Once a day it reads
-`https://yardlet.app/appcast.xml` (`appcast-x86_64.xml` in the Intel version, which updates to the Intel
-version); a newer version downloads in the background and is installed when
-Yardlet quits. **Yardlet > Check for Updates…** checks now and offers **Install and Relaunch**. With
-tasks running, Yardlet waits for them to finish before it quits to update; meanwhile the Yardlet menu
-shows **Waiting to Update**, and **Cancel Update** leaves the update for the next quit.
-Turn off **Settings > General > Automatically check for updates** and Yardlet asks for nothing until
-you check yourself.
-
-An update installs only if it is signed with the release key built into Yardlet and with the same
-Developer ID, and the download is checked against the release key before it is opened. Sparkle keeps its settings in Yardlet's own preferences (keys starting with `SU`) and
-downloads under `~/Library/Caches/com.zzunkie.yardlet/org.sparkle-project.Sparkle/`. It installs no
-login item, launch agent or system helper: its installer runs only while an update is put in place.
+This fork has no update mechanism: no Sparkle, no feed, no update menu items or setting, and no staged-build
+installer. It makes no update request. Build it from source and replace the app yourself (see
+[Development](#development)).
 
 ### Uninstall
 
@@ -153,12 +166,9 @@ through Yardlet's relay at `relay.yardlet.app`, which cannot read them and store
 ([relay/README.md](relay/README.md)). The Mac also reaches the same relay at `yardlet-relay-pages.pages.dev`, which
 is often nearer, and keeps whichever answers first. Connector sign-ins are kept in the
 macOS Keychain, and connector calls go straight from your Mac to the service. What an agent reads
-through a connector is sent to that agent's provider under your account with it. The daily update
-check asks `yardlet.app` for the appcast with Yardlet's and Sparkle's versions in its user agent and
-sends no system profile; updates download from GitHub Releases. On their side, Yardlet's servers count
-what reaches them anyway, anonymously: relay connections and pushes, remote sign-ins and registered Macs,
-update checks by Yardlet version and architecture, and downloads through `dl.yardlet.app` by link and
-architecture. The counts hold no IP address, device, account, room or message
+through a connector is sent to that agent's provider under your account with it. This fork makes no update
+check. On their side, upstream's servers count what reaches them anyway, anonymously: relay connections and
+pushes, remote sign-ins and registered Macs, and downloads through `dl.yardlet.app` by link and architecture. The counts hold no IP address, device, account, room or message
 ([relay/README.md](relay/README.md#what-is-counted)). Feedback you write and send from the app goes
 privately to the Yardlet team by email, with what the window shows it will include (the app version and
 screen, and for a problem report the macOS version, agent and error code) and the reply address if you
@@ -275,32 +285,13 @@ For a normal registered macOS application bundle during development:
 open .build/Yardlet.app
 ```
 
-To update the installed app from inside Yardlet (for example, from a Yardlet task that works on
-Yardlet itself), build a release bundle and stage it, then choose **Yardlet > Install Update…**. A
-bundle built without Sparkle's feed and key (see [Releases](#releases)) has this item instead of
-Check for Updates…, and makes no update request:
+To change the installed app, quit Yardlet, rebuild and replace it. Tasks, drafts and history live outside the
+bundle:
 
 ```bash
-./scripts/build-app.sh release && ./scripts/stage-update.sh
+YARDLET_SIGNING_IDENTITY="Apple Development: <name> (<id>)" ./scripts/build-app.sh release
+ditto .build/Yardlet.app /Applications/Yardlet.app
 ```
-
-Staging verifies the bundle and copies it to `~/Library/Application Support/Yardlet/Updates/Pending`;
-it never touches the installed app. Install Update… asks for confirmation, quits Yardlet through the
-normal quit path (which warns about running tasks), and a detached installer swaps the bundle once the
-app has exited, keeps the previous one in `Updates/Previous`, and reopens Yardlet. Tasks, drafts and
-history live outside the bundle. The installer log is `Updates/install.log`. Install Update… goes forward, or to
-another build with the same build number (`CFBundleVersion`): a staged build with a lower one than the installed app
-is refused when it is staged, when it would be offered, and again by the installer. To go back to an earlier build,
-replace the app yourself; the previous bundle is in `Updates/Previous`. While tasks run, Install Update…
-also offers **Restart When Tasks Finish**: Yardlet waits until no task or subagent has run for a few seconds, checks
-that the staged build is still the one chosen, and installs through the same quit; the Yardlet menu shows the wait
-and **Cancel Update** ends it.
-
-Yardlet shows a staged build without being asked, as the Claude app shows a downloaded update: **Restart to
-update** above the account button at the bottom of the sidebar, and the same line above Quit in the menu bar
-menu, both opening Install Update…. It looks when the window opens, when Yardlet comes to the front and once
-a minute, and only checks that the staged build is Yardlet's, not the one installed and not an earlier build; the
-signature is checked when you install. A build that updates with Sparkle does not look.
 
 The bundle script uses SwiftPM's native build engine to retain its established resource layout.
 On toolchains that default to Swift Build, use `swift test --build-system native` for the same
@@ -439,55 +430,13 @@ YARDLET_SIGNING_IDENTITY="Developer ID Application: <name> (<team>)" ./scripts/b
   (`Yardlet Browser Host.app/Contents/embedded.provisionprofile`) with the entitlements it grants. The
   profile must be for the App ID `<team>.com.zzunkie.yardlet.browser-host`; the app itself needs none.
   Touch ID passkeys stay off with the stock CEF build, whose keychain group has no team ID;
-  `YARDLET_PATCH_CEF_WEBAUTHN_GROUP=1` gives it the signing team's (docs/BROWSER_HOST.md §7). Releases
-  carry both: `release.sh` requires the profile.
+  `YARDLET_PATCH_CEF_WEBAUTHN_GROUP=1` gives it the signing team's (docs/BROWSER_HOST.md §7).
 - A Developer ID build keeps the browser's cookie key in the login keychain instead of the mock
   keychain, so sites in the built-in browser need signing in again once after the switch.
-- Once the installed app is Developer ID signed, `stage-update.sh` and Install Update… accept only a
-  build that meets its designated requirement (same identifier, same team). Build updates with the
-  same identity.
-- `sign-app.sh` signs Sparkle's framework from the inside out with the same identity, hardened
-  runtime and timestamp (its XPC services, `Autoupdate`, `Updater.app`, then the framework), as
-  Sparkle documents for Developer ID; the notarization check covers them like every other Mach-O.
-
 ### Releases
 
-`scripts/release.sh` prepares a release and publishes nothing:
-
-```bash
-YARDLET_SIGNING_IDENTITY="Developer ID Application: <name> (<team>)" ./scripts/release.sh \
-  --appcast <yardlet-site checkout>/appcast.xml \
-  --appcast-x86_64 <yardlet-site checkout>/appcast-x86_64.xml --notes notes.md
-```
-
-It makes the release twice, for Apple silicon and for Intel Macs. Each time it builds the release
-bundle of that one architecture with its CEF build, Sparkle's feed for it (`YARDLET_SPARKLE_FEED_URL`,
-default `https://yardlet.app/appcast.xml`, and the same address with `-x86_64` before `.xml` for Intel)
-and the public key, notarizes the app and its disk image with `notarize.sh` (`Yardlet-<version>.dmg`,
-and `Yardlet-<version>-x86_64.dmg` for Intel), and runs Sparkle's `generate_appcast`, which signs the
-image with the EdDSA key and writes that architecture's appcast with the download under the GitHub
-release `v<version>`. It checks that every executable in each image is of its architecture, that the
-browser host holds the profile and Touch ID's keychain groups, and that the key built into the app
-accepts the signature, then prints the publishing steps: the GitHub release with both images as a
-draft; the "Check a release's disk images" workflow (`.github/workflows/release-check.yml`), in which
-macOS 15 and 26 open the draft's images and start the app and its browser host; publishing the draft
-once that passes; both appcasts on the site; and the Homebrew cask's two hashes. Everything lands in
-`.build/release-<version>/arm64/` and `.build/release-<version>/x86_64/`.
-
-- Raise `CFBundleShortVersionString` and `CFBundleVersion` in `Packaging/Info.plist` and commit
-  first: Sparkle orders updates by `CFBundleVersion`.
-- Run the performance bench on that commit first; no budget may fail
-  ([docs/PERFORMANCE_BENCH.md](docs/PERFORMANCE_BENCH.md), "Before a release").
-- The EdDSA key, once per maintainer: `.build/artifacts/sparkle/Sparkle/bin/generate_keys --account yardlet`
-  makes the private key in the login keychain and prints the public key, which `release.sh` reads back
-  with `generate_keys --account yardlet -p` (or set `YARDLET_SPARKLE_PUBLIC_KEY`; another account name
-  goes in `YARDLET_SPARKLE_ACCOUNT`). Export one copy with `generate_keys --account yardlet -x <file>`
-  and keep it offline, never in the repository. Without the key, installed
-  copies take an update only through Sparkle's key rotation: a new key, and the same Developer ID.
-- `build-app.sh` writes `SUFeedURL` and `SUPublicEDKey` only when both `YARDLET_SPARKLE_FEED_URL`
-  and `YARDLET_SPARKLE_PUBLIC_KEY` are set; QA copies made by `prepare-qa.sh` drop them.
-- `--skip-notarize` tries the steps locally with an image that must not be published, and
-  `--ed-key-file <file>` signs with a key file instead of the keychain.
+This fork publishes no releases and carries no release script (upstream's `release.sh`, Sparkle's appcast and
+EdDSA key are removed). Build it yourself as above.
 
 For Touch ID QA, register the explicit App ID `com.zzunkie.yardlet.browser-host` under the signing
 team and create its **Developer ID** provisioning profile using the existing Developer ID

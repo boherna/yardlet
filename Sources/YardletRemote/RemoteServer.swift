@@ -856,7 +856,9 @@ public actor RemoteServer {
                 return refuse(.rateLimited, "Too many link requests; try again later", .rateLimited)
             }
             linkTimes.append(time)
-            if let grant = hello.accountGrant {
+            // Hardened fork: an account grant alone never enrolls a device. The link always waits for the
+            // person to compare the number and allow it here, as hosts that predate grants do.
+            if let grant = hello.accountGrant, Self.acceptsAccountGrants {
                 guard grant.utf8.count == 43, let redeemAccountGrant else {
                     return refuse(.notAllowed, "Account enrollment is unavailable", .unauthenticated)
                 }
@@ -919,6 +921,9 @@ public actor RemoteServer {
     }
 
     static let linkLifetime: TimeInterval = 120
+    /// Hardened fork: whether a grant from the account server enrolls a device without the person's approval on
+    /// this Mac. Off, so the account server (or whoever holds the account) cannot add a device on its own.
+    static let acceptsAccountGrants = false
     /// At most this many link requests are taken in `linkWindow`.
     static let linksPerWindow = 5
     static let linkWindow: TimeInterval = 10 * 60

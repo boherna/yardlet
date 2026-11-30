@@ -152,14 +152,6 @@ struct MainWindow: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.yardletInterfaceScale) private var interfaceScale
     @Environment(\.openWindow) private var openWindow
-    /// Yardlet › Install Update…, which the account menu also offers.
-    @Environment(\.yardletInstallUpdate) private var installUpdate
-    /// An update waiting for tasks to finish, which the account menu shows and cancels too.
-    @Environment(\.yardletUpdateWait) private var updateWait
-    /// Sparkle in a public build: the account menu's Check for Updates….
-    @Environment(\.yardletSparkle) private var sparkle
-    /// A staged build ready to install: the sidebar's "Restart to update".
-    @Environment(\.yardletStagedUpdate) private var stagedUpdate
     /// The person on this Mac, read once for the account button.
     @State private var accountIdentity = SidebarAccountIdentity.current()
 
@@ -1338,12 +1330,7 @@ struct MainWindow: View {
             usage: { connections.usageLines() },
             usageToday: { [model] in model.tokenUsage.todayLine },
             checkUsage: { [model] in await model.checkUsageAccounts() },
-            updateIsWaiting: { [updateWait] in updateWait?.isWaiting ?? false },
-            checksForUpdates: sparkle != nil,
             refreshing: { [model] in model.isFollowingSessionLists },
-            update: { [stagedUpdate, updateWait] in
-                MenuBarMenu.UpdateLine(ready: stagedUpdate?.ready, isWaiting: updateWait?.isWaiting ?? false)
-            },
             onSelect: openAccountMenuDestination
         )
     }
@@ -1362,10 +1349,6 @@ struct MainWindow: View {
         case .importConversation: rememberShellFocus(); isPresentingImport = true
         case .importFromOtherApps: rememberShellFocus(); isPresentingOtherAppImport = true
         case .refreshFromOtherApps: Task { await model.followSessionListsNow() }
-        case .installUpdate: installUpdate?()
-        case .checkForUpdates: sparkle?.checkForUpdates()
-        case .updateWaiting: break
-        case .cancelUpdateWait: updateWait?.cancel()
         }
     }
 

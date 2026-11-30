@@ -136,7 +136,7 @@ struct RemoteHostWindow: View {
 /// Opens this Mac's own Settings in its main window, for ⌘, in a window whose host offers no Settings of its own. One
 /// action from the app, always equal: the scene makes it again each time its body runs, and as a closure it was not
 /// always found equal to the last one, so the window was evaluated again and published its Settings command again,
-/// as the main window did with Install Update… (`YardletInstallUpdateAction`).
+/// as the main window would with a new Relaunch closure (`YardletRelaunchAction`).
 struct RemoteLocalSettingsAction: Equatable {
     let open: @MainActor () -> Void
 

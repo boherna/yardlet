@@ -23,13 +23,40 @@ struct URLSessionConnectorTransport: ConnectorHTTPTransport {
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
         configuration.urlCache = nil
-        return URLSession(configuration: configuration)
+        return URLSession(configuration: configuration, delegate: CrossOriginRedirectGuard.shared, delegateQueue: nil)
     }
 
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         return (data, http)
+    }
+}
+
+/// Hardened fork: a redirect to another origin (scheme, host or port) goes without the `Authorization` header, so a
+/// connector's bearer token reaches only the server it was issued for, whatever URLSession would otherwise copy over.
+final class CrossOriginRedirectGuard: NSObject, URLSessionTaskDelegate, Sendable {
+    static let shared = CrossOriginRedirectGuard()
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest) async -> URLRequest? {
+        Self.redirect(request, from: task.originalRequest?.url ?? response.url)
+    }
+
+    /// `request` as it may follow a redirect from `source`.
+    static func redirect(_ request: URLRequest, from source: URL?) -> URLRequest {
+        guard let target = request.url, let source, sameOrigin(source, target) else {
+            var stripped = request
+            stripped.setValue(nil, forHTTPHeaderField: "Authorization")
+            return stripped
+        }
+        return request
+    }
+
+    static func sameOrigin(_ a: URL, _ b: URL) -> Bool {
+        func port(_ url: URL) -> Int? { url.port ?? (url.scheme?.lowercased() == "https" ? 443 : url.scheme?.lowercased() == "http" ? 80 : nil) }
+        return a.scheme?.lowercased() == b.scheme?.lowercased() && a.host?.lowercased() == b.host?.lowercased()
+            && port(a) == port(b)
     }
 }
 

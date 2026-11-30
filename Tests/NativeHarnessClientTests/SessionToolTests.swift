@@ -573,6 +573,25 @@ final class SessionToolTests: XCTestCase {
         await model.shutdown()
     }
 
+    /// Hardened fork: a task in Bypass permissions still gets Yardlet's card before it reaches another project.
+    func testHardenedForkAnElevatedTaskStillAsksBeforeReachingAnotherProject() async throws {
+        XCTAssertTrue(AppModel.elevatedTasksAsk)
+        let fixture = try Fixture(callerOptions: [ClaudeLaunchOption.permissionMode: ClaudePermissionMode.bypassPermissions])
+        defer { fixture.tearDown() }
+        let model = fixture.model
+        let refused = Task { await self.call(model, "send_message_to_task",
+                                              ["task_id": fixture.other.id.uuidString, "message": "Ping"], from: fixture.caller) }
+        let request = try await waitForApproval(in: fixture.caller.id, model: model)
+        XCTAssertEqual(request.request.title, L10n.string("Send a message to another project's task"))
+        await model.respond(to: request.id, decision: .deny, in: fixture.caller)
+        let denied = await refused.value
+        XCTAssertTrue(denied.isError)
+        XCTAssertTrue(denied.text.contains("did not approve"), denied.text)
+        let none = await fixture.adapter.prompts(for: fixture.other.id)
+        XCTAssertTrue(none.isEmpty)
+        await model.shutdown()
+    }
+
     func testAnotherProjectsTaskWaitsForThePersonsApprovalOnTheCallersCard() async throws {
         let fixture = try Fixture()
         defer { fixture.tearDown() }
@@ -1600,6 +1619,9 @@ final class SessionToolTests: XCTestCase {
     /// caller's (a Codex task with Full access started Claude agents that asked the parent at every step).
     /// A call may name the permission in the harness's own values, no freer than the caller's own.
     func testAChildOfAnotherHarnessRunsAsFreelyAsItsCaller() async throws {
+        // Hardened fork: upstream's card-free path for elevated tasks, which the app keeps off (HardenedForkTests).
+        AppModel.elevatedTasksAsk = false
+        defer { AppModel.elevatedTasksAsk = true }
         XCTAssertEqual(AppModel.permissionOptions(for: .claudeCode, level: .elevated),
                        [ClaudeLaunchOption.permissionMode: ClaudePermissionMode.bypassPermissions])
         XCTAssertEqual(AppModel.permissionOptions(for: .claudeCode, level: .readOnly),
@@ -2570,6 +2592,9 @@ final class SessionToolTests: XCTestCase {
     /// Claude app's session tools in bypass permissions mode ("it does not ask"), since 2026-10-23,
     /// when every call asked for approval regardless. A task that asks still gets one.
     func testATaskThatRunsWithoutAskingArchivesAndReachesAnotherProjectWithoutACard() async throws {
+        // Hardened fork: upstream's card-free path for elevated tasks, which the app keeps off (HardenedForkTests).
+        AppModel.elevatedTasksAsk = false
+        defer { AppModel.elevatedTasksAsk = true }
         let fixture = try Fixture(callerOptions: [ClaudeLaunchOption.permissionMode: ClaudePermissionMode.bypassPermissions])
         defer { fixture.tearDown() }
         let model = fixture.model
@@ -2786,6 +2811,9 @@ final class SessionToolTests: XCTestCase {
     /// A task that runs without asking archives itself without a card, as the Claude app does in
     /// bypass permissions mode; the order is the same. Its own id names it as "self" does.
     func testATaskThatRunsWithoutAskingArchivesItselfWithoutACard() async throws {
+        // Hardened fork: upstream's card-free path for elevated tasks, which the app keeps off (HardenedForkTests).
+        AppModel.elevatedTasksAsk = false
+        defer { AppModel.elevatedTasksAsk = true }
         let fixture = try Fixture(callerOptions: [ClaudeLaunchOption.permissionMode: ClaudePermissionMode.bypassPermissions])
         defer { fixture.tearDown() }
         let model = fixture.model
@@ -2808,6 +2836,9 @@ final class SessionToolTests: XCTestCase {
     /// The Codex order: the `mcpToolCall` item completes (the rollout has the result), then
     /// `turn/interrupt`, and only once the turn has ended `thread/archive`.
     func testACodexTaskArchivesItsThreadOnlyAfterTheItemCompletedAndTheInterruptedTurnEnded() async throws {
+        // Hardened fork: upstream's card-free path for elevated tasks, which the app keeps off (HardenedForkTests).
+        AppModel.elevatedTasksAsk = false
+        defer { AppModel.elevatedTasksAsk = true }
         // Both run without asking, so neither the message nor the archive waits on a card.
         let fixture = try Fixture(callerOptions: [ClaudeLaunchOption.permissionMode: ClaudePermissionMode.bypassPermissions],
                                   codexOptions: [CodexRunLocation.storageKey: CodexRunLocation.dangerFullAccess.rawValue],
@@ -2898,6 +2929,9 @@ final class SessionToolTests: XCTestCase {
     /// A draft the person starts while the result is on its way keeps the task: nothing is stopped,
     /// and the task says it was not archived.
     func testADraftThatArrivesBeforeTheStopKeepsTheTask() async throws {
+        // Hardened fork: upstream's card-free path for elevated tasks, which the app keeps off (HardenedForkTests).
+        AppModel.elevatedTasksAsk = false
+        defer { AppModel.elevatedTasksAsk = true }
         let fixture = try Fixture(callerOptions: [ClaudeLaunchOption.permissionMode: ClaudePermissionMode.bypassPermissions])
         defer { fixture.tearDown() }
         let model = fixture.model
@@ -2922,6 +2956,9 @@ final class SessionToolTests: XCTestCase {
     /// elsewhere that still works stays in the sidebar. One the person moved in the sidebar's families
     /// stays too, as a session the person detached in the Claude app does not go with its parent.
     func testChildTasksGoWithItOrStayAsTheClaudeAppsSideSessionsDo() async throws {
+        // Hardened fork: upstream's card-free path for elevated tasks, which the app keeps off (HardenedForkTests).
+        AppModel.elevatedTasksAsk = false
+        defer { AppModel.elevatedTasksAsk = true }
         let fixture = try Fixture(callerOptions: [ClaudeLaunchOption.permissionMode: ClaudePermissionMode.bypassPermissions])
         defer { fixture.tearDown() }
         let model = fixture.model
@@ -3241,6 +3278,9 @@ final class SessionToolTests: XCTestCase {
     /// changes only whether the sidebar shows the project and its tasks, and adding takes a folder that is
     /// there, once. The caller runs without asking here; the cards are below.
     func testProjectsListHiddenOnesAndHideAndShowAsTheSidebarDoes() async throws {
+        // Hardened fork: upstream's card-free path for elevated tasks, which the app keeps off (HardenedForkTests).
+        AppModel.elevatedTasksAsk = false
+        defer { AppModel.elevatedTasksAsk = true }
         let fixture = try Fixture(callerOptions: [ClaudeLaunchOption.permissionMode: ClaudePermissionMode.bypassPermissions])
         defer { fixture.tearDown() }
         let model = fixture.model
@@ -3442,6 +3482,9 @@ final class SessionToolTests: XCTestCase {
     /// `list_settings` reads the catalog Settings draws: Settings' words and order, the value where the app
     /// reads it, only what Settings shows now, and whether a change asks this caller's person.
     func testListSettingsGivesSettingsWordsAndValuesAndWhetherAChangeAsks() async throws {
+        // Hardened fork: upstream's card-free path for elevated tasks, which the app keeps off (HardenedForkTests).
+        AppModel.elevatedTasksAsk = false
+        defer { AppModel.elevatedTasksAsk = true }
         let suite = try XCTUnwrap(UserDefaults(suiteName: testDefaultsSuite("SettingsToolsList")))
         let fixture = try Fixture(preferences: suite)
         defer { fixture.tearDown() }
@@ -3495,6 +3538,9 @@ final class SessionToolTests: XCTestCase {
     }
 
     func testAppearanceColorsUseTheSameContrastCheckInSettingsAndInTheTool() async throws {
+        // Hardened fork: upstream's card-free path for elevated tasks, which the app keeps off (HardenedForkTests).
+        AppModel.elevatedTasksAsk = false
+        defer { AppModel.elevatedTasksAsk = true }
         let defaults = try XCTUnwrap(UserDefaults(suiteName: testDefaultsSuite("ColorThemeTool")))
         defaults.set("iris", forKey: YardletPreferenceKeys.accent)
         let fixture = try Fixture(callerOptions: [ClaudeLaunchOption.permissionMode: ClaudePermissionMode.bypassPermissions],
@@ -3549,6 +3595,9 @@ final class SessionToolTests: XCTestCase {
     /// A plain setting changes where Settings reads it, so the open Settings shows it, with no card for a task
     /// that runs without asking and the task's card for one that asks.
     func testAPlainSettingChangesWhereSettingsReadsItAndAsksOnlyWhereTheCallerAsks() async throws {
+        // Hardened fork: upstream's card-free path for elevated tasks, which the app keeps off (HardenedForkTests).
+        AppModel.elevatedTasksAsk = false
+        defer { AppModel.elevatedTasksAsk = true }
         let suite = try XCTUnwrap(UserDefaults(suiteName: testDefaultsSuite("SettingsToolsPlain")))
         let fixture = try Fixture(callerOptions: [ClaudeLaunchOption.permissionMode: ClaudePermissionMode.bypassPermissions],
                                   preferences: suite)

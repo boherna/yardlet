@@ -10,8 +10,11 @@ import Observation
 enum SearchSuggestionPreference {
     static let key = "YardletBrowserSearchSuggestions"
 
+    /// Hardened fork: off until the person turns it on, so typing in the address field sends nothing to Google.
+    static let defaultValue = false
+
     static func isOn(in defaults: UserDefaults = .yardlet) -> Bool {
-        defaults.object(forKey: key) as? Bool ?? true
+        defaults.object(forKey: key) as? Bool ?? defaultValue
     }
 }
 

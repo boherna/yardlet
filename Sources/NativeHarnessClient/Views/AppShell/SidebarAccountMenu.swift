@@ -25,13 +25,6 @@ struct SidebarAccountMenu: Equatable {
         case importFromOtherApps
         /// A pass over the Claude app's and Codex's lists now (`AppModel.followSessionListsNow`).
         case refreshFromOtherApps
-        case installUpdate
-        /// Sparkle's Check for Updates…, in a build that updates with it.
-        case checkForUpdates
-        /// "Waiting to Update", a dimmed line while an update waits for tasks to finish.
-        case updateWaiting
-        /// Cancel Update: stop waiting for tasks to finish.
-        case cancelUpdateWait
     }
 
     struct Item: Equatable, Identifiable {
@@ -73,15 +66,11 @@ struct SidebarAccountMenu: Equatable {
     /// The menu for a window offering `settingsSections` (`SettingsSection.available`), with one
     /// Usage line per account Yardlet has a reading for (`MenuBarMenuProjection.usage`, the menu bar
     /// item's lines; nothing is checked to make them), else one Usage item, as the Codex menu always
-    /// has one. The update lines are the app menu's (`YardletUpdateMenu`): Install Update…, or
-    /// Check for Updates… in a build that updates with Sparkle, and while an update waits for tasks to
-    /// finish, the wait's lines.
+    /// has one. Hardened fork: no update lines; Yardlet does not update itself.
     static func make(
         settingsSections: [SettingsSection],
         usage: [MenuBarMenu.UsageAccount] = [],
         usageToday: String? = nil,
-        updateIsWaiting: Bool = false,
-        checksForUpdates: Bool = false,
         refreshing: Bool = false
     ) -> SidebarAccountMenu {
         var settings = [Item(destination: .settings, title: L10n.string("Settings…"), systemName: "gearshape",
@@ -128,20 +117,6 @@ struct SidebarAccountMenu: Equatable {
                  help: L10n.string("Brings in conversations started there and follows what was archived there"),
                  isEnabled: !refreshing),
         ]))
-        sections.append(Section(items: YardletUpdateMenu.items(isWaiting: updateIsWaiting,
-                                                               checksForUpdates: checksForUpdates).map { line in
-            switch line {
-            case .install:
-                Item(destination: .installUpdate, title: line.title, systemName: "arrow.down.circle")
-            case .checkForUpdates:
-                Item(destination: .checkForUpdates, title: line.title, systemName: "arrow.down.circle")
-            case .waiting:
-                Item(destination: .updateWaiting, title: line.title, systemName: "clock", help: line.help,
-                     isEnabled: false)
-            case .cancelWaiting:
-                Item(destination: .cancelUpdateWait, title: line.title, systemName: "xmark.circle")
-            }
-        }))
         return SidebarAccountMenu(sections: sections)
     }
 }
@@ -160,22 +135,14 @@ struct SidebarAccountMenuContext {
     /// Checks the accounts the Usage lines show (`AppModel.checkUsageAccounts`), started as the
     /// menu opens; the open menu takes the answers.
     var checkUsage: @MainActor () async -> Void = {}
-    /// Whether an update waits for tasks to finish, read when the menu opens.
-    var updateIsWaiting: () -> Bool = { false }
-    /// Whether this build updates with Sparkle (Check for Updates… instead of Install Update…).
-    var checksForUpdates = false
     /// Whether a refresh from the Claude app and Codex is running, read when the menu opens.
     var refreshing: () -> Bool = { false }
-    /// A staged build ready to install, for the strip over the button (`SidebarUpdateStrip`), read as
-    /// the sidebar draws, so the sidebar follows it.
-    var update: () -> MenuBarMenu.UpdateLine? = { nil }
     var onSelect: (SidebarAccountMenu.Destination) -> Void = { _ in }
 
     /// The menu as it is now.
     func menu() -> SidebarAccountMenu {
         SidebarAccountMenu.make(settingsSections: settingsSections, usage: usage(),
-                                usageToday: usageToday(), updateIsWaiting: updateIsWaiting(), checksForUpdates: checksForUpdates,
-                                refreshing: refreshing())
+                                usageToday: usageToday(), refreshing: refreshing())
     }
 }
 
@@ -472,66 +439,5 @@ struct SidebarIconButtonLabel: View {
             .contentShape(Rectangle())
             .background(isHovering ? ParityTheme.hoverFill : .clear, in: SidebarMetrics.rowShape())
             .fixedSize()
-    }
-}
-
-/// "Restart to update" over the account button while a staged build is ready to install, as the
-/// Claude app puts "Relaunch to update" over its account button once an update has downloaded
-/// (`df-update-strip`: a filled pill as high as the footer button, the title in primary text at medium
-/// weight, an arrow at the end that darkens on hover, "Relaunch to update · v1.2.3" as its tooltip).
-/// It opens what Install Update… opens. While the update waits for tasks it reads "Waiting to Update"
-/// and does nothing, as the app menu's line does.
-struct SidebarUpdateStrip: View {
-    let line: MenuBarMenu.UpdateLine
-    let onRestart: () -> Void
-    @State private var isHovering = false
-
-    var body: some View {
-        if line == .waiting {
-            SidebarUpdateStripLabel(line: line)
-                .help(line.help)
-                .accessibilityElement(children: .combine)
-        } else {
-            Button(action: onRestart) {
-                SidebarUpdateStripLabel(line: line, isHovering: isHovering)
-            }
-            .buttonStyle(.plain)
-            .parityPointer()
-            .onHover { isHovering = $0 }
-            .help(line.help)
-        }
-    }
-}
-
-/// The strip's face: the title on the sidebar's hover fill, the selected fill under the pointer.
-struct SidebarUpdateStripLabel: View {
-    let line: MenuBarMenu.UpdateLine
-    var isHovering = false
-    @Environment(\.yardletInterfaceScale) private var interfaceScale
-
-    var body: some View {
-        let isWaiting = line == .waiting
-        HStack(spacing: 6) {
-            if isWaiting {
-                Image(systemName: "clock")
-                    .font(.system(size: 11 * interfaceScale, weight: .medium))
-                    .foregroundStyle(.tertiary)
-            }
-            Text(line.title)
-                .font(.system(size: 13 * interfaceScale, weight: isWaiting ? .regular : .medium))
-                .foregroundStyle(isWaiting ? .secondary : .primary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-            Spacer(minLength: 4)
-            if !isWaiting {
-                Image(systemName: "arrow.right")
-                    .font(.system(size: 10 * interfaceScale, weight: .semibold))
-                    .foregroundStyle(isHovering ? .secondary : .tertiary)
-            }
-        }
-        .padding(.horizontal, 10)
-        .frame(height: SidebarAccountButton.height * interfaceScale)
-        .contentShape(Rectangle())
-        .background(isHovering ? ParityTheme.selectedFill : ParityTheme.hoverFill, in: SidebarMetrics.rowShape())
     }
 }

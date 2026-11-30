@@ -123,12 +123,14 @@ actor ClaudeProcessTransport: ClaudeTransport {
             "--verbose",
             "--permission-prompt-tool", "stdio",
             "--permission-mode", ClaudePermissionMode.launchArgument(for: configuration.permissionMode),
-            // Makes Bypass permissions a mode the running session can switch to. It does not turn
-            // the bypass on; only `--permission-mode bypassPermissions` or a later switch does.
-            "--allow-dangerously-skip-permissions",
             "--include-partial-messages",
             "--input-format", "stream-json"
         ]
+        // Hardened fork: Bypass permissions is reachable only by a task launched in it. Upstream passes
+        // this flag to every launch, which lets any running session be switched into the bypass later.
+        if ClaudePermissionMode.isElevated(configuration.permissionMode) {
+            arguments.append("--allow-dangerously-skip-permissions")
+        }
         if let source = configuration.forkSource {
             arguments.append(contentsOf: ["--resume=\(source.providerSessionID)", "--fork-session",
                 "--session-id=\(configuration.providerSessionID)", "--resume-session-at=\(source.throughMessageID)"])
