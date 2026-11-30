@@ -15,6 +15,8 @@ struct ScheduledTaskList: View {
     var sessionJobs: [ScheduledSessionJob] = []
     /// Hardened fork: the Claude app's scheduled tasks, by the project their runs belong to.
     var claudeAppGroups: [ClaudeAppScheduleGroup] = []
+    /// The Claude app run shown beside the list, whose row is marked.
+    var openedRunTaskID: UUID? = nil
     let selection: UUID?
     let startingIDs: Set<UUID>
     let now: Date
@@ -82,6 +84,7 @@ struct ScheduledTaskList: View {
                         ForEach(group.schedules) { item in
                             ClaudeAppScheduleRow(
                                 item: item, now: now, calendar: calendar,
+                                shownRunID: openedRunTaskID,
                                 isOpen: openClaudeAppSchedules.contains(item.id),
                                 toggle: {
                                     if openClaudeAppSchedules.contains(item.id) {
@@ -90,7 +93,7 @@ struct ScheduledTaskList: View {
                                         openClaudeAppSchedules.insert(item.id)
                                     }
                                 },
-                                open: { actions.openTask($0) })
+                                open: { actions.openClaudeAppRun($0) })
                                 .padding(.horizontal, 4)
                         }
                     }
@@ -491,6 +494,8 @@ struct ClaudeAppScheduleRow: View {
     let item: ClaudeAppScheduleItem
     let now: Date
     var calendar: Calendar = .autoupdatingCurrent
+    /// The run shown beside the list, if it is one of this schedule's.
+    var shownRunID: UUID? = nil
     let isOpen: Bool
     let toggle: () -> Void
     let open: (UUID) -> Void
@@ -498,7 +503,7 @@ struct ClaudeAppScheduleRow: View {
     @Environment(\.yardletInterfaceScale) private var interfaceScale
 
     private var detail: String {
-        [L10n.format("%lld runs", Int64(item.runs.count)),
+        [item.runs.count == 1 ? L10n.string("1 run") : L10n.format("%lld runs", Int64(item.runs.count)),
          ScheduleText.lastRun(at: item.latest.updatedAt, now: now, calendar: calendar)].joined(separator: " · ")
     }
 
@@ -544,11 +549,12 @@ struct ClaudeAppScheduleRow: View {
             }
             .padding(.trailing, SidebarMetrics.rowTrailingPadding)
             .frame(height: SidebarMetrics.twoLineRowHeight * interfaceScale)
-            .background(isHovering ? ParityTheme.hoverFill : .clear, in: SidebarMetrics.rowShape())
+            .background(shownRunID == item.latest.id ? ParityTheme.selectedFill
+                        : isHovering ? ParityTheme.hoverFill : .clear, in: SidebarMetrics.rowShape())
             .onHover { isHovering = $0 }
             if isOpen {
                 ForEach(item.runs.dropFirst(), id: \.id) { run in
-                    ClaudeAppRunRow(run: run, now: now, calendar: calendar) { open(run.id) }
+                    ClaudeAppRunRow(run: run, now: now, calendar: calendar, isShown: shownRunID == run.id) { open(run.id) }
                 }
             }
         }
@@ -560,6 +566,7 @@ private struct ClaudeAppRunRow: View {
     let run: SessionRecord
     let now: Date
     let calendar: Calendar
+    var isShown = false
     let open: () -> Void
     @State private var isHovering = false
     @Environment(\.yardletInterfaceScale) private var interfaceScale
@@ -582,7 +589,8 @@ private struct ClaudeAppRunRow: View {
             .padding(.trailing, SidebarMetrics.rowTrailingPadding)
             .frame(height: 24 * interfaceScale)
             .contentShape(Rectangle())
-            .background(isHovering ? ParityTheme.hoverFill : .clear, in: SidebarMetrics.rowShape())
+            .background(isShown ? ParityTheme.selectedFill : isHovering ? ParityTheme.hoverFill : .clear,
+                        in: SidebarMetrics.rowShape())
         }
         .buttonStyle(.plain)
         .onHover { isHovering = $0 }

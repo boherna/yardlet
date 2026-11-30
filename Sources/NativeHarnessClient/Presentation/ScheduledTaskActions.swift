@@ -14,5 +14,7 @@ struct ScheduledTaskActions {
     /// Asks before deleting every one-off that ran.
     var deleteCompleted: () -> Void = {}
     var openTask: (UUID) -> Void = { _ in }
+    /// Hardened fork: shows a Claude app schedule's run beside the list, which stays open.
+    var openClaudeAppRun: (UUID) -> Void = { _ in }
 }
 

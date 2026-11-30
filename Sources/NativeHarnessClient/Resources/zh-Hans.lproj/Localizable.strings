@@ -2465,6 +2465,8 @@
 "Completed scheduled tasks group" = "已完成";
 "%lld scheduled tasks" = "%lld 个定时任务";
 "%lld runs" = "运行 %lld 次";
+"1 run" = "运行 1 次";
+"Schedules from the Claude app run there; each of their runs opens here as a task." = "Claude 应用中的定时任务在该应用中运行；每次运行都会在此作为任务打开。";
 "Opens the latest run" = "打开最近一次运行";
 "Show earlier runs" = "显示更早的运行";
 "Hide earlier runs" = "隐藏更早的运行";

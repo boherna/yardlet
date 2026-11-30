@@ -12,8 +12,12 @@ final class ScheduledTasksWindowState {
         let existing: ScheduledTask?
     }
 
-    var isShowing = false
+    var isShowing = false {
+        didSet { if !isShowing { openedRunTaskID = nil } }
+    }
     var selection: UUID?
+    /// Hardened fork: the Claude app run shown beside the list, in the schedule detail's place; the list stays.
+    var openedRunTaskID: UUID?
     var editor: EditorRequest?
     var pendingDelete: UUID?
     /// The one-offs that ran, which "Delete All…" asks about.
