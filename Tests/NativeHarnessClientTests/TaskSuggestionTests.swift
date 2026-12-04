@@ -44,6 +44,9 @@ final class TaskSuggestionTests: XCTestCase {
         XCTAssertEqual(dismiss["inputSchema"]?["required"], .array([.string("task_id")]))
         XCTAssertEqual(dismiss["inputSchema"]?["properties"]?.objectValue?.keys.sorted(), ["reason", "task_id"])
         XCTAssertTrue(AgentToolCatalog.serverInstructions.contains("spawn_task"))
+        // An agent reaches an idle task with Yardlet's own tool, which starts it; a harness's own messaging
+        // (Claude Code's SendMessage) reaches only sessions running now.
+        XCTAssertTrue(AgentToolCatalog.serverInstructions.contains("use send_message_to_task"))
         XCTAssertEqual(Array(AgentToolServerLaunch.claudeAllowedTools.prefix(2)),
                        ["mcp__yardlet__spawn_task", "mcp__yardlet__dismiss_task"])
 

@@ -102,7 +102,9 @@ package enum AgentToolCatalog {
             + "sent to mail or texts you can read is yours to type. Hand the tab to the user with browser_handoff for "
             + "what is theirs to do: a sign-in with nothing saved, a passkey on their phone or Touch ID, a CAPTCHA, a "
             + "payment, or a choice of theirs. spawn_task flags out-of-scope work as a chip the user may start. The "
-            + "session tools read and message the user's other Yardlet tasks, start one, or run a subagent; the "
+            + "session tools read and message the user's other Yardlet tasks, start one, or run a subagent. To message "
+            + "another Yardlet task, use send_message_to_task: it reaches an idle task too and starts it, while a "
+            + "harness's own messaging (such as Claude Code's SendMessage) reaches only sessions running now. The "
             + "scheduled-task tools manage the user's Yardlet schedules."
         let services = services.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         text += services.isEmpty

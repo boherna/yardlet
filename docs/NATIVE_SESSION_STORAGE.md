@@ -449,6 +449,10 @@ of that task's process, the variable Claude Code names its own background sessio
 Unlike `--name`, it writes nothing into the conversation: no `custom-title`, which the Claude app, `/resume` and the
 title refresh above read as a name the person gave, and no `agent-name`. A name the person gave the session in the
 Claude app stays in its file as it was. A task without a title keeps the CLI's own name, made from its folder.
+The CLI's messaging reaches only sessions whose process is running ("No agent named … is reachable"), and Yardlet starts
+a task's process only for a turn, so an idle task is not listed. The tool server's instructions
+(`AgentToolCatalog.serverInstructions`) therefore tell agents to message a Yardlet task with `send_message_to_task`,
+which reaches an idle task too and starts it.
 
 - **The person's rename:** Rename, **Rename from Recent Conversation** and a rename from the phone also reach a running
   CLI, after Yardlet's own rename (`HarnessRunningSessionRenaming`), as the stream-json `rename_session` request with
