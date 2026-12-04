@@ -170,4 +170,55 @@ final class HardenedForkTests: XCTestCase {
         XCTAssertNil(moves[started.id], "A run another session started keeps its lineage")
         XCTAssertNil(moves[other.id], "A run under another schedule's run is not this rule's")
     }
+
+    // MARK: Claude SendMessage to an idle Yardlet task
+
+    func testTheCLIsNotReachableResultIsRecognized() {
+        XCTAssertTrue(AppModel.isUnreachablePeerResult(
+            #"{"success":false,"message":"No agent named 'Globex CTO' is reachable.\nUse ListAgents to see everyone you can message."}"#))
+        XCTAssertFalse(AppModel.isUnreachablePeerResult(
+            #"{"success":true,"message":"“Hi” → Globex CTO (another Claude session on this machine)","msg_id":"x"}"#))
+        XCTAssertFalse(AppModel.isUnreachablePeerResult(#"{"success":false,"message":"Message too long"}"#))
+        XCTAssertFalse(AppModel.isUnreachablePeerResult("No agent named 'x' is reachable"), "Only the CLI's JSON result")
+        XCTAssertFalse(AppModel.isUnreachablePeerResult(nil))
+    }
+
+    func testASendMessageCallKeepsWhomItNamedAndWhatItSent() {
+        let input: JSONValue = .object(["to": .string(" Globex CTO "), "summary": .string("s"), "message": .string("Hello")])
+        XCTAssertEqual(ClaudeEventProjector.peerMessage(toolName: "SendMessage", input: input),
+                       HarnessPeerMessage(to: "Globex CTO", message: "Hello"))
+        XCTAssertNil(ClaudeEventProjector.peerMessage(toolName: "Bash", input: input))
+        XCTAssertNil(ClaudeEventProjector.peerMessage(toolName: "SendMessage", input: .object(["to": .string("x")])))
+    }
+
+    func testYardletsOwnMessageReadsAsYardletsAndNotThePersons() throws {
+        let receiver = SessionRecord(harness: .claudeCode, workspaceURL: URL(filePath: "/tmp"),
+                                     runtimeExecutableURL: URL(filePath: "/tmp/c"), title: "Globex COO")
+        let text = TaskMessage(senderID: TaskMessage.yardletSenderID, senderName: "Yardlet", body: "Delivered.")
+            .text(for: receiver)
+        XCTAssertTrue(text.contains("Sent by Yardlet itself, not a task"), text)
+        let read = try XCTUnwrap(TaskMessage.parse(text))
+        XCTAssertEqual(read.relation, .yardlet)
+        XCTAssertEqual(read.senderLabel, L10n.format("Sent from %@", "Yardlet"))
+    }
+
+    func testAMessageGoesOnlyToTheOneTaskOfThatNameInTheSendersProject() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "yardlet-relay-\(UUID().uuidString)")
+        let other = FileManager.default.temporaryDirectory.appending(path: "yardlet-relay-other-\(UUID().uuidString)")
+        for folder in [root, other] { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+        addTeardownBlock { for folder in [root, other] { try? FileManager.default.removeItem(at: folder) } }
+        func task(_ title: String, in folder: URL) -> SessionRecord {
+            SessionRecord(harness: .claudeCode, workspaceURL: folder, runtimeExecutableURL: URL(filePath: "/tmp/c"), title: title)
+        }
+        let coo = task("Globex COO", in: root), cto = task("Globex  CTO", in: root)
+        let elsewhere = task("Globex CMO", in: other)
+        let model = AppModel(store: SessionStore(sessions: [coo, cto, elsewhere]),
+                             runtimeSelections: RuntimeSelectionStore(discoversRuntimes: false), restoresIndexOnLaunch: false)
+        model.projects.ensureProject(forRoot: root, name: "Globex")
+        model.projects.ensureProject(forRoot: other, name: "Other")
+        XCTAssertEqual(model.peerMessageTarget(named: "globex cto", from: coo)?.id, cto.id, "By its registered name")
+        XCTAssertNil(model.peerMessageTarget(named: "Globex CMO", from: coo), "Another project's task is not reached")
+        XCTAssertNil(model.peerMessageTarget(named: "Globex COO", from: coo), "Nor the sender itself")
+        XCTAssertNil(model.peerMessageTarget(named: "Nobody", from: coo))
+    }
 }

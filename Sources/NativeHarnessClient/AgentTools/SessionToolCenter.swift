@@ -432,6 +432,9 @@ final class SessionToolCenter {
     /// result its parent has (`AppModel.turnEndReachedParent`); the turn's end forgets it. Kept in memory
     /// only: after a relaunch such a result reads as unread, as any other.
     @ObservationIgnored var reportedToParent: Set<UUID> = []
+    /// Hardened fork: the Claude `SendMessage` calls Yardlet passed on (`AppModel.relayUnreachablePeerMessage`), by
+    /// call ID, so each goes once.
+    @ObservationIgnored var relayedPeerMessages: Set<String> = []
 
     init(defaults: UserDefaults = .yardlet) {
         self.defaults = defaults

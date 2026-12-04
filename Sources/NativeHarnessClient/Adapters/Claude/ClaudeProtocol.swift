@@ -1281,7 +1281,7 @@ struct ClaudeEventProjector: Sendable {
     private func toolUseActivity(_ block: JSONValue) -> HarnessActivity {
         let name = block["name"]?.stringValue ?? L10n.string("Claude activity")
         let input = block["input"]
-        return HarnessActivity(
+        var activity = HarnessActivity(
             id: block["id"]?.stringValue ?? UUID().uuidString,
             kind: name,
             title: name,
@@ -1289,6 +1289,15 @@ struct ClaudeEventProjector: Sendable {
             input: toolInputText(input, tool: name),
             diff: Self.fileChange(toolName: name, input: input)
         )
+        activity.peerMessage = Self.peerMessage(toolName: name, input: input)
+        return activity
+    }
+
+    /// Hardened fork: the session a `SendMessage` call named and the message it sent; nil for any other call.
+    static func peerMessage(toolName: String, input: JSONValue?) -> HarnessPeerMessage? {
+        guard toolName == "SendMessage", let to = input?["to"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !to.isEmpty, let message = input?["message"]?.stringValue, !message.isEmpty else { return nil }
+        return HarnessPeerMessage(to: to, message: message)
     }
 
     /// The change an `Edit` or `Write` call makes, read from its own input: the text `Edit`
@@ -1373,7 +1382,7 @@ struct ClaudeEventProjector: Sendable {
         toolUseID: String,
         started: HarnessActivity?
     ) -> HarnessActivity {
-        HarnessActivity(
+        var activity = HarnessActivity(
             id: toolUseID,
             kind: started?.kind ?? "tool_result",
             title: started?.title ?? L10n.string("Tool result"),
@@ -1383,6 +1392,8 @@ struct ClaudeEventProjector: Sendable {
             output: block["content"]?.contentText,
             images: block["content"]?.contentImages
         )
+        activity.peerMessage = started?.peerMessage
+        return activity
     }
 }
 

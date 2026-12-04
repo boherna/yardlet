@@ -321,6 +321,8 @@ enum RemoteConversationProjection {
             case .task: "task"
             case .parent: "parent"
             case .itself: "itself"
+            // Hardened fork: the remote has no kind for Yardlet's own messages; its name says "Yardlet".
+            case .yardlet: "task"
             }
             let quotes = message.quotes.map {
                 RemoteSender.Quote(text: RemoteText.capped($0.text, textLimit).text, sentAt: $0.sentAt)
