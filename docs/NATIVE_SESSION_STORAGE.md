@@ -452,7 +452,10 @@ Claude app stays in its file as it was. A task without a title keeps the CLI's o
 The CLI's messaging reaches only sessions whose process is running ("No agent named … is reachable"), and Yardlet starts
 a task's process only for a turn, so an idle task is not listed. The tool server's instructions
 (`AgentToolCatalog.serverInstructions`) therefore tell agents to message a Yardlet task with `send_message_to_task`,
-which reaches an idle task too and starts it.
+which reaches an idle task too and starts it. When an agent uses `SendMessage` anyway and the CLI answers that the name
+is not reachable, Yardlet passes the message on itself (`AppModel.relayUnreachablePeerMessage`): to the one task in the
+sender's project whose session registers that name, through `send_message_to_task`'s own path, and then tells the
+sender, in Yardlet's envelope from "Yardlet itself", that it was delivered.
 
 - **The person's rename:** Rename, **Rename from Recent Conversation** and a rename from the phone also reach a running
   CLI, after Yardlet's own rename (`HarnessRunningSessionRenaming`), as the stream-json `rename_session` request with
