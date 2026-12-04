@@ -267,6 +267,14 @@ struct HarnessActivityDiff: Codable, Equatable, Sendable {
     }
 }
 
+/// Hardened fork: a Claude Code `SendMessage` call's own fields, which Yardlet reads to pass a message the CLI could not
+/// deliver on to the Yardlet task it named (`AppModel.relayUnreachablePeerMessage`).
+struct HarnessPeerMessage: Codable, Equatable, Sendable {
+    /// The session the call named: the name a Claude session registers (`CLAUDE_CODE_SESSION_NAME`).
+    let to: String
+    let message: String
+}
+
 struct HarnessActivity: Codable, Equatable, Sendable {
     let id: String
     let kind: String
@@ -291,6 +299,8 @@ struct HarnessActivity: Codable, Equatable, Sendable {
     /// the call's line previews. Inline bytes stay out of the reading cache, as a sent image's do
     /// (`TranscriptImageAttachment`), and come back when the history is read again.
     var images: [TranscriptImageAttachment]? = nil
+    /// Hardened fork: what a Claude Code `SendMessage` call sent, and to whom. Optional so older caches still decode.
+    var peerMessage: HarnessPeerMessage? = nil
 
     init(
         id: String,

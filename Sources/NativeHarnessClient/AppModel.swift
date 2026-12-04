@@ -7241,6 +7241,11 @@ final class AppModel {
             }
         }
 
+        // Hardened fork: a Claude SendMessage to an idle Yardlet task, which the CLI could not deliver, goes through Yardlet.
+        if case let .activityCompleted(activity) = event.payload, activity.peerMessage != nil {
+            relayUnreachablePeerMessage(activity, from: event.localSessionID)
+        }
+
         if providerRetryBySessionID[event.localSessionID] != nil, Self.endsProviderRetry(event.payload) {
             providerRetryBySessionID.removeValue(forKey: event.localSessionID)
         }
