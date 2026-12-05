@@ -221,4 +221,65 @@ final class HardenedForkTests: XCTestCase {
         XCTAssertNil(model.peerMessageTarget(named: "Familion COO", from: coo), "Nor the sender itself")
         XCTAssertNil(model.peerMessageTarget(named: "Nobody", from: coo))
     }
+
+    /// The live stream's own path: the call's frame, then its result's, through the session projection (which merges the
+    /// result into the call), keep whom the call named and the CLI's refusal, as CDO's call of 2026-12-05 had them.
+    func testAnUnreachableSendMessageKeepsItsTargetThroughTheLiveStream() throws {
+        func frame(_ json: String) throws -> JSONValue { try JSONDecoder().decode(JSONValue.self, from: Data(json.utf8)) }
+        var projection = ClaudeSessionProjection()
+        _ = projection.payloads(from: try frame(#"""
+            {"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"SendMessage",
+             "input":{"to":"Familion COO","summary":"Ping COO","message":"CDO done: group names."}}]}}
+            """#))
+        let completed = projection.payloads(from: try frame(#"""
+            {"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text",
+             "text":"{\"success\":false,\"message\":\"No agent named 'Familion COO' is reachable. Did you mean: Familion CMO, Familion CTO?\\nUse ListAgents to see everyone you can message.\"}"}]}]},
+             "tool_use_result":{"success":false,"message":"No agent named 'Familion COO' is reachable."}}
+            """#)).compactMap { payload -> HarnessActivity? in
+            if case let .activityCompleted(activity) = payload { return activity }
+            return nil
+        }
+        let activity = try XCTUnwrap(completed.first)
+        XCTAssertEqual(activity.peerMessage, HarnessPeerMessage(to: "Familion COO", message: "CDO done: group names."))
+        XCTAssertTrue(AppModel.isUnreachablePeerResult(activity.output), activity.output ?? "nil")
+    }
+
+    /// The address a session's message came from names its CLI's process; once that process has ended, the CLI answers
+    /// ENOENT, as the CTO's message to the CQO's old address had it on 2026-12-05.
+    func testAMessageToAnEndedSessionsAddressGoesToTheTaskThatProcessWasFor() throws {
+        XCTAssertTrue(AppModel.isUnreachablePeerResult(#"{"success":false,"message":"Failed to send to uds:/tmp/cc-socks/58688.sock: ENOENT: no such file or directory, lstat '/tmp/cc-socks/58688.sock'"}"#))
+        XCTAssertFalse(AppModel.isUnreachablePeerResult(#"{"success":true,"message":"“Hi” → uds:/tmp/cc-socks/58733.sock; in that session's inbox"}"#))
+        XCTAssertEqual(AppModel.processID(inPeerAddress: "uds:/tmp/cc-socks/58688.sock"), 58688)
+        XCTAssertNil(AppModel.processID(inPeerAddress: "Familion CQO"))
+        XCTAssertNil(AppModel.processID(inPeerAddress: "uds:/tmp/cc-socks/abc.sock"))
+
+        let root = FileManager.default.temporaryDirectory.appending(path: "yardlet-relay-uds-\(UUID().uuidString)")
+        let other = FileManager.default.temporaryDirectory.appending(path: "yardlet-relay-uds-other-\(UUID().uuidString)")
+        for folder in [root, other] { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+        addTeardownBlock { for folder in [root, other] { try? FileManager.default.removeItem(at: folder) } }
+        func task(_ title: String, in folder: URL) -> SessionRecord {
+            SessionRecord(harness: .claudeCode, workspaceURL: folder, runtimeExecutableURL: URL(filePath: "/tmp/c"), title: title)
+        }
+        let cto = task("Familion CTO", in: root), cqo = task("Familion CQO", in: root), elsewhere = task("Other", in: other)
+        let model = AppModel(store: SessionStore(sessions: [cto, cqo, elsewhere]),
+                             runtimeSelections: RuntimeSelectionStore(discoversRuntimes: false), restoresIndexOnLaunch: false)
+        model.projects.ensureProject(forRoot: root, name: "Familion")
+        model.projects.ensureProject(forRoot: other, name: "Other")
+        let owners: [Int32: TaskResourceOwner] = [58688: .task(cqo.id), 100: .task(elsewhere.id), 200: .task(cto.id)]
+        XCTAssertEqual(model.peerMessageTarget(named: "uds:/tmp/cc-socks/58688.sock", from: cto,
+                                               processOwner: { owners[$0] })?.id, cqo.id)
+        XCTAssertNil(model.peerMessageTarget(named: "uds:/tmp/cc-socks/100.sock", from: cto, processOwner: { owners[$0] }),
+                     "Another project's task is not reached")
+        XCTAssertNil(model.peerMessageTarget(named: "uds:/tmp/cc-socks/200.sock", from: cto, processOwner: { owners[$0] }),
+                     "Nor the sender's own process")
+        XCTAssertNil(model.peerMessageTarget(named: "uds:/tmp/cc-socks/999.sock", from: cto, processOwner: { owners[$0] }),
+                     "Nor a process Yardlet did not start")
+
+        // The registry still names a process's task after it ended.
+        let registry = TaskProcessRegistry()
+        registry.register(4242, owner: .task(cqo.id))
+        registry.unregister(4242, owner: .task(cqo.id))
+        XCTAssertNil(registry.registered[4242])
+        XCTAssertEqual(registry.owner(ofProcess: 4242), .task(cqo.id))
+    }
 }

@@ -50,6 +50,10 @@ final class TaskProcessRegistry: @unchecked Sendable {
 
     private let lock = NSLock()
     private var owners: [Int32: TaskResourceOwner] = [:]
+    /// Hardened fork: the owners of processes that ended lately, newest last, so an address a process left behind
+    /// (a Claude session's `uds:/tmp/cc-socks/<pid>.sock`) still names its task (`owner(ofProcess:)`).
+    private var ended: [(processID: Int32, owner: TaskResourceOwner)] = []
+    static let endedMemory = 512
 
     func register(_ processID: Int32, owner: TaskResourceOwner) {
         guard processID > 0 else { return }
@@ -59,8 +63,18 @@ final class TaskProcessRegistry: @unchecked Sendable {
     /// Removes the registration, unless the ID has since been registered for another owner.
     func unregister(_ processID: Int32, owner: TaskResourceOwner) {
         lock.withLock {
-            if owners[processID] == owner { owners[processID] = nil }
+            if owners[processID] == owner {
+                owners[processID] = nil
+                ended.removeAll { $0.processID == processID }
+                ended.append((processID, owner))
+                if ended.count > Self.endedMemory { ended.removeFirst(ended.count - Self.endedMemory) }
+            }
         }
+    }
+
+    /// Hardened fork: the owner of a process Yardlet started, running or ended lately; nil for any other.
+    func owner(ofProcess processID: Int32) -> TaskResourceOwner? {
+        lock.withLock { owners[processID] ?? ended.last { $0.processID == processID }?.owner }
     }
 
     var registered: [Int32: TaskResourceOwner] {
