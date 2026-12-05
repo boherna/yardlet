@@ -282,4 +282,21 @@ final class HardenedForkTests: XCTestCase {
         XCTAssertNil(registry.registered[4242])
         XCTAssertEqual(registry.owner(ofProcess: 4242), .task(cqo.id))
     }
+
+    /// An address from before Yardlet restarted names no process it knows of; the sender's own conversation still pairs
+    /// it with a name, as a line of the CTO's file of 2026-12-05 does.
+    func testAnAddressIsNamedByTheLatestMessageThatCameFromIt() {
+        let file = #"""
+            {"type":"user","message":{"role":"user","content":"Another Claude session sent a message:\n<cross-session-message from=\"uds:/tmp/cc-socks/58733.sock\" from-name=\"Familion Designer\" from-mode=\"bypass\">\nOld name"}}
+            {"type":"user","message":{"role":"user","content":"Another Claude session sent a message:\n<cross-session-message from=\"uds:/tmp/cc-socks/58733.sock\" from-name=\"Familion CDO\" from-mode=\"bypass\">\nCDO on the words"}}
+            {"type":"user","message":{"role":"user","content":"Another Claude session sent a message:\n<cross-session-message from=\"uds:/tmp/cc-socks/45429.sock\" from-name=\"Familion CMO\">\nCMO"}}
+            """#
+        XCTAssertEqual(AppModel.peerName(forAddress: "uds:/tmp/cc-socks/58733.sock", inTranscript: file), "Familion CDO",
+                       "The latest name the address went by")
+        XCTAssertEqual(AppModel.peerName(forAddress: "uds:/tmp/cc-socks/45429.sock", inTranscript: file), "Familion CMO")
+        XCTAssertNil(AppModel.peerName(forAddress: "uds:/tmp/cc-socks/5873.sock", inTranscript: file), "Not a prefix of another")
+        XCTAssertEqual(AppModel.peerName(forAddress: "uds:/tmp/cc-socks/1.sock",
+                                         inTranscript: #"<cross-session-message from="uds:/tmp/cc-socks/1.sock" from-name="A B">"#),
+                       "A B", "Unescaped too")
+    }
 }
