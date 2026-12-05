@@ -7,9 +7,6 @@
 >   when it links to another one.
 > - **Claude Code Bypass permissions:** `--allow-dangerously-skip-permissions` is passed only to a task launched in
 >   Bypass permissions, so a running task can't be switched into it.
-> - **Yardlet's own approvals in every mode:** tasks in Bypass permissions or Full access still get Yardlet's cards
->   for other projects' tasks, subagents, new sites and downloads in the browser, connector writes and schedule
->   changes.
 > - **Connectors:** a redirect to another origin drops the bearer token. GitHub sign-in no longer asks for the
 >   `workflow` scope.
 > - **Privacy:** address-field suggestions (which send what you type to Google) start off. Report a Problem no
