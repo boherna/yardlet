@@ -48,16 +48,52 @@ extension AppModel {
         return matches.count == 1 ? matches[0] : nil
     }
 
+    /// The name a session's address went by in `transcript`, the sender's own Claude conversation: the latest message
+    /// that came from it (`<cross-session-message from="uds:…" from-name="…">`), as the raw lines of its file hold it.
+    nonisolated static func peerName(forAddress address: String, inTranscript transcript: String) -> String? {
+        let escaped = NSRegularExpression.escapedPattern(for: address)
+        let pattern = #"from=\\?""# + escaped + #"\\?" from-name=\\?"([^"\\]{1,200})\\?""#
+        guard let expression = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let range = NSRange(transcript.startIndex..., in: transcript)
+        guard let match = expression.matches(in: transcript, range: range).last,
+              let name = Range(match.range(at: 1), in: transcript) else { return nil }
+        return String(transcript[name])
+    }
+
+    /// The task a `SendMessage` named (`peerMessageTarget`); for a session's address that no process Yardlet knows
+    /// of now names, as after Yardlet restarts, the name that address went by in the sender's own conversation, read
+    /// from the end of its file (`peerName(forAddress:inTranscript:)`).
+    func resolvePeerMessageTarget(_ peer: HarnessPeerMessage, from sender: SessionRecord) async -> SessionRecord? {
+        if let target = peerMessageTarget(named: peer.to, from: sender) { return target }
+        guard Self.processID(inPeerAddress: peer.to) != nil, let session = sender.providerSessionID else { return nil }
+        let config = ClaudeSubagentTranscriptReader.configDirectory(connection: sender.connection,
+                                                                     workspaceURL: sender.workspaceURL)
+        guard let file = ClaudeConversationCatalog.transcriptURL(sessionID: session, workspace: sender.workspaceURL,
+                                                                 configDirectory: config) else { return nil }
+        let address = peer.to
+        let name = await Task.detached(priority: .utility) { () -> String? in
+            guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+            defer { try? handle.close() }
+            let size = (try? handle.seekToEnd()) ?? 0
+            try? handle.seek(toOffset: size > Self.peerNameReadLimit ? size - Self.peerNameReadLimit : 0)
+            guard let data = try? handle.readToEnd() else { return nil }
+            return Self.peerName(forAddress: address, inTranscript: String(decoding: data, as: UTF8.self))
+        }.value
+        return name.flatMap { peerMessageTarget(named: $0, from: sender) }
+    }
+
+    /// How much of the end of a conversation file is read for an address's name.
+    nonisolated static let peerNameReadLimit: UInt64 = 8 * 1_048_576
+
     /// Passes on a `SendMessage` the CLI could not deliver (`isUnreachablePeerResult`) from a turn of `senderID` now
     /// running, once per call.
     func relayUnreachablePeerMessage(_ activity: HarnessActivity, from senderID: UUID) {
         guard let peer = activity.peerMessage, Self.isUnreachablePeerResult(activity.output),
               let sender = store.sessions.first(where: { $0.id == senderID }),
               sender.status == .running || sender.status == .waitingForApproval,
-              let target = peerMessageTarget(named: peer.to, from: sender),
               sessionTools.relayedPeerMessages.insert(activity.id).inserted else { return }
         Task { [weak self] in
-            guard let self else { return }
+            guard let self, let target = await resolvePeerMessageTarget(peer, from: sender) else { return }
             let result = await callSessionTool(
                 named: SessionToolCatalog.sendMessageToTask,
                 arguments: .object(["task_id": .string(target.id.uuidString), "message": .string(peer.message)]),
