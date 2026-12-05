@@ -492,7 +492,7 @@ struct TranscriptBuilder: Sendable {
         _ existing: HarnessActivity,
         with update: HarnessActivity
     ) -> HarnessActivity {
-        HarnessActivity(
+        var merged = HarnessActivity(
             id: update.id,
             kind: update.kind,
             title: update.title,
@@ -506,6 +506,10 @@ struct TranscriptBuilder: Sendable {
             answeredQuestions: update.answeredQuestions ?? existing.answeredQuestions,
             images: update.images ?? existing.images
         )
+        // Hardened fork: a SendMessage call keeps whom it named to its result, which Yardlet passes on when the CLI
+        // could not deliver it (`AppModel.relayUnreachablePeerMessage`).
+        merged.peerMessage = update.peerMessage ?? existing.peerMessage
+        return merged
     }
 
     private mutating func upsertPlan(_ plan: String) {

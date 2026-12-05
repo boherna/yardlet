@@ -7,21 +7,40 @@ import YardletAgentTools
 /// own path (its approvals, its refusals, and the turn it starts in an idle task), then tells the sender it went, so the
 /// sender does not report it lost. Nothing is sent to a task that no project task names, or that two tasks name.
 extension AppModel {
-    /// Whether a `SendMessage` result is the CLI's "not reachable" refusal: `{"success":false,"message":"No agent
-    /// named '…' is reachable…"}`.
+    /// Whether a `SendMessage` result is one of the CLI's refusals for a session that is not running: a name no running
+    /// session registers (`{"success":false,"message":"No agent named '…' is reachable…"}`), or the address of a session
+    /// whose process has ended (`"Failed to send to uds:/tmp/cc-socks/<pid>.sock: ENOENT…"`).
     static func isUnreachablePeerResult(_ output: String?) -> Bool {
         guard let data = output?.data(using: .utf8),
               let value = try? JSONDecoder().decode(JSONValue.self, from: data),
               value["success"]?.boolValue == false,
               let message = value["message"]?.stringValue else { return false }
-        return message.hasPrefix("No agent named ") && message.contains(" is reachable")
+        return (message.hasPrefix("No agent named ") && message.contains(" is reachable"))
+            || (message.hasPrefix("Failed to send to uds:") && (message.contains("ENOENT") || message.contains("ECONNREFUSED")))
     }
 
-    /// The one task in `sender`'s project, other than `sender`, whose Claude session registers `name`
-    /// (`ClaudeLaunchOption.launchSessionName`); nil for none, for two or more, or for a sender in no project.
-    func peerMessageTarget(named name: String, from sender: SessionRecord) -> SessionRecord? {
-        guard let projectID = project(for: sender)?.id,
-              let wanted = ClaudeLaunchOption.launchSessionName(name)?.lowercased() else { return nil }
+    /// The process a session's address names: `uds:<folder>/<pid>.sock`, the socket the CLI listens on; nil for a name.
+    static func processID(inPeerAddress address: String) -> Int32? {
+        guard address.hasPrefix("uds:"), address.hasSuffix(".sock") else { return nil }
+        let file = address.split(separator: "/").last.map(String.init) ?? ""
+        return Int32(file.dropLast(".sock".count)).flatMap { $0 > 1 ? $0 : nil }
+    }
+
+    /// The task in `sender`'s project, other than `sender`, that `name` reaches: the one whose Claude session
+    /// registers that name (`ClaudeLaunchOption.launchSessionName`), or, for a session's address, the task whose CLI
+    /// Yardlet started with that process (`TaskProcessRegistry.owner(ofProcess:)`). Nil for none, for two tasks of
+    /// that name, for another project's task, or for a sender in no project.
+    func peerMessageTarget(named name: String, from sender: SessionRecord,
+                           processOwner: (Int32) -> TaskResourceOwner? = { TaskProcessRegistry.shared.owner(ofProcess: $0) })
+        -> SessionRecord? {
+        guard let projectID = project(for: sender)?.id else { return nil }
+        if let processID = Self.processID(inPeerAddress: name) {
+            guard case let .task(id)? = processOwner(processID), id != sender.id,
+                  let task = store.sessions.first(where: { $0.id == id }), project(for: task)?.id == projectID
+            else { return nil }
+            return task
+        }
+        guard let wanted = ClaudeLaunchOption.launchSessionName(name)?.lowercased() else { return nil }
         let matches = store.sessions.filter { task in
             task.id != sender.id && project(for: task)?.id == projectID
                 && ClaudeLaunchOption.launchSessionName(task.title)?.lowercased() == wanted
@@ -44,11 +63,12 @@ extension AppModel {
                 arguments: .object(["task_id": .string(target.id.uuidString), "message": .string(peer.message)]),
                 callerID: senderID)
             let note = result.isError
-                ? "Your SendMessage to “\(peer.to)” did not reach it, because that task was not running. Yardlet tried "
-                    + "to pass it on as a Yardlet task message and could not: \(result.text)"
-                : "Your SendMessage to “\(peer.to)” did not reach it, because that task was not running. Yardlet passed "
-                    + "the same message on to it as a Yardlet task message, which starts it, so it was delivered: do not "
-                    + "send it again or report it lost. Its answer comes as a message from that task."
+                ? "Your SendMessage to “\(peer.to)” (\(target.title)) did not reach it, because that task was not "
+                    + "running. Yardlet tried to pass it on as a Yardlet task message and could not: \(result.text)"
+                : "Your SendMessage to “\(peer.to)” (\(target.title)) did not reach it, because that task was not "
+                    + "running. Yardlet passed the same message on to it as a Yardlet task message, which starts it, so "
+                    + "it was delivered: do not send it again or report it lost. Its answer comes as a message from that "
+                    + "task."
             let message = TaskMessage(senderID: TaskMessage.yardletSenderID, senderName: "Yardlet", body: note)
             _ = await deliverTaskMessage(message, to: sender)
         }
