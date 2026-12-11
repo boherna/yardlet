@@ -12,7 +12,7 @@ enum ClaudeDesktopSessionCatalog {
 
     /// One session file's fields that importing uses.
     struct Session: Equatable, Sendable {
-        let cliSessionID: String
+        var cliSessionID: String
         let title: String?
         let workspaceURL: URL
         /// The repository a worktree session was started from (`originCwd`), only when the
@@ -26,7 +26,7 @@ enum ClaudeDesktopSessionCatalog {
         let effort: String?
         let permissionMode: String?
         let isArchived: Bool
-        let lastActivityAt: Date?
+        var lastActivityAt: Date?
         /// The app's own ID for the session (`sessionId`, `local_…`), which links name.
         var desktopSessionID: String? = nil
         /// The session this one nests under in the app's sidebar, by the app's ID: the session that
@@ -41,6 +41,14 @@ enum ClaudeDesktopSessionCatalog {
         var scheduledTaskID: String? = nil
         /// When the app made the session (`createdAt`), which orders a schedule's runs.
         var createdAt: Date? = nil
+        /// The conversations the session was on before this one (`priorCliSessionIds`), each with when it left it
+        /// (`priorCliSessionLeftAt`): a session moves to a new conversation when it is cleared, for one.
+        var earlierConversations: [EarlierConversation] = []
+    }
+
+    struct EarlierConversation: Equatable, Sendable {
+        let cliSessionID: String
+        let leftAt: Date?
     }
 
     static func defaultRoot(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
@@ -64,14 +72,21 @@ enum ClaudeDesktopSessionCatalog {
             let folder = ProjectSidebarPresentation.normalizedPath(for: workspace)
             return PathRules.current.isStrictlyInside(folder, folder: base) ? origin : nil
         }
-        func time(_ key: String) -> Date? {
-            (value[key] as? NSNumber).flatMap { number -> Date? in
+        func time(of value: Any?) -> Date? {
+            (value as? NSNumber).flatMap { number -> Date? in
                 // A JSON boolean is an NSNumber too; it is not a time.
                 guard !number.isJSONBoolean, number.doubleValue > 0 else { return nil }
                 return Date(timeIntervalSince1970: number.doubleValue / 1_000)
             }
         }
+        func time(_ key: String) -> Date? { time(of: value[key]) }
         let activity = time("lastActivityAt")
+        let leftAt = value["priorCliSessionLeftAt"] as? [String: Any] ?? [:]
+        let earlier = ((value["priorCliSessionIds"] as? [Any]) ?? []).prefix(64).compactMap { item -> EarlierConversation? in
+            guard let prior = text(item), UUID(uuidString: prior) != nil, prior.lowercased() != id.lowercased()
+            else { return nil }
+            return EarlierConversation(cliSessionID: prior.lowercased(), leftAt: time(of: leftAt[prior]))
+        }
         return Session(
             cliSessionID: id.lowercased(), title: SessionTitleProjection.normalizedProviderTitle(text(value["title"])),
             workspaceURL: workspace, originWorkspaceURL: origin,
@@ -83,7 +98,8 @@ enum ClaudeDesktopSessionCatalog {
             startedFromDesktopSessionID: (value["lineageDetached"] as? Bool) == true ? nil
                 : text((value["spawnedFrom"] as? [String: Any])?["sessionId"]) ?? text(value["forkedFromSessionId"]),
             additionalDirectories: additionalDirectories(value["additionalDirectories"], besides: workspace),
-            scheduledTaskID: text(value["scheduledTaskId"]), createdAt: time("createdAt"))
+            scheduledTaskID: text(value["scheduledTaskId"]), createdAt: time("createdAt"),
+            earlierConversations: earlier)
     }
 
     /// The absolute folders of an `additionalDirectories` array, each once and without the session's
@@ -188,12 +204,18 @@ enum ClaudeDesktopSessionCatalog {
     /// for following the app's list (`SessionListFollow`). A session the app keeps under several
     /// organizations or accounts counts as open while any of its files is, and is listed once:
     /// from its most recently active open file, else its most recently active one.
+    ///
+    /// A listed session's earlier conversations (`Session.earlierConversations`) follow it as archived, from when it
+    /// left each: the app shows the one session, so the task that came in while it was on an earlier conversation
+    /// would show a second time under the same name. One another session is on now is that session's.
     static func followedConversations(root: URL, configDirectory: URL) -> [SessionListFollow.Entry] {
         let running = ClaudeConversationCatalog.runningSessionIDs(configDirectory: configDirectory)
         var seen = Set<String>()
         let all = sessions(in: root)
         let parents = parentSessionIDs(of: all)
-        return all
+        let current = Set(all.map(\.cliSessionID))
+        var earlier: [Session] = []
+        let followed = all
             .sorted { lhs, rhs in
                 if lhs.isArchived != rhs.isArchived { return !lhs.isArchived }
                 return (lhs.lastActivityAt ?? .distantPast) > (rhs.lastActivityAt ?? .distantPast)
@@ -202,9 +224,21 @@ enum ClaudeDesktopSessionCatalog {
                 guard seen.insert(session.cliSessionID).inserted,
                       let conversation = conversation(for: session, parents: parents, running: running,
                                                       configDirectory: configDirectory) else { return nil }
+                earlier += session.earlierConversations.filter { !current.contains($0.cliSessionID) }.map {
+                    var left = session
+                    left.cliSessionID = $0.cliSessionID
+                    left.lastActivityAt = $0.leftAt ?? session.lastActivityAt
+                    return left
+                }
                 return SessionListFollow.Entry(conversation: conversation, isArchived: session.isArchived,
                                                sourceTitle: session.title)
             }
+        return followed + earlier.compactMap { session in
+            guard seen.insert(session.cliSessionID).inserted,
+                  let conversation = conversation(for: session, parents: parents, running: running,
+                                                  configDirectory: configDirectory) else { return nil }
+            return SessionListFollow.Entry(conversation: conversation, isArchived: true, sourceTitle: nil)
+        }
     }
 
     /// One session as a conversation to import, when its transcript is in this account's history
