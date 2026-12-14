@@ -93,7 +93,15 @@ extension AppModel {
     }
 
     private func isInFrontOfPerson(_ id: UUID) -> Bool {
-        store.selectedSessionID == id || splits.focusedSessionID == id || splits.groupedSessionIDs.contains(id)
+        guard applicationAttention?.isActive ?? true else { return false }
+        return store.selectedSessionID == id || splits.focusedSessionID == id || splits.groupedSessionIDs.contains(id)
+    }
+
+    func readClaudeAppTaskInFront() async {
+        guard let id = store.selectedSessionID, isInFrontOfPerson(id),
+              store.sessions.first(where: { $0.id == id })?.hasUnreadUpdate == true,
+              claudeAppMirroredUnread().contains(id) else { return }
+        await store.markRead(id: id)
     }
 
     private static let claudeAppMirroredUnreadKey = "Yardlet.claudeAppActivity.mirroredUnread"

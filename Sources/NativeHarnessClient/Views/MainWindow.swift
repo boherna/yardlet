@@ -2837,6 +2837,7 @@ struct MainWindow: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             MacShortcutPreferences.shared.readSystemAssignments(pinned: pinnedRows(lists).map(\.title), menu: NSApp.mainMenu)
             Task { await model.refreshVisibleProviderTitles() }
+            if sidebarSection == .tasks { Task { await model.readClaudeAppTaskInFront() } }
         }
         .onChange(of: model.store.selectedSessionID) { previous, current in
             sessionRail.dismissRaised()

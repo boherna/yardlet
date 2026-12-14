@@ -686,7 +686,9 @@ homes, and stores the provider session ID, the `.native` scope and the account b
   running itself shows the running dot while that process is `busy`, and the waiting mark while its latest turn asks
   the person something: `standingAsk` is set, or the app's summary of that turn (`postTurnSummary` for
   `lastAssistantUuid`) has `asks_user`. A session going onto the unread list moves its task's activity forward to the
-  turn and makes the task unread, unless it is in front of the person; a scheduled run is left out, as Yardlet lists
+  turn and makes the task unread, unless it is in front of the person: selected or in the focused split while Yardlet
+  is the active app. A task made unread while selected in a Yardlet in the background is read when Yardlet comes to the
+  front with it still selected (`AppModel.readClaudeAppTaskInFront`). A scheduled run is left out, as Yardlet lists
   the runs apart. The tasks made unread so are kept in `Yardlet.claudeAppActivity.mirroredUnread` in Yardlet's
   defaults, so a task read in Yardlet stays read while the session stays on the list, and one the person reads in
   the Claude app is read in Yardlet too. A list that cannot be read changes no task. Once Yardlet has worked in the
