@@ -1,12 +1,9 @@
 import AppKit
 import SwiftUI
 
-/// What a browser tab is called on its side-panel tab, as the Codex app names it (`Iee`): the page's
-/// title, else its host, else "New tab".
 enum BrowserTabTitle {
     static func make(pageTitle: String, address: String?) -> String {
         let trimmed = pageTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Chromium names a blank tab by its address, as it names any page without a title.
         if !trimmed.isEmpty, trimmed != "about:blank" { return trimmed }
         if let address, address != "about:blank", !address.isEmpty {
             return URL(string: address)?.host() ?? address
@@ -15,7 +12,6 @@ enum BrowserTabTitle {
     }
 }
 
-/// Page icons as images, made once per icon.
 @MainActor
 enum BrowserFaviconImage {
     private static let cache = NSCache<NSData, NSImage>()
@@ -29,27 +25,21 @@ enum BrowserFaviconImage {
     }
 }
 
-/// A browser tab's own items in its side-panel tab's menu, as the Codex app's browser tab menu has
-/// them (`thread.sidePanel.browserTabMenu`): New Tab to the Right, Reload, Duplicate, Copy URL and Open
-/// in External Browser. The Codex app's Rename, Mute and Fork are not offered.
 struct BrowserTabMenuActions: Sendable {
-    /// The page the tab shows, or showed before Yardlet restarted.
     var address: @MainActor @Sendable (UUID) -> String?
-    /// The browser has the tab open, so it can reload.
     var isOpen: @MainActor @Sendable (UUID) -> Bool
     var newTabToTheRight: @MainActor @Sendable (UUID) -> Void
     var reload: @MainActor @Sendable (UUID) -> Void
     var duplicate: @MainActor @Sendable (UUID) -> Void
+    var setMuted: @MainActor @Sendable (UUID, Bool) -> Void = { _, _ in }
+    var canMute: @MainActor @Sendable (UUID) -> Bool = { _ in false }
 
-    /// The items for the browser tabs of `workspace`'s side panel. A task with no room for another tab
-    /// beeps, as a menu item that cannot act does.
     @MainActor
     static func make(for workspace: TaskWorkspaceState) -> Self {
         BrowserTabMenuActions(
             address: { [weak workspace] key in workspace?.browserTabAddress(key) },
             isOpen: { [weak workspace] key in
                 guard let workspace else { return false }
-                // Without the engine, each tab's WebKit page reloads itself.
                 return workspace.browserClient == nil || workspace.isBrowserTabOpen(key)
             },
             newTabToTheRight: { [weak workspace] key in
@@ -62,16 +52,16 @@ struct BrowserTabMenuActions: Sendable {
             },
             duplicate: { [weak workspace] key in
                 if workspace?.duplicateBrowserTab(key) == nil { NSSound.beep() }
-            })
+            },
+            setMuted: { [weak workspace] key, muted in workspace?.setBrowserTabMuted(key, muted) },
+            canMute: { [weak workspace] key in workspace?.isBrowserTabOpen(key) ?? false })
     }
 
-    /// Copy URL is offered for a page, as the Codex app offers it (`sxo`: a web address, not a blank tab).
     static func copiableAddress(_ address: String?) -> String? {
         guard let address, !address.isEmpty, !address.hasPrefix("about:blank"), URL(string: address) != nil else { return nil }
         return address
     }
 
-    /// Open in External Browser is offered for a web page.
     static func externalURL(_ address: String?) -> URL? {
         guard let address, let url = URL(string: address), ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
             return nil
@@ -80,8 +70,6 @@ struct BrowserTabMenuActions: Sendable {
     }
 }
 
-/// A side-panel tab's menu, the same for every tab as in the Codex app: a browser tab's own items
-/// first, then Close Tab, Close Other Tabs and Close Tabs to the Right.
 struct WorkSurfaceTabMenu: View {
     let tabID: String
     let navigation: WorkSurfaceNavigation
@@ -95,6 +83,10 @@ struct WorkSurfaceTabMenu: View {
             Button(L10n.string("Reload")) { browser.reload(key) }
                 .disabled(!browser.isOpen(key))
             Button(L10n.string("Duplicate")) { browser.duplicate(key) }
+            if browser.canMute(key) {
+                let muted = navigation.tabs.first(where: { $0.id == tabID })?.isMuted == true
+                Button(muted ? L10n.string("Unmute Tab") : L10n.string("Mute Tab")) { browser.setMuted(key, !muted) }
+            }
             if let copied = BrowserTabMenuActions.copiableAddress(address) {
                 Button(L10n.string("Copy URL")) { TranscriptClipboard.copy(copied) }
             }

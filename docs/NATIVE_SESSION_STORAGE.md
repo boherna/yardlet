@@ -29,8 +29,33 @@ every read of saved history use the values stored on the task; none of them look
   that reads settings follows the native default.
 - Importing native history compares the scope and the ID together. Even if the same string ID exists in a separate
   home, the wrong existing task is not chosen.
-- Config, authentication, history and SQLite are not copied to a new home, and `sqlite_home` in the original config is
-  not rewritten.
+- Creating an account copies no config, authentication, history or SQLite database and leaves `sqlite_home`
+  alone. An explicit Codex account switch copies only the selected thread's rollout as described below.
+
+## Continuing after a task folder is removed
+
+On the Mac, the composer keeps the unsent message when the task folder is missing. If Git can check out the recorded
+worktree branch at the original path, the banner offers **Recreate worktree** first. For a plain folder or a worktree
+whose branch is gone, **Recreate empty folder** creates the directory inside its existing writable parent. The next
+message resumes the original provider session in that folder. Recovering the directory does not recover deleted files.
+
+The banner also offers the recorded repository when it exists, a folder picker, and a button to archive this task.
+When Codex confirms it can resume the same thread in the chosen folder, the task keeps its ID, storage scope and account.
+Saving the new folder preserves concurrent edits to the task. If attachment fails after that save, the next send
+retries the same thread.
+Other continuations open a linked task on the source account. Its first message carries the available conversation
+as context. The original task keeps its history and draft.
+
+**Archive tasks with missing folders** in the command palette checks all listed tasks. The same command in a project's
+sidebar menu checks that project. The confirmation shows the eligible and skipped counts. On approval Yardlet checks
+the candidates again and archives idle tasks whose folders are still missing. It skips folders on disconnected
+volumes. Tasks with active work or schedules stay listed. Archiving this way leaves any surviving part of a
+worktree in place.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/missing-task-folder-dark.png">
+  <img src="images/missing-task-folder-light.png" width="720" alt="Missing task folder banner with recovery and archive actions">
+</picture>
 
 ## Choosing an additional account
 
@@ -46,12 +71,34 @@ accounts share. No built-in harness chooses an account that way, so `ProviderCon
 binding whose selector is not nil, and creating, attaching or rebinding a task with such a binding fails. The field
 stays only so that a saved task's binding is written back exactly as it was read.
 
-No action moves an existing task to another account folder, with one exception for Claude: a task's binding changes only
+**Codex account switch.** Only a native task with a saved thread can switch homes. The legacy dedicated
+scope stays isolated. After detach, `CodexAccountRollout` finds the thread's unique rollout in `sessions`
+or `archived_sessions` under the source home. It copies the bytes of the JSONL or Zstandard file into
+`sessions/YYYY/MM/DD` in the destination, using the date in the filename. The write uses a temporary file
+and atomic replacement. Older copies of that ID in other locations or formats in the destination are removed.
+The active source wins on each return trip. No other thread moves. Each App Server owns its local index.
+
+The source stays intact. A missing or ambiguous source, a busy writer or a failed copy leaves the original
+binding in place. Yardlet restores that binding if the new App Server cannot resume the same thread.
+A return to the default login stores a null binding. Task ID, workspace, drafts and reading position
+belong to the same Yardlet task throughout. See [Provider connections](PROVIDER_CONNECTIONS.md) for
+the limits of cross-account replay.
+
+Removing a saved Codex account can first move all its tasks to the default login or to another saved Codex
+account with a different home (see [PROVIDER_CONNECTIONS.md](PROVIDER_CONNECTIONS.md), "Removing an account").
+Listed tasks switch as above. An archived task's rollout is copied the same way before its binding changes, into
+`archived_sessions` in the destination when Codex itself archived the thread and into `sessions/YYYY/MM/DD`
+otherwise, so unarchiving it later finds the conversation under the new login after the source is gone. An archived
+task whose thread another task already holds under the destination login does not move, so that task's rollout is
+never replaced. A task that never started a thread changes only its binding. An open side chat is not moved or
+counted; it keeps running in the source home, which removal from the list leaves in place.
+
+**Claude account switch.** A task's binding changes only
 when the `projects` folders of the two account folders resolve to the same real folder (`TaskAccountSwitch`,
 `ClaudeConversationStorage`). The history is then already in the same place, so nothing is moved or copied, and the
 provider ID, scope and history location stay the same. Reading Claude history follows only the one `projects` link
 directly under the config folder, and rejects links and FIFOs below it. Removing a saved Claude account can first move
-all its tasks, archived ones included, to another saved folder signed in to the same account under the same rule; only
+all its tasks, archived ones included, to another signed-in Claude account sharing that directory, including a different address or organization. Only
 the binding changes (see [PROVIDER_CONNECTIONS.md](PROVIDER_CONNECTIONS.md), "Removing an account").
 
 **Automatic account assignment.** Child tasks an agent starts (`create_task`), subagents (`run_agent`), suggestion
@@ -81,8 +128,9 @@ storage and account when one is available.
 No authentication or history files are copied and no account folder changes. The reason for each
 assignment is kept in the Yardlet file `~/.yardlet/account-assignments.json` (task ID → account ID, window and time).
 An account with a limit window at or under 10% left is nearly spent, and is picked only when every account is. Of
-those, an account with something left in every limit comes first, the one that frees up first; an account with a limit
-used up, where a task would stop at once, is picked only when every account has one, again the one that frees up first.
+those, the one that frees up first wins among accounts with something left in every limit. If all are exhausted,
+the composer can preview the first to free up, but automatic delivery stops
+(see [Provider connections](PROVIDER_CONNECTIONS.md), "Before sending at a plan limit").
 Assignment stays within the harness: when every account is nearly out, an agent's tool result names the other harnesses
 with room and the agent chooses (see [AGENT_BROWSER_TOOLS.md](AGENT_BROWSER_TOOLS.md), "Room on other harnesses").
 
@@ -93,10 +141,10 @@ and the accounts in automatic assignment. A run that continues a Claude task fir
 another account does, to the account picked among its own and the accounts that share its history, are in automatic
 assignment and are signed in; only the binding changes, and the provider ID, scope and history stay. When every account
 is nearly spent the run goes to the account automatic assignment then picks, as above. A run with no other account, or
-whose move is refused, keeps its account and goes as before. So does a run to a task that a move would have to wait for (background work,
+whose move is refused, keeps its account and can proceed while it has quota. So does a run to a task that a move would have to wait for (background work,
 hosted runs, a message on its way), since moving closes its CLI; a run to a task that already waits to move sends its
 message after that move. While Settings › Harness Accounts moves tasks to an account with room, a continued task
-whose prompt cache still lives (its last activity less than an hour ago) stays on its account, since moving it would
+whose prompt cache still lives (its last activity less than an hour ago) stays until exhausted, since moving it would
 make the other account process its whole conversation again; a limit that stops it moves it then (see
 [PROVIDER_CONNECTIONS.md](PROVIDER_CONNECTIONS.md), "Moving tasks to an account with room"). The schedule's own account
 does not change. The run's line in the schedule's history and the task's hover card name the account it went to and
@@ -175,7 +223,7 @@ read nothing in it, whatever mode the files inside have.
   Default. If saving fails, the provider choice goes back to the previous mode. Forks and the pass-through of
   new-conversation options follow the stored value as is. The Codex service tier is an optional field in the same
   selection JSON. The provider ID, account, scope, native history and drafts are not moved or changed.
-- **Claude context limit per task:** a limit chosen in the context window (200k, 400k or 600k) is stored as
+- **Claude context limit per task:** a limit chosen in the context window (200k, 400k, 600k or 1M) is stored as
   `contextLimit` (tokens) in the task's provider options, and Default removes the key. A task without the key takes
   Settings › General › "Context limit for Claude Code tasks" (`YardletClaudeContextLimit` in Yardlet's preferences),
   read each time its CLI starts and never copied into the task; its shipped value, Claude Code's default, sets nothing.
@@ -228,6 +276,9 @@ replaces its runtime while Yardlet runs (the Claude app deletes the previous ver
 file each time, so whatever starts a CLI or asks it something uses it; what reads the runtime often on the main thread
 (the screens, the remote's snapshot) reads the one last found (`knownURL`), which a new selection, discovery and each
 `selectedURL` update, and which is looked at again away from the main thread at most every five seconds while it is read.
+The installs offered as choices (`discoveredInstalls`, `automaticURL`) are likewise the ones last found: the search
+directories are scanned away from the main thread when the selection changes, when `findNewest` runs (Settings ›
+CLI Updates and the remote host settings), and at most every thirty seconds while the list is read.
 
 A task runs on its harness's current runtime each time its runtime starts (`AppModel.runtime(of:)`): the one the person
 chose in Settings › Harnesses, or else the newest install found, as the Claude app and the Codex app open every
@@ -241,12 +292,31 @@ recorded. An earlier version Yardlet holds in place of
 an update that failed its check (`CLIRuntimeOverrides`) is keyed on the runtime asked for, so every task of the harness
 starts it.
 
+Grok Build is looked for first where its installer puts it, `~/.grok/bin/grok` (`%USERPROFILE%\.grok\bin\grok.exe` on
+Windows), then at `~/.local/bin/grok` and on the search path. The Cursor CLI became Grok Build, so Cursor Agent is a
+legacy entry in the catalog (`HarnessDescriptor.isLegacy`): its saved tasks keep their harness and open, replay and
+resume on `cursor-agent` as before, but Settings › Harnesses lists it only while a `cursor-agent` is installed, an
+account of it is saved or signed in, or a task uses it (`HarnessCenterListingProjection.isListed`). A person who never
+used it sees Grok Build alone, and the new-task screen offers only installed harnesses anyway. A `cursor-agent` that is
+a link to the Grok binary (`grok`, or a `grok-<version>` download) is not taken as Cursor Agent's runtime
+(`RuntimeSelectionStore.isCompatibleRuntime`), so one install is not shown as two harnesses.
+
+Hermes Agent is a resident personal agent first, so its descriptor's role is `personalAgent`
+(`HarnessDescriptor.isPrimaryCodingHarness` is false). New tasks, suggested tasks, schedules and the remote's new
+task offer only coding harnesses (`RuntimeSelectionStore.newTaskDescriptors`), and a new-task draft that still names
+Hermes falls back to the first of them. Saved Hermes tasks keep their harness and open, replay, resume and retry
+on `hermes acp` as before, a schedule that already runs on Hermes keeps it, and Settings › Harnesses lists Hermes
+while it is installed, an account of it is saved or signed in, or a task uses it.
+
 When the runtime changes, a task already attached keeps the process it has, and its next start uses the new runtime; no
 turn is cut off. When the person chooses another runtime in Settings (Harnesses or CLI Updates, also from a remote
 window), and when a CLI update, made by Yardlet or found by its check, passes or is returned to an earlier version, each
 idle attached task of that harness also ends its runtime at once (`AppModel.harnessRuntimeChanged`); a task in a turn,
-or with work its runtime holds, keeps its process until that runtime ends. Another install that discovery finds newer
-is used from each task's next start. The task's row is
+or with work its runtime holds, keeps its process until that work settles and then ends it at the memory saver's next
+look, whether or not the memory saver is on, so a process of the replaced CLI does not outlive its last task's work.
+An ACP agent that does not advertise `loadSession` keeps its tasks on the process they have, since it could not load
+them again.
+Another install that discovery finds newer is used from each task's next start. The task's row is
 pointed at the CLI it starts with before the task attaches, before a move to another account asks that CLI whether the
 target account is signed in, before a title is asked of it, and before a fork, an edit or a file restore attaches it
 (`AppModel.sessionWithCurrentRuntime`), but not while it is attached; restoring the index and the reads write nothing.
@@ -316,8 +386,10 @@ injected as text context. `HarnessNewSessionConfiguring` explicitly prepares a n
 native ID only when the stored planned ID does not exist yet. If a stored child exists, it resumes with its own ID, and a
 damaged or replaced file is not swapped for an empty conversation. Ordinary resume does not use this new-session path.
 
-**Codex Retry** is a native empty continuation without a copy of the original input. The original provider ID, scope,
-account, draft and retained history stay, and Yardlet reads the new latest turn to reject duplicate or late actions.
+**Retry on a failed turn.** Codex retries capacity and connection errors with an empty continuation and the corresponding
+native trigger. Other retryable failures in Codex and transcript-based tasks send `Try again` in every app language.
+The original provider ID, scope, account, draft and retained history stay, and Yardlet checks the latest turn to reject
+duplicate or late actions.
 
 **Editing Claude messages with native images.** Only text and base64 images from the active chain are restored into the
 shared draft. The original image's MIME type and decoded bytes are stored as an immutable data URL and passed over YHP as
@@ -354,7 +426,17 @@ that does not create the child file before the first input, a restart still prep
 boundary, and if the child's native file is stored, it resumes with that ID. If preparing the native fork fails, it does
 not fall back to a text snapshot. File lookup uses the existing scoped read boundary, and native files are not written
 directly or moved to another home. The existing context JSON and DB schema stay compatible, and older snapshot side
-chats are not converted automatically. Reset creates an empty local record with the same project, account and scope. The
+chats are not converted automatically. An ACP agent whose `initialize` advertises `sessionCapabilities.fork` (Antigravity
+CLI from 1.5.23) forks its whole session with `session/fork`, which takes no point inside it: Fork task and the side
+chat create the local record and start its runtime at once, and that runtime sends `session/fork` with the parent's ID
+in place of `session/new`, so the fork holds the conversation as it was when it was made, under the account, scope and
+workspace of the parent. The new session ID the agent answers is the record's from then on; a later start loads it,
+and the parent's history is not touched. Fork from here stays Claude's and Codex's, since `session/fork` has no turn to
+fork through. Whether an agent forks is learned from its process's `initialize`, so a task offers it once one of that
+runtime's processes has answered, and goes on offering it after those processes end, until another CLI becomes the
+harness's runtime. A task with no saved session yet has nothing to fork. An agent that does not advertise it offers no
+fork, and its side chat starts from the reading snapshot. A fork the agent refuses leaves no task behind and starts no
+empty session in its place. Reset creates an empty local record with the same project, account and scope. The
 existing ID, history, draft and read state are preserved, and that native session is not cleared. The project/additional
 roots and stored options are kept as well.
 
@@ -363,8 +445,9 @@ task. The index never holds a side chat's row (`SessionStore.isTemporary`), Yard
 conversation, and the task's link to it (`TaskWorkspaceState.sideChatSessionID`) lasts for this launch only. The harness
 keeps none of it where it can (`HarnessHistoryFreeSessionConfiguring`): a Codex side chat forks the thread with
 `ephemeral: true`, a Claude Code side chat runs its fork (`--resume … --fork-session --resume-session-at`) with
-`--no-session-persistence`, and a Pi side chat runs with `--no-session`. Other harnesses (ACP agents, Antigravity CLI)
-start a session of their own with the side chat's context, which their own history may keep. Closing the side chat's
+`--no-session-persistence`, and a Pi side chat runs with `--no-session`. An ACP agent that advertises `session/fork`
+forks the parent's session for the side chat, which its own history keeps. Other harnesses (other ACP agents) start a
+session of their own with the side chat's context, which their own history may keep. Closing the side chat's
 tab, deleting or archiving its task, or quitting Yardlet ends it: its runtime closes and its draft, panels and
 conversation go as a deleted task's do, so nothing of it is there after a restart. While it is open its runtime is kept,
 since nothing else holds its conversation. A side chat made before side chats were temporary is a task in the index and
@@ -383,7 +466,8 @@ supported.
 
 Title refresh rereads the provider titles of tasks whose harness stores one (Grok Build, Claude Code, OpenCode, Kimi Code
 and Antigravity CLI; `ProviderTitleSource.pull`, `ProviderSessionTitleResolver`) at app launch, on task selection and
-when the app becomes active again. It reads only native metadata the resolver supports, and when the provider is
+when the app becomes active again. OpenCode's title comes from `opencode.db`, from `session_v2` (2.4, where new sessions
+live) and otherwise from the older `session` table. It reads only native metadata the resolver supports, and when the provider is
 detached it does not resume the task or send a message. Codex is not read this way: the attached session announces the
 thread's `name` in its presentation (`ProviderTitleSource.push`), and a detached Codex task is not woken to ask. Both
 sources use the same rules for applying a title.
@@ -425,7 +509,9 @@ non-interactive way to run their small model without the person's tools, and the
 - **Input:** the person's messages and the start of the closing answers of the latest four turns with words, about
   3,000 characters at most, read the way opening the task reads its saved conversation. The prompt keeps the
   first-request rules: plain text in the conversation's language, at most 36 characters and about five words.
-- **Side call:** on the task's own account, in an empty temporary folder that is removed afterwards. Claude Code runs
+- **Side call:** on the task's own account, in an empty temporary folder that is removed afterwards. Before asking
+  for a title, Yardlet checks the plan limits for the task and the title model. An exhausted window stops the
+  request and leaves the name intact. Claude Code runs
   `claude -p` once with the newest Haiku in the account's model list (the `haiku` alias, which the CLI resolves, unless
   a newer Haiku is listed by its full ID), `--safe-mode` (no CLAUDE.md, skills, plugins, hooks or MCP servers),
   `--tools ""`, `--strict-mcp-config`, `--disable-slash-commands`, `--no-session-persistence`, a one-line
@@ -687,6 +773,19 @@ nothing to show while it is read shows as loading instead of "Start a conversati
     `<task-notification>` block) is read as the entry that opens the turn answering it, and shows on screen not as the
     person's bubble but as a "Background task" notice line (`ClaudeTaskNotification`, a summary). The previous turn's
     final answer stays that turn's answer. It is not an edit or rewind point.
+  - A message Yardlet sends a task on the person's behalf is a `YardletSystemNotice` (`Domain/YardletSystemNotice.swift`),
+    sent through `deliverMessage(.systemNotice(…))` or `HarnessUserInput(_:)`: the line after a `browser_handoff` that
+    outlived its turn ends (Done with the page's address and title, Decline, a code entered from the phone), and the
+    continue after a quit, a sleep, a usage-limit reset or a move to another account. A browser handoff notice is a
+    `<yardlet-system-notice kind="…" …>` block around the sentence the agent reads; the continues keep the Claude app's
+    own words. Both projections, the remote and `read_task` read it back (`YardletSystemNotice.parse`, which also takes
+    the plain sentences written before the block, and takes a block only when it is exactly what Yardlet writes) and
+    draw it not as the person's bubble but as a quiet line with Yardlet's short words ("Finished in browser ·
+    mail.google.com", "Continued after usage limit reset"). It is not an edit, rewind or file restore point. Held in the
+    queue it shows those words and cannot be edited, as another task's message is (`QueuedFollowUp.isNotFromPerson`),
+    and a turn it opens announces its end only when the turn before it was the person's, as a background task's notice
+    does (`TurnCompletionAnnouncement`).
+    `SystemNoticeLintTests` keeps those sentences in that file and keeps literal words out of `HarnessUserInput(text:)`.
   - A prompt sent by Claude Code's own schedule is also an entry that opens its turn (`ClaudeScheduledPrompt`). Stored
     shape (Claude Code 2.1.299): `CronCreate` jobs and `/loop` wake-ups are `type: "user"`, `isMeta: true`,
     `promptSource: "system"`, `turnOrigin: "scheduled"`, a new `promptId`, `turnPosition` and `queueSkipAttachments`
@@ -947,9 +1046,9 @@ keeps only what happened after that, next to the task.
   account (`connection_binding`) and `provider_options` (model, effort and permissions, without next-message
   suggestions) of the task that became its parent, and gets a new provider session ID and storage scope like any other
   new task. A task created from the draft of "Options" is the same as any other new task.
-- **Do it here:** sends one message from the person ("Do this task here: “title”") to the suggesting task through the
-  same path as the composer. That message stays in the harness history as the person's message (the Claude app does the
-  same).
+- **Do it here:** sends `Do this task here: “title”` to the suggesting task through the same path as the composer.
+  The instruction is in English in every app language and quotes the suggestion in its original language. The
+  harness records it as the person's message.
 - Nothing is written to harness history or Claude app files. The Claude app's `backgroundTaskSuggestions` and
   `resolvedBackgroundTaskSuggestions` are not read.
 
@@ -964,10 +1063,13 @@ Yardlet removes there is the CLI's extra copies of Yardlet's tool schemas, descr
 - **How Yardlet runs it:** from 1.4.11 the CLI serves the Agent Client Protocol (`agy acp`, documented by `agy help acp`),
   and Yardlet runs it as it runs the other ACP agents: one `agy acp` process per account and storage, `session/new` for a
   new task and `session/load` for one that continues. A session no task uses any more (the task detached, or its
-  subagent run ended) is closed on a process other tasks still use with `session/close`, which the CLI advertises, so
-  the process can let go of what it keeps for that session, such as its MCP servers; the last task to leave a process
-  ends it. Another ACP agent that advertises `sessionCapabilities.close` is treated alike, and one that does not keeps
-  such sessions until its process ends. Tasks in Bypass permissions share a second process,
+  subagent run ended) is closed on a process other tasks still use with `session/close`, which the CLI advertises; the
+  last task to leave a process ends it. CLI 1.5.27 answers `session/close` but keeps the session's MCP server processes
+  running until `agy acp` exits, so only the end of the process frees them. Another ACP agent that advertises
+  `sessionCapabilities.close` is treated alike, and one that does not keeps such sessions until its process ends. The
+  memory saver detaches an idle ACP task as it does a Codex thread (unseen for three hours, beyond ten idle ones, and
+  down to five under a memory warning; `HarnessMemorySaver`), when the agent advertises `loadSession`, so the next
+  message loads the same conversation again. Tasks in Bypass permissions share a second process,
   `agy acp --dangerously-skip-permissions` (see Saved options). Antigravity turns run only over ACP. An earlier version
   starts no conversation: its tasks say to update the CLI (Settings › CLI Updates or `agy update`), and the next request
   reads the version again (`AntigravityTransport`; `--version` runs again only when the file changes). A version that
@@ -987,9 +1089,9 @@ Yardlet removes there is the CLI's extra copies of Yardlet's tool schemas, descr
   removing it leaves these as the CLI wrote them.
 - **Schema copies:** the CLI writes a server's schemas (`<toolName>.json`, `instructions.md`, about 2 MB for Yardlet's)
   when the server starts for a session and when its tool list changes, and its prompt tells the model to read them there,
-  so they have to stay while the process runs; it does not remove them afterwards. It names servers per process: the first
-  spec named `yardlet` keeps `mcp/yardlet/`, and each other one, since every task's server carries its own token and task ID, gets
-  `yardlet_` and 8, 16 or 64 hex digits of its fingerprint, so each task attached to a process left a folder behind.
+  so they have to stay while the process runs; it does not remove them afterwards. Yardlet names each task's server
+  `yardlet_` and 8 hex digits of its spec's digest (docs/CONNECTORS.md, "Antigravity"), so each task attached to a process leaves
+  a folder behind; a `mcp/yardlet/` folder is from an earlier Yardlet.
   Yardlet removes a `yardlet_<hex>` folder whose newest file was written before the oldest running `agy` started (any of
   them, when no `agy` runs): every process writes the copies its sessions read after it starts, so such a folder belongs
   to no running process, and a later one that needs it writes it again. This runs in the background after an `agy acp`
@@ -1051,8 +1153,12 @@ Yardlet removes there is the CLI's extra copies of Yardlet's tool schemas, descr
   opens, and while it is visible whenever the size or time changes, the last 8 MiB is read. Records `{step_index, type,
   source, status, created_at, content?, thinking?, tool_calls?, error?, input_tokens?, …}`: `USER_INPUT` (the request
   is inside `<USER_REQUEST>`, and the CLI metadata after it is dropped), `PLANNER_RESPONSE` (thinking, tool calls
-  `{name, args}` and the answer), `GENERIC` ERROR (a failed call, step number = response step + 1 + call order) and
-  `SYSTEM_MESSAGE` (not shown). Tool output is not in the log.
+  `{name, args}` and the answer), `GENERIC` ERROR (a failed call, step number = response step + 1 + call order),
+  `CHECKPOINT` (a context compaction, automatic or `/compact`: `source` `SYSTEM`, `status` `DONE`, the summary that
+  replaces the history in `content`, and the summarizing request's `input_tokens`, `cache_read_tokens` and
+  `output_tokens`) and `SYSTEM_MESSAGE` (not shown). A `CHECKPOINT` shows as the shared compaction marker, completed
+  for `DONE` and failed for `ERROR` (other states are skipped), with `input_tokens + cache_read_tokens` as the size
+  before; the log has no size after. Tool output is not in the log.
 - **Relation to the cache:** Yardlet's read cache (`~/.yardlet/transcripts/<task>.json`, including live output) is kept
   until the log has more requests. If the cache is empty (import, unarchive) or the log has more requests, the view
   switches to the log and then rereads it on every change. When the task attaches (a turn is sent), this state is
@@ -1073,6 +1179,24 @@ Yardlet removes there is the CLI's extra copies of Yardlet's tool schemas, descr
   approval and the turn only goes ready. The next prompt's stream repeats what the log showed; that is dropped
   (`AntigravityRedelivery`), texts by their words, which are the log's exactly, and tool calls by their order, since the
   log has no call IDs. A repeat that is not recognised shows twice rather than dropping the turn's own steps.
+- **Compaction while a task runs:** `agy acp` sends no update for a compaction; a `/compact` prompt ends with only
+  `usage_update` and `end_turn`. So the same follower also runs during a prompt, reading only `CHECKPOINT` lines, and
+  hands its place in the log to the follower between prompts and back, reading what is left at each change, so a
+  `CHECKPOINT` written while Yardlet is attached shows as a marker live as well as when the log is read back, and none
+  shows twice. One outside an agent's own turn shows without marking the task running. When the log file the
+  follower reads changes or shrinks, it goes on from the new file's end rather than reading it again.
+- **Attachments:** a message carries what the agent's `initialize` offers in `promptCapabilities`, read for every ACP
+  harness (`ACPPromptMediaSupport`). `image` lets pictures go as `image` blocks. `audio` (`agy` from 1.5.27) lets the
+  composer take a sound file as an attachment, as it does for Codex, and sends it as an `audio` block. With `audio`
+  and `embeddedContext` together, a PDF or a video the person attached or referenced (`@file`) goes as an embedded
+  `resource` with the file's `file://` URI, MIME type and base64 `blob`. `embeddedContext` alone is not enough:
+  earlier `agy` versions offered it but dropped binary resources without a word, and the CLI accepts only
+  `audio/*`, `video/*` and `application/pdf` there (`ACPPromptContent`). Each file must be a non-empty regular file
+  that is not a link, at most 20,000,000 bytes, and at most 50,000,000 bytes in one message; `agy` refuses media
+  over 20 MB with JSON-RPC `-32602`, which then shows as the turn's error. A file that cannot go as media stays a
+  path line in the text, as references always were, so an agent without these capabilities gets the same prompt as
+  before. The message in the conversation names every file as a path line. `session/load` replays only the text of
+  such a message, so a conversation read back from the CLI no longer names the files that went as media.
 - **Messages sent while a turn runs:** `agy acp` takes no message while a prompt runs, so by default one sent meanwhile
   waits in Yardlet's follow-up queue and starts the next turn ("Send when this turn ends"; Stop and send cancels the
   turn for it). Settings › General › "Send now in Antigravity tasks (experimental)" (`YardletAntigravityLiveSteer`, off by
@@ -1089,8 +1213,9 @@ Yardlet removes there is the CLI's extra copies of Yardlet's tool schemas, descr
   `user_message_chunk`, where its bubble goes, inside the running turn; the log keeps it as a `USER_INPUT` step
   (source `SYSTEM_SDK`), so a later reread shows it once too. Until the hook takes it Yardlet can take it back (edit,
   remove, Stop). A message still in the file when the prompt ends goes back to the queue and starts the next turn, and
-  Stop and send cancels the turn as with the setting off. A message with images, and one sent during a turn the agent
-  started itself (which `agy acp` does not stream), wait for the turn's end.
+  Stop and send cancels the turn as with the setting off. A message with images or with a file the agent takes as
+  media (see "Attachments"), and one sent during a turn the agent started itself (which `agy acp` does not stream),
+  wait for the turn's end, so their files go as blocks rather than as text.
 - **Plan limit and the CLI's other notices:** over ACP the CLI reports nothing structured when its plan limit stops a
   turn. The model request fails with `RESOURCE_EXHAUSTED` (code 429, reason `QUOTA_EXHAUSTED`), which only its own log
   and conversation file keep; the client gets one message chunk the CLI writes itself, `\n⚠ <the service's words>\n`
@@ -1238,46 +1363,13 @@ the person chose, once; following adds and updates the rest, read-only (`Session
   index rows (new rows, `updated_at`, provider titles, `archived` and `provider_archived`), the projects that import
   creates, and the one preference above.
 
-## Cloud tasks
+## Cloud sessions
 
-The sidebar lists the person's cloud sessions under **Cloud**, after the tasks, for each agent that offers a supported
-way to list them, in a group of its own as the Codex app's sidebar keeps its cloud group. A cloud session runs on the
-provider's machines and has no local history, so it is not a task: it has no row in Yardlet's index and opens on its
-own page.
-
-- **Codex Cloud tasks:** read with the Codex CLI's own listing, `codex cloud list --json` (an experimental CLI
-  command), under the default Codex sign-in (`CODEX_HOME` set to the native Codex home, as for "Following the session
-  list" above), at most 5 pages of 20 with `--cursor` (`CodexCloudTasks`, `AppModel.refreshCodexCloudTasks`). It runs
-  in the same passes as following the session list: once after the index is restored and when the person asks for a
-  refresh. A listing that fails (no Codex runtime, signed out, no cloud
-  access) keeps the last list; one that succeeds replaces it. The list is kept in memory only: Yardlet writes nothing
-  to its index or preferences for it, and the CLI keeps its own sign-in as it does for any command. No other
-  `codex cloud` command runs (no `exec`, `apply` or `diff`), so no cloud task changes and no model turn starts.
-- **A dot's Codex tasks:** the tasks the person's dots started, which the dots' details list as **Codex tasks**
-  ([PERSONAL_AGENTS.md](PERSONAL_AGENTS.md), "Details"), also list here. They are read through the app's watch on the
-  dots (`PersonalAgentWatch.reading`: the reader of the account a window last opened the dots with, while Settings
-  keeps their notifications on), with the same reads as the details (`PersonalAgentThreads`: each dot's bound threads,
-  keeping the tasks a conversation spawned), once the watch has the dots and in the same passes as above
-  (`AppModel.refreshPersonalAgentCloudTasks`). No second login or connection is made, and nothing is written. Without
-  the watch (the setting off, no dots opened yet, a login that ended) there are none; a read that fails keeps the last
-  list. The two lists are one section, newest first (`SidebarCloudItem`).
-- **What a row shows:** the task's title, Codex's mark, the running dot while a Codex Cloud task is `pending` or a
-  dot's task is running, and the error mark when it is `error` or ended on one; its help and accessibility value add
-  where it comes from ("Codex Cloud", or the dot's name), the state and, for a Codex Cloud task, the environment's
-  label. The section lists five tasks and "Show more" lists ten more, as Chats does, and the sidebar search filters it
-  by title, source and environment.
-- **Opening one:** a click on a Codex Cloud task, or "Open in default browser" in its menu, opens the task's page in
-  the default browser (`OutsideBrowser`), the address the CLI prints for it. Only `https://chatgpt.com/codex/tasks/<id>`
-  for the task's own ID is taken; any other address in the listing is replaced by that page, so a listing never opens
-  another site. "Copy link" copies the same address. A click on a dot's task shows that dot in Personal agents, under
-  the account it was read with, and opens the task in the dot's reader as the details' list does
-  (`PersonalAgentCenter.reveal(_:thread:)`, through the bound-thread reads, on the connection the window makes for
-  the dot). A cloud row is never the selected row: the arrow keys and Return move through the tasks only, and nothing
-  else in the window changes when one opens.
-- **Not listed:** Claude Code cloud sessions (Claude Code lists them only in its interactive `--teleport` and `/tasks`
-  pickers, and the Claude app reads them from its own server), and the threads of Codex's newer cloud service, which
-  the Codex app reads over its own hosted connection and neither the Codex CLI nor the App Server lists. They stay in
-  each agent's own app or web page.
+The sidebar lists only tasks with local history. A cloud session runs on the provider's machines and has no local
+history, so it has no row in Yardlet's index and no section of its own in the sidebar. Codex Cloud tasks, Claude Code
+cloud sessions and the threads of Codex's newer cloud service stay in each agent's own app or web page; Codex CLI
+0.175.0 removed `codex cloud`, the only command-line listing of Codex Cloud tasks. The Codex tasks a person's dots
+started list in the dots' details ([PERSONAL_AGENTS.md](PERSONAL_AGENTS.md), "Details").
 
 ## Index of tasks that touched a file
 

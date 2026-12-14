@@ -3,7 +3,6 @@ import XCTest
 
 @MainActor
 final class SplitLayoutTests: XCTestCase {
-    // MARK: - Split tree
 
     func testSplittingAlongTheSameAxisAddsASiblingAndAcrossTheAxisNests() throws {
         let a = SplitPane(), b = SplitPane(), c = SplitPane(), d = SplitPane()
@@ -106,8 +105,6 @@ final class SplitLayoutTests: XCTestCase {
         XCTAssertEqual(inner, [0.25, 0.75])
     }
 
-    // MARK: - Store
-
     func testSplittingOneTaskMakesASplitViewWithTheTaskAndAnEmptyPane() throws {
         let store = SplitStore()
         store.adopt(selection: nil, knownSessionIDs: [], isFinal: true)
@@ -146,7 +143,6 @@ final class SplitLayoutTests: XCTestCase {
         XCTAssertEqual(store.selection, .split(split.id))
         XCTAssertEqual(store.focusedSessionID, a)
 
-        // The mirror from the task index does the same, without duplicating the task.
         store.focusSession(b)
         XCTAssertEqual(store.focusedSessionID, b)
         XCTAssertEqual(store.activeSplit?.panes.count, 2)
@@ -170,8 +166,6 @@ final class SplitLayoutTests: XCTestCase {
         XCTAssertEqual(store.selection, .session(a))
     }
 
-    /// Maximize pane shows the focused pane alone without changing the split view's tree, and the split view
-    /// comes back as it was: on Restore, when the focus moves to another pane, and after the panes go down to one.
     func testMaximizingAPaneKeepsTheSplitTreeAndRestoresIt() throws {
         let store = SplitStore()
         store.adopt(selection: nil, knownSessionIDs: [], isFinal: true)
@@ -192,18 +186,15 @@ final class SplitLayoutTests: XCTestCase {
         store.moveFocus(.up)
         XCTAssertNil(store.maximizedPane, "moving the focus shows every pane again")
         XCTAssertEqual(store.activeSplit?.root, tree)
-        // Coming back to the pane does not maximize it again.
         store.focusPane(focused)
         XCTAssertNil(store.maximizedPane, "the pane comes back in the split view, not alone")
 
-        // A pane without the focus maximized from its own header: it takes the focus, then shows alone.
         let other = try XCTUnwrap(store.activeSplit?.panes.first { $0.id != focused }?.id)
         store.toggleMaximizedPane()
         store.focusPane(other)
         store.toggleMaximizedPane()
         XCTAssertEqual(store.maximizedPane?.id, other, "the other pane's button maximizes that pane")
 
-        // Another tab and back: the split view shows all its panes.
         let split = try XCTUnwrap(store.activeSplit?.id)
         store.newTab()
         store.selectTab(.split(split))
@@ -232,24 +223,20 @@ final class SplitLayoutTests: XCTestCase {
         let second = try XCTUnwrap(store.activeSplit)
         XCTAssertEqual(second.sessionIDs, [d, c])
 
-        // Moving `a` into the second split ends the first, which is left with `b` alone.
         store.add(a, to: second.id)
         XCTAssertEqual(store.splits.map(\.id), [second.id])
         XCTAssertEqual(store.activeSplit?.sessionIDs.sorted { $0.uuidString < $1.uuidString },
                        [d, c, a].sorted { $0.uuidString < $1.uuidString })
 
-        // Dropping on a task that is already in a split joins that split.
         store.combine(b, with: a)
         XCTAssertEqual(store.activeSplit?.sessionIDs.count, 4)
 
-        // A drop beside a pane of the shown split lands on that side.
         let paneID = try XCTUnwrap(store.activeSplit?.pane(hosting: d)?.id)
         store.place(b, beside: paneID, direction: .left)
         let panes = try XCTUnwrap(store.activeSplit?.panes.map(\.sessionID))
         XCTAssertEqual(panes.firstIndex(of: b).map { $0 + 1 }, panes.firstIndex(of: d))
         XCTAssertEqual(store.activeSplit?.sessionIDs.count, 4)
 
-        // A pane dragged within a split of two moves without ending it, and onto the other's middle swaps.
         let e = UUID(), f = UUID()
         store.combine(f, with: e)
         let two = try XCTUnwrap(store.activeSplit)
@@ -278,10 +265,10 @@ final class SplitLayoutTests: XCTestCase {
         XCTAssertEqual(store.selection, .session(a))
         XCTAssertEqual(published.last, a)
 
-        // A task shown on its own stays selected; the task index picks the next task itself.
         store.activate(.session(single))
         store.removeSession(single)
-        XCTAssertEqual(store.selection, .session(single))
+        XCTAssertEqual(store.selection, .home)
+        XCTAssertEqual(store.tabs, [])
     }
 
     func testEndingASplitKeepsTheFocusedTaskOnScreenAndRowsCanBeRenamedAndPinned() throws {
@@ -313,7 +300,6 @@ final class SplitLayoutTests: XCTestCase {
         var published: [UUID?] = []
         store.onFocusedSessionChange = { published.append($0) }
 
-        // Restoring the remembered task must not fill the saved split's empty pane.
         store.focusSession(remembered)
         XCTAssertEqual(store.activeSplit?.sessionIDs, [a])
 
@@ -370,6 +356,223 @@ final class SplitLayoutTests: XCTestCase {
         XCTAssertTrue(SplitStore(repository: repository).splits.isEmpty)
     }
 
+    func testAPersonalAgentOpensInItsOwnTabAndSplitsBesideATask() throws {
+        let store = SplitStore()
+        store.adopt(selection: nil, knownSessionIDs: [], isFinal: true)
+        let a = UUID(), b = UUID()
+        let atlas = PersonalAgentIdentity(accountID: "account", userID: "person", agentID: "dot", roomID: "room")
+        let juniper = PersonalAgentIdentity(accountID: "account", userID: "person", agentID: "dot-2", roomID: "room-2")
+
+        store.activate(.session(a))
+        store.openInNewTab(.personalAgent(atlas))
+        XCTAssertEqual(store.tabs, [.session(a), .personalAgent(atlas)])
+        XCTAssertEqual(store.selection, .personalAgent(atlas))
+        XCTAssertEqual(store.shownPersonalAgent, atlas)
+        XCTAssertNil(store.focusedSessionID)
+
+        store.selectTab(.session(a))
+        XCTAssertNil(store.shownPersonalAgent)
+        XCTAssertTrue(store.openPersonalAgentInSplitView(atlas))
+        let split = try XCTUnwrap(store.activeSplit)
+        XCTAssertEqual(split.panes.map(\.sessionID), [a, nil])
+        XCTAssertEqual(split.panes.map(\.agent), [nil, atlas])
+        XCTAssertEqual(store.tabs, [.split(split.id)], "The agent's own tab joins the split as a task's does")
+        XCTAssertEqual(store.shownPersonalAgent, atlas)
+
+        store.focusSession(a)
+        store.activate(.personalAgent(atlas))
+        XCTAssertEqual(store.activeSplit?.focusedPane.agent, atlas)
+
+        XCTAssertTrue(store.openPersonalAgentInSplitView(juniper))
+        XCTAssertEqual(store.activeSplit?.panes.map(\.agent), [nil, juniper], "A split shows one personal agent")
+
+        store.closePane()
+        XCTAssertTrue(store.splits.isEmpty)
+        XCTAssertEqual(store.selection, .session(a))
+
+        store.activate(.personalAgent(atlas))
+        XCTAssertFalse(store.openPersonalAgentInSplitView(juniper))
+        XCTAssertTrue(store.openInSplitView(b))
+        let beside = try XCTUnwrap(store.activeSplit)
+        XCTAssertEqual(beside.panes.map(\.agent), [atlas, nil])
+        XCTAssertEqual(beside.sessionIDs, [b])
+        XCTAssertEqual(store.focusedSessionID, b)
+
+        store.removeSession(b)
+        XCTAssertEqual(store.selection, .personalAgent(atlas), "The agent stays when its split's task goes")
+
+        store.split(.right)
+        XCTAssertEqual(store.activeSplit?.panes.map(\.isEmpty), [false, true])
+        store.activate(.personalAgent(juniper))
+        XCTAssertEqual(store.selection, .personalAgent(juniper), "A second agent does not push the first out of its split")
+        store.activate(.personalAgent(atlas))
+        store.focusPane(try XCTUnwrap(store.activeSplit?.panes.first(where: \.isEmpty)).id)
+        store.activate(.session(b))
+        XCTAssertEqual(store.activeSplit?.sessionIDs, [b], "Choosing a task fills the pane beside the agent")
+
+        let c = UUID()
+        store.activate(.personalAgent(atlas))
+        XCTAssertEqual(store.activeSplit?.focusedPane.agent, atlas)
+        store.activate(.session(c))
+        XCTAssertEqual(store.selection, .session(c), "A task chosen while the agent's pane has focus opens on its own")
+        XCTAssertEqual(store.split(holding: atlas)?.sessionIDs, [b])
+    }
+
+    func testPersonalAgentTabsAndPanesSurviveSplitsFileAndEarlierFilesStillLoad() throws {
+        let directory = temporaryDirectory()
+        let repository = FileSplitRepository(fileURL: directory.appending(path: "splits.json"))
+        let store = SplitStore(repository: repository)
+        store.adopt(selection: nil, knownSessionIDs: [], isFinal: true)
+        let a = UUID(), b = UUID()
+        let atlas = PersonalAgentIdentity(accountID: "account", userID: "person", agentID: "dot", roomID: "room")
+        let juniper = PersonalAgentIdentity(accountID: "account", userID: "person", agentID: "dot-2", roomID: "room-2")
+        store.activate(.session(a))
+        XCTAssertTrue(store.openPersonalAgentInSplitView(juniper))
+        store.openInNewTab(.personalAgent(atlas))
+        store.togglePinTab(.personalAgent(atlas))
+        store.openInNewTab(.session(b))
+        store.selectTab(.personalAgent(atlas))
+        store.persistNow()
+
+        let restored = SplitStore(repository: repository)
+        restored.adopt(selection: nil, knownSessionIDs: [a, b], isFinal: true)
+        XCTAssertEqual(restored.tabs, store.tabs)
+        XCTAssertEqual(restored.selection, .personalAgent(atlas))
+        XCTAssertTrue(restored.isPinned(.personalAgent(atlas)))
+        XCTAssertEqual(restored.splits.first?.agent, juniper)
+        XCTAssertEqual(restored.splits.first?.sessionIDs, [a])
+
+        let earlier = """
+            {"version":1,"selection":{"kind":"split","id":"\(UUID(uuidString: "00000000-0000-0000-0000-0000000000AA")!)"},
+             "tabs":[{"kind":"session","id":"\(a)"},{"kind":"split","id":"00000000-0000-0000-0000-0000000000AA"}],
+             "splits":[{"id":"00000000-0000-0000-0000-0000000000AA","root":{"kind":"branch","axis":"horizontal",
+               "fractions":[0.5,0.5],"children":[{"kind":"pane","id":"\(UUID())","sessionID":"\(b)"},
+               {"kind":"pane","id":"\(UUID())","sessionID":"\(a)"}]}}]}
+            """
+        try Data(earlier.utf8).write(to: repository.fileURL)
+        let old = SplitStore(repository: repository)
+        old.adopt(selection: nil, knownSessionIDs: [a, b], isFinal: true)
+        XCTAssertEqual(old.splits.first?.sessionIDs, [b, a])
+        XCTAssertNil(old.splits.first?.agent)
+        XCTAssertNil(old.shownPersonalAgent)
+
+        let unreadable = #"{"version":1,"tabs":[{"kind":"personalAgent","agent":{"agentID":"dot"}}]}"#
+        try Data(unreadable.utf8).write(to: repository.fileURL)
+        XCTAssertEqual(SplitStore(repository: repository).tabs, [], "A tab whose agent cannot be read is dropped")
+    }
+
+    func testRemoteTasksOpenInTabsAndSplitsAndLeaveWithTheirHost() throws {
+        let store = SplitStore()
+        store.adopt(selection: nil, knownSessionIDs: [], isFinal: true)
+        let a = UUID(), b = UUID()
+        let mac = RemoteTaskRef(hostID: "mac", taskID: UUID())
+        let macOther = RemoteTaskRef(hostID: "mac", taskID: UUID())
+        let pc = RemoteTaskRef(hostID: "pc", taskID: UUID())
+
+        store.activate(.session(a))
+        store.openInNewTab(.remoteTask(mac))
+        XCTAssertEqual(store.tabs, [.session(a), .remoteTask(mac)])
+        XCTAssertEqual(store.shownRemoteTask, mac)
+        XCTAssertNil(store.focusedSessionID)
+
+        XCTAssertFalse(store.openRemoteInSplitView(mac))
+        XCTAssertTrue(store.openRemoteInSplitView(pc))
+        let split = try XCTUnwrap(store.activeSplit)
+        XCTAssertEqual(split.panes.map(\.remote), [mac, pc])
+        XCTAssertEqual(store.tabs, [.session(a), .split(split.id)])
+        XCTAssertEqual(store.shownRemoteTask, pc)
+        XCTAssertTrue(store.openRemoteInSplitView(macOther))
+        XCTAssertEqual(store.activeSplit?.panes.map(\.remote), [mac, pc, macOther])
+
+        store.activate(.remoteTask(mac))
+        XCTAssertEqual(store.activeSplit?.focusedPane.remote, mac, "Choosing a remote task in a split focuses its pane")
+        store.split(.down)
+        store.activate(.session(b))
+        XCTAssertEqual(store.activeSplit?.sessionIDs, [b], "A task fills the empty pane beside remote tasks")
+
+        store.openInNewTab(.remoteTask(RemoteTaskRef(hostID: "mac", taskID: UUID())))
+        store.removeRemoteHost("mac")
+        XCTAssertEqual(store.activeSplit?.panes.map(\.remote), [nil, pc])
+        XCTAssertEqual(store.activeSplit?.sessionIDs, [b])
+        XCTAssertFalse(store.tabs.contains { $0.remoteTask?.hostID == "mac" })
+        XCTAssertNotEqual(store.selection.remoteTask?.hostID, "mac")
+        store.reopenClosedTab()
+        XCTAssertFalse(store.tabs.contains { $0.remoteTask?.hostID == "mac" }, "A removed computer's tabs stay closed")
+
+        store.removeSession(b)
+        XCTAssertEqual(store.selection, .remoteTask(pc), "The split ends on its remaining remote task")
+        store.removeRemoteHost("pc")
+        XCTAssertTrue(store.splits.isEmpty)
+        XCTAssertFalse(store.tabs.contains { $0.remoteTask != nil })
+
+        let tabs = SplitStore()
+        tabs.adopt(selection: nil, knownSessionIDs: [], isFinal: true)
+        let first = RemoteTaskRef(hostID: "mac1", taskID: UUID())
+        tabs.activate(.session(a))
+        tabs.openInNewTab(.remoteTask(first))
+        tabs.openInNewTab(.remoteTask(RemoteTaskRef(hostID: "mac2", taskID: UUID())))
+        tabs.activate(.remoteTask(first))
+        tabs.removeRemoteHost("mac1")
+        XCTAssertEqual(tabs.tabs.count, 2)
+        XCTAssertFalse(tabs.tabs.contains(.home), "Removing a computer opens no Home tab while other tabs remain")
+        XCTAssertEqual(tabs.selection.remoteTask?.hostID, "mac2")
+        tabs.removeRemoteHost("mac2")
+        XCTAssertEqual(tabs.tabs, [.session(a)])
+        XCTAssertEqual(tabs.selection, .session(a))
+
+        let sameHost = RemoteTaskRef(hostID: "mac", taskID: UUID())
+        tabs.openInNewTab(.remoteTask(sameHost))
+        tabs.openInNewTab(.remoteTask(RemoteTaskRef(hostID: "mac", taskID: UUID())))
+        tabs.activate(.remoteTask(sameHost))
+        tabs.removeRemoteHost("mac")
+        XCTAssertEqual(tabs.tabs, [.session(a)])
+        XCTAssertEqual(tabs.selection, .session(a))
+    }
+
+    func testRemoteTabsAndPanesSurviveSplitsFileAndOlderBuildsSeeHomeOrAnEmptyPane() throws {
+        let directory = temporaryDirectory()
+        let repository = FileSplitRepository(fileURL: directory.appending(path: "splits.json"))
+        let store = SplitStore(repository: repository)
+        store.adopt(selection: nil, knownSessionIDs: [], isFinal: true)
+        let a = UUID()
+        let mac = RemoteTaskRef(hostID: "mac", taskID: UUID())
+        let pc = RemoteTaskRef(hostID: "pc", taskID: UUID())
+        store.activate(.session(a))
+        XCTAssertTrue(store.openRemoteInSplitView(pc))
+        store.openInNewTab(.remoteTask(mac))
+        store.togglePinTab(.remoteTask(mac))
+        store.persistNow()
+
+        let restored = SplitStore(repository: repository)
+        restored.adopt(selection: nil, knownSessionIDs: [a], isFinal: true)
+        XCTAssertEqual(restored.tabs, store.tabs)
+        XCTAssertEqual(restored.selection, .remoteTask(mac))
+        XCTAssertTrue(restored.isPinned(.remoteTask(mac)))
+        XCTAssertEqual(restored.splits.first?.panes.map(\.remote), [nil, pc])
+        XCTAssertEqual(restored.splits.first?.sessionIDs, [a])
+
+        let saved = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: repository.fileURL)) as? [String: Any])
+        let selection = try XCTUnwrap(saved["selection"] as? [String: Any])
+        XCTAssertEqual(selection["kind"] as? String, "remoteTask", "Older builds read an unknown kind as Home")
+        XCTAssertNil(selection["id"])
+        let root = try XCTUnwrap((saved["splits"] as? [[String: Any]])?.first?["root"] as? [String: Any])
+        let panes = try XCTUnwrap(root["children"] as? [[String: Any]])
+        XCTAssertNil(panes[1]["sessionID"], "Older builds read a remote pane as an empty pane")
+        XCTAssertNil(panes[1]["agent"])
+        XCTAssertNotNil(panes[1]["remote"])
+
+        let unreadable = """
+            {"version":1,"tabs":[{"kind":"remoteTask","remote":{"hostID":"mac"}},{"kind":"session","id":"\(a)"}],
+             "splits":[{"id":"\(UUID())","root":{"kind":"branch","axis":"horizontal","fractions":[0.5,0.5],
+               "children":[{"kind":"pane","id":"\(UUID())","remote":{"taskID":"x"}},{"kind":"pane","id":"\(UUID())"}]}}]}
+            """
+        try Data(unreadable.utf8).write(to: repository.fileURL)
+        let damaged = SplitStore(repository: repository)
+        damaged.adopt(selection: nil, knownSessionIDs: [a], isFinal: true)
+        XCTAssertEqual(damaged.tabs, [.session(a)], "A tab whose remote task cannot be read is dropped")
+        XCTAssertTrue(damaged.splits.isEmpty, "A split left with no readable content is dropped")
+    }
+
     func testTheEarlierWorkspaceGridBecomesSplitViewsAndItsFileIsKept() throws {
         let directory = temporaryDirectory()
         let desksURL = directory.appending(path: "desks.json")
@@ -405,7 +608,6 @@ final class SplitLayoutTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: desksURL.path(percentEncoded: false)))
         XCTAssertEqual(try Data(contentsOf: desksURL), Data(desks.utf8))
 
-        // A single-pane workspace only carries its task as the window's selection.
         let single = """
         {"version":1,"activeDeskID":"\(release.uuidString)","desks":[
           {"id":"\(release.uuidString)","name":"Workspace 1","panes":[{"column":0,"row":0,"sessionID":"\(d.uuidString)"}]}]}
@@ -414,8 +616,6 @@ final class SplitLayoutTests: XCTestCase {
         XCTAssertTrue(migrated.splits.isEmpty)
         XCTAssertEqual(migrated.selection, .session(d))
     }
-
-    // MARK: - Sidebar rows
 
     func testASplitRowSitsInItsFirstTasksProjectAndHidesItsTasks() throws {
         let projectA = URL(filePath: "/tmp/split-sidebar-a"), projectB = URL(filePath: "/tmp/split-sidebar-b")
@@ -447,16 +647,12 @@ final class SplitLayoutTests: XCTestCase {
             .session(c.id)
         )
 
-        // A search that matches only B still shows the split, in A's project; B's project, whose
-        // only match sits in that split, is not listed as an empty heading.
         let filtered = [WorkspaceGroup(workspaceURL: projectB, sessions: [b])]
         let searched = SidebarProjection.layout(visibleGroups: filtered, allGroups: groups, splits: [split], isFiltering: true)
         XCTAssertTrue(searched.pinned.isEmpty)
         XCTAssertEqual(searched.sections.map(\.group.workspaceURL), [projectA])
         XCTAssertEqual(searched.rows.map(\.id), [.split(split.id)])
 
-        // A group can list tasks from other folders (a project's roots, a worktree's origin); the
-        // split row follows the group that lists its first task.
         let worktree = session("W", in: URL(filePath: "/tmp/split-sidebar-a-worktree"), updated: now)
         var worktreeSplit = SplitGroup(root: .pane(SplitPane(sessionID: worktree.id)))
         worktreeSplit.split(.right, placing: c.id)
@@ -470,8 +666,6 @@ final class SplitLayoutTests: XCTestCase {
         let pinnedSplit = SidebarProjection.layout(visibleGroups: groups, allGroups: groups, splits: [split], isFiltering: false)
         XCTAssertEqual(pinnedSplit.pinned.map(\.id), [.split(split.id), .session(pinned.id)])
     }
-
-    // MARK: - App model
 
     func testTwoPanesHoldDistinctSessionsWithIndependentStateWithoutProviderWake() async throws {
         let fixture = VisualFixtureScenario.conversation
@@ -499,7 +693,6 @@ final class SplitLayoutTests: XCTestCase {
         XCTAssertFalse(approvalState.panels.isTerminalPresented)
         XCTAssertTrue(approvalState.keyboardFocus !== otherState.keyboardFocus)
 
-        // Selecting the task elsewhere moves focus to its pane instead of duplicating it.
         model.store.selectedSessionID = approval.id
         XCTAssertEqual(model.splits.activeSplit?.focusedPaneID, approvalPane.id)
         XCTAssertEqual(model.splits.activeSplit?.panes.count, 2)
@@ -563,9 +756,6 @@ final class SplitLayoutTests: XCTestCase {
         await model.shutdown()
         XCTAssertEqual(splits.snapshot?.splits.first?.sessionIDs, [a.id, b.id])
 
-        // A launch whose task index could not be opened knows no tasks, so it keeps everything beside
-        // the index in memory, never counts as restored (the launch work that compares saved state
-        // with the tasks waits for that), and says why for the whole run.
         let failed = AppModel.storageUnavailable(CocoaError(.fileReadCorruptFile), codexEnvironmentManager: nil)
         await failed.restoreIndex()
         XCTAssertFalse(failed.hasRestoredIndex)
@@ -573,8 +763,6 @@ final class SplitLayoutTests: XCTestCase {
         XCTAssertNotNil(failed.storageFailure)
         await failed.shutdown()
     }
-
-    // MARK: - Helpers
 
     private func session(_ title: String, in workspace: URL, updated: Date, pinned: Bool = false) -> SessionRecord {
         SessionRecord(

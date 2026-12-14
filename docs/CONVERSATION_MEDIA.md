@@ -46,7 +46,10 @@ it in place (`TranscriptPictureMovie`, `TranscriptPictureSound`).
   sound is a row with its name and length. No player exists until the person presses play; nothing plays by itself.
 - One plays at a time across the app (`TranscriptMediaPlayback`): starting another pauses it. The controls are the
   Files panel's (`AVPlayerView`), with full screen and picture in picture.
-- Any other file is a chip that opens it in the Files panel.
+- On the Mac, opening a file from a chip, a conversation link, the task's output list or the Files explorer opens
+  a side-panel tab for that file. Opening the same file again selects its tab. The explorer stays available from
+  the panel's + menu. Each task can keep up to nine file tabs alongside its browser pages. Command-W closes the
+  file tab while the file has keyboard focus. Directory links in conversations and Markdown previews open in Finder.
 
 ## Mermaid diagrams
 
@@ -145,7 +148,7 @@ teaches; the Codex app reads that into `::codex-inline-vis{path=…}`, and Yardl
 
 Claude Code and the ACP harnesses have no `visualize` skill, so Yardlet gives them its own tool for the same view:
 `show_widget(title, widget_code)`, named and shaped as the Claude app's tool of that name (docs/AGENT_BROWSER_TOOLS.md,
-"Widget tool"). Codex does not get it. Its description is six sentences, and it stays behind Claude Code's tool
+"Widget tool"). Codex does not get it. Its description is seven sentences, and it stays behind Claude Code's tool
 search, so it adds little to a turn's prompt.
 
 - **In the conversation.** A completed call that Yardlet answered (its answer has words only Yardlet's has, or an ACP
@@ -164,6 +167,19 @@ search, so it adds little to a turn's prompt.
   `y-kpi`, `y-badge`, `y-muted` and `y-num`. Every default is inside `:where(…)`, so the widget's own rules win, and
   the page stays transparent over the conversation. A whole document keeps its own head and gets none of it; a Codex
   visualization keeps the skill's kit, or the plain fallback without one.
+- **What the model sees.** On the Mac, before answering, Yardlet draws the view once off screen as the conversation
+  draws it (`WidgetSnapshotRenderer`): the same page, theme, policy, sandbox and two documents, in the theme Settings ›
+  Appearance chooses (the system's when it follows the system) and on its canvas color, at the conversation's column width (704 pt) in a window that is never ordered on screen. Once the page
+  has loaded and its height has stayed put for 250 ms (or at the 3-second limit, as it is then), Yardlet pictures it at
+  its shown height (at most 1,200 pt) as a JPEG of at most 250 KB, encoded off the main thread. The answer keeps
+  Yardlet's words first and adds the size, the theme, whether the view is taller than the conversation shows, and the
+  first five errors the page reported (uncaught exceptions, unhandled rejections, `console.error` and loads the policy
+  blocked, each cut to 500 bytes of UTF-8, so the answer stays under 4 KB in any script), with the picture as an image item. The web view, its window and its message
+  handler go as soon as the drawing ends, however it ends, and a cancelled call ends at once. A height the page reports
+  is bounded before it is used. A view that does not load or tell its height in time gets
+  the words alone with a line saying no preview was drawn, and the call still succeeds; arguments that cannot be drawn
+  (empty, over 1 MB) are refused before anything is drawn. The conversation draws the view, not the picture, which is
+  for the model. Other platforms answer with the words alone.
 - **Menu and clipboard.** The page's right-click menu replaces WebKit's (whose Back, Forward, Reload and downloads have
   nothing to do in the sandbox) with Copy, Paste and Select All, the row's Expand visualization, Copy HTML (the
   widget's code), Open file (a Codex visualization's file, in the Files panel as its card opens it) and a Reload that

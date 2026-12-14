@@ -1,23 +1,13 @@
 import Foundation
 
-/// Hardened fork: the Code sessions the Claude app marks unread, as its own list keeps them: the
-/// `epitaxy-unread-v1` entry of its web storage (`{"state":{"unreadIds":["local_…"]}}`), in the
-/// LevelDB folder `Local Storage/leveldb` of its Application Support folder. The folder is the app's
-/// own and undocumented, so it is only read, without its lock: every table (`*.ldb`) and log
-/// (`*.log`) is searched for the entry, and the write with the highest sequence number is the list.
-/// A table never changes once written, so each file is read again only when its size or date does.
-/// Anything unreadable counts as no list, and Yardlet then marks nothing unread from it.
 struct ClaudeAppUnreadList: Sendable {
-    /// The entry's key in Chromium's local storage: the origin, a separator, then the key in Latin-1.
     static let key = Data("_https://claude.ai".utf8) + Data([0, 1]) + Data("epitaxy-unread-v1".utf8)
-    /// A file far larger than the app's storage ever grows is not read.
     static let maximumFileBytes = 256 * 1_048_576
 
     static func defaultFolder(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
         home.appending(path: "Library/Application Support/Claude/Local Storage/leveldb", directoryHint: .isDirectory)
     }
 
-    /// One write of the entry: its sequence number, and its value (nil when it was deleted).
     struct Write: Equatable, Sendable {
         let sequence: UInt64
         let value: Data?
@@ -31,7 +21,6 @@ struct ClaudeAppUnreadList: Sendable {
 
     private var files: [String: Cached] = [:]
 
-    /// The app's unread sessions by its own ID (`local_…`), or nil when the list cannot be read.
     mutating func read(folder: URL) -> Set<String>? {
         let manager = FileManager.default
         let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey]
@@ -63,7 +52,6 @@ struct ClaudeAppUnreadList: Sendable {
         return Self.unreadIDs(in: value)
     }
 
-    /// The IDs in a stored value: Chromium keeps a value as Latin-1 after a 1, or as UTF-16 after a 0.
     static func unreadIDs(in value: Data) -> Set<String>? {
         guard let format = value.first else { return nil }
         let body = value.dropFirst()
@@ -81,15 +69,11 @@ struct ClaudeAppUnreadList: Sendable {
     }
 }
 
-/// The two LevelDB file kinds, read only as far as finding one key needs. Every read is bounds
-/// checked: a file being written or compacted while it is read yields nothing rather than a crash.
 enum LevelDBFile {
-    /// The latest write of `key` in a sorted table, found through the table's index.
     static func tableWrite(of key: Data, in file: Data) -> ClaudeAppUnreadList.Write? {
         let bytes = [UInt8](file)
         guard bytes.count >= 48 else { return nil }
         let footer = Array(bytes[(bytes.count - 48)...])
-        // The footer ends with LevelDB's table magic number.
         guard footer[40...] == [0x57, 0xfb, 0x80, 0x8b, 0x24, 0x75, 0x47, 0xdb][...] else { return nil }
         var position = 0
         guard varint(footer, &position) != nil, varint(footer, &position) != nil,
@@ -98,7 +82,6 @@ enum LevelDBFile {
         let target = [UInt8](key)
         var latest: ClaudeAppUnreadList.Write?
         for (separator, handle) in entries(index) {
-            // Each block's separator is at or after every key in it: earlier blocks hold only smaller keys.
             guard separator.count >= 8, !separator.dropLast(8).lexicographicallyPrecedes(target) else { continue }
             var at = 0
             guard let offset = varint(handle, &at), let size = varint(handle, &at),
@@ -121,8 +104,6 @@ enum LevelDBFile {
         return latest
     }
 
-    /// The latest write of `key` in a log: 32 KiB blocks of records, each a whole write batch or a
-    /// piece of one. A record cut off at the end, where the app is still writing, is left out.
     static func logWrite(of key: Data, in file: Data) -> ClaudeAppUnreadList.Write? {
         let bytes = [UInt8](file)
         let target = [UInt8](key)
@@ -152,7 +133,6 @@ enum LevelDBFile {
         return latest
     }
 
-    /// The last write of `target` in one write batch: a sequence number and count, then each write.
     static func write(of target: [UInt8], inBatch batch: [UInt8]) -> ClaudeAppUnreadList.Write? {
         guard batch.count >= 12 else { return nil }
         var sequence = batch[0..<8].enumerated().reduce(UInt64(0)) { $0 | UInt64($1.element) << (8 * UInt64($1.offset)) }
@@ -177,7 +157,6 @@ enum LevelDBFile {
         return found
     }
 
-    /// A block with its compression undone: none, or Snappy.
     private static func block(_ bytes: [UInt8], offset: UInt64, size: UInt64) -> [UInt8]? {
         guard offset < UInt64(bytes.count), size <= UInt64(bytes.count),
               Int(offset) + Int(size) + 1 <= bytes.count else { return nil }
@@ -189,7 +168,6 @@ enum LevelDBFile {
         }
     }
 
-    /// A block's entries, each key written as a prefix shared with the one before and the rest.
     private static func entries(_ block: [UInt8]) -> [([UInt8], [UInt8])] {
         guard block.count >= 4 else { return [] }
         let restarts = Int(block[block.count - 4]) | Int(block[block.count - 3]) << 8
@@ -211,7 +189,6 @@ enum LevelDBFile {
         return result
     }
 
-    /// Snappy's raw format, as LevelDB compresses a block.
     static func snappy(_ input: [UInt8]) -> [UInt8]? {
         var position = 0
         guard let expected = varint(input, &position), expected <= UInt64(64 * 1_048_576) else { return nil }
@@ -269,7 +246,6 @@ enum LevelDBFile {
             let byte = bytes[position]
             position += 1
             result |= UInt64(byte & 0x7f) << shift
-            // Every length and offset here fits a file of at most 256 MiB; anything larger is not one.
             if byte < 0x80 { return result <= UInt64(Int32.max) ? result : nil }
             shift += 7
         }

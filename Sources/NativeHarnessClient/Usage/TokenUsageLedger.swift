@@ -1,24 +1,21 @@
 import Foundation
 
-/// Counts the tokens the harnesses' own transcripts on this Mac record (Claude Code's and Codex's),
-/// reading each file only past where it last stopped, and keeps the counts by day for a year in
-/// `TokenUsageStore`, those of a turn a schedule's run started also by the schedule. It hands the app a
-/// summary of the last 30 days after each read that counted something. Nothing is sent anywhere;
-/// deleting its folder removes all it kept.
 actor TokenUsageLedger {
-    /// The folders whose transcripts are read: Claude Code's `projects` and Codex's `sessions`, one
-    /// entry per folder however many account folders link to it.
     struct Roots: Equatable, Sendable {
         var claude: [URL] = []
         var codex: [URL] = []
+        var antigravity: [URL] = []
+        var openCode: [URL] = []
+        var grok: [URL] = []
 
-        init(claude: [URL] = [], codex: [URL] = []) {
+        init(claude: [URL] = [], codex: [URL] = [], antigravity: [URL] = [], openCode: [URL] = [], grok: [URL] = []) {
             self.claude = Self.unique(claude)
             self.codex = Self.unique(codex)
+            self.antigravity = Self.unique(antigravity)
+            self.openCode = Self.unique(openCode)
+            self.grok = Self.unique(grok)
         }
 
-        /// Each folder once, by its real path: the one the file system lists files and reports changes under
-        /// (a temporary folder's `/private/var`, which `resolvingSymlinksInPath` would drop).
         private static func unique(_ urls: [URL]) -> [URL] {
             var seen: Set<String> = []
             return urls.map(canonical).filter { seen.insert($0.path).inserted }
@@ -29,7 +26,25 @@ actor TokenUsageLedger {
                 .map { URL(filePath: $0, directoryHint: .isDirectory) } ?? url.standardizedFileURL
         }
 
-        var all: [URL] { claude + codex }
+        var all: [URL] { claude + codex + antigravity + openCode + grok }
+
+        func source(of path: String) -> (path: String, harness: HarnessKind)? {
+            for folder in openCode {
+                let name = PathRules.current.relativePath(of: path, in: folder.path(percentEncoded: false))
+                if name == OpenCodeUsageReader.databaseName || name == OpenCodeUsageReader.databaseName + "-wal" {
+                    return (folder.appending(path: OpenCodeUsageReader.databaseName).path(percentEncoded: false), .openCode)
+                }
+            }
+            return harness(of: path).map { (path, $0) }
+        }
+
+        func antigravityConversation(of path: String) -> String? {
+            for root in antigravity {
+                if let relative = PathRules.current.relativePath(of: path, in: root.path(percentEncoded: false)),
+                   let id = AntigravityUsageReader.conversation(relativePath: relative) { return id }
+            }
+            return nil
+        }
 
         func harness(of path: String) -> HarnessKind? {
             guard path.hasSuffix(".jsonl") else { return nil }
@@ -38,42 +53,37 @@ actor TokenUsageLedger {
             }
             if codex.contains(where: { PathRules.current.isStrictlyInside(path, folder: $0.path(percentEncoded: false)) }),
                (path as NSString).lastPathComponent.hasPrefix("rollout-") { return .codex }
+            if antigravityConversation(of: path) != nil { return .antigravityCLI }
+            if grok.contains(where: {
+                PathRules.current.relativePath(of: path, in: $0.path(percentEncoded: false)) == GrokUsageReader.logName
+            }) { return .grokBuild }
             return nil
         }
     }
 
-    /// Whose account each provider session ran on, as the app knows it when the session's requests are
-    /// read: Yardlet's tasks by their provider session, anything else on its harness's default login. And
-    /// the turns schedules' runs started in each session, whose requests count for those schedules too.
     struct Attribution: Equatable, Sendable {
         var accounts: [String: String] = [:]
         var defaults: [HarnessKind: String] = [:]
         var scheduledTurns: [String: [ScheduledTurn]] = [:]
+        var folders: [String: String] = [:]
 
         func account(_ harness: HarnessKind, session: String) -> String {
             accounts[session] ?? defaults[harness] ?? ""
         }
     }
 
-    /// Names the accounts and scheduled turns of the sessions a read counted (the app's main actor answers).
     typealias Resolve = @Sendable (Set<String>) async -> Attribution
 
-    /// The harnesses whose transcripts are read; another harness's tasks are counted nowhere.
-    static let harnesses: Set<HarnessKind> = [.claudeCode, .codex]
+    static let harnesses: Set<HarnessKind> = [.claudeCode, .codex, .antigravityCLI, .openCode, .grokBuild]
 
-    /// A year of days is kept; the responses counted in the last two weeks are remembered so a copy in
-    /// a forked conversation adds nothing.
     static let keptDays = 365
     static let seenDays = 14
 
     let directory: URL
     private var roots: Roots
     private let resolve: Resolve
-    /// Each session's account and scheduled turns as last asked: asked again after ten minutes, as a task can
-    /// move, and once a schedule's run starts or ends a turn (`scheduledTurnsChanged`).
-    private var known: [String: (account: String, turns: [ScheduledTurn], asked: Date, generation: Int)] = [:]
+    private var known: [String: (account: String, turns: [ScheduledTurn], folder: String, asked: Date, generation: Int)] = [:]
     private var defaults: [HarnessKind: String] = [:]
-    /// Moves on each time a schedule's run starts or ends a turn.
     private var turnsGeneration = 0
     private var pendingPaths: Set<String> = []
     private var needsFullScan = false
@@ -85,8 +95,8 @@ actor TokenUsageLedger {
     private var seen: [Int64: Int64] = [:]
     private var publish: (@Sendable (TokenUsageSummary) -> Void)?
     private var prunedDay: Int?
-    /// The transcript bytes read so far, for checking that a read costs what was written.
     private(set) var bytesRead: UInt64 = 0
+    private(set) var databaseReads = 0
 
     init(directory: URL, roots: Roots, calendar: Calendar = .current, now: @escaping @Sendable () -> Date = { Date() },
          resolve: @escaping Resolve = { _ in Attribution() }) {
@@ -99,7 +109,6 @@ actor TokenUsageLedger {
 
     var databaseURL: URL { directory.appending(path: "usage.sqlite3") }
 
-    /// Opens the counts, reads every transcript written to since, and hands over the summary.
     func start(publish: @escaping @Sendable (TokenUsageSummary) -> Void) async {
         self.publish = publish
         do {
@@ -113,7 +122,6 @@ actor TokenUsageLedger {
         await scanAll()
     }
 
-    /// Stops counting; the counts stay until the folder is removed.
     func stop() {
         store = nil
         publish = nil
@@ -121,32 +129,25 @@ actor TokenUsageLedger {
         seen = [:]
     }
 
-    /// Reads every transcript of the roots modified within the kept year.
     func scanAll() async {
         needsFullScan = true
         await readPending()
     }
 
-    /// Reads the files the watcher saw change: only what was written since the last read.
     func changed(_ paths: [String]) async {
         pendingPaths.formUnion(paths)
         await readPending()
     }
 
-    /// Hands over the summary again, as a new day starts with nothing read yet.
     func republish() {
         prune()
         sendSummary()
     }
 
-    /// A schedule's run started a turn or its turn ended: the sessions read next are asked about again, so a
-    /// turn's requests count for its schedule from its start and the person's after its end do not.
     func scheduledTurnsChanged() {
         turnsGeneration += 1
     }
 
-    /// One read at a time, so a file is never read twice from the same place: what arrives meanwhile
-    /// waits for the read under way and goes next.
     private func readPending() async {
         guard !isReading else { return }
         isReading = true
@@ -160,7 +161,9 @@ actor TokenUsageLedger {
             } else {
                 let paths = pendingPaths
                 pendingPaths = []
-                counted = await read(paths.compactMap { path in roots.harness(of: path).map { (path, $0) } }) || counted
+                var sources: [String: HarnessKind] = [:]
+                for path in paths { if let source = roots.source(of: path) { sources[source.path] = source.harness } }
+                counted = await read(sources.map { ($0.key, $0.value) }) || counted
             }
         }
         guard counted || summarized == nil else { return }
@@ -168,12 +171,11 @@ actor TokenUsageLedger {
         sendSummary()
     }
 
-    /// Every transcript of the roots modified within the kept year, oldest first, in slices.
     private func allFiles() -> [[(path: String, harness: HarnessKind)]] {
         let oldest = now().addingTimeInterval(-Double(Self.keptDays) * 86_400)
         var found: [(url: URL, harness: HarnessKind, modified: Date)] = []
         let keys: [URLResourceKey] = [.contentModificationDateKey, .isRegularFileKey]
-        for root in roots.all {
+        for root in roots.claude + roots.codex {
             guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys) else { continue }
             for case let url as URL in enumerator {
                 guard let harness = roots.harness(of: url.path),
@@ -182,12 +184,29 @@ actor TokenUsageLedger {
                 found.append((url, harness, modified))
             }
         }
-        // Oldest first, so a forked conversation's copy comes after the original it copies.
+        for root in roots.antigravity {
+            let conversations = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
+            for conversation in conversations {
+                let url = AntigravityUsageReader.transcript(in: conversation)
+                guard let values = try? url.resourceValues(forKeys: Set(keys)), values.isRegularFile == true,
+                      let modified = values.contentModificationDate, modified >= oldest,
+                      roots.harness(of: url.path) == .antigravityCLI else { continue }
+                found.append((url, .antigravityCLI, modified))
+            }
+        }
+        for (folders, harness, name) in [(roots.openCode, HarnessKind.openCode, OpenCodeUsageReader.databaseName),
+                                          (roots.grok, .grokBuild, GrokUsageReader.logName)] {
+            for folder in folders {
+                let url = folder.appending(path: name)
+                let modified = ([url] + (harness == .openCode ? [folder.appending(path: name + "-wal")] : []))
+                    .compactMap { try? $0.resourceValues(forKeys: Set(keys)).contentModificationDate }.max()
+                guard let modified, modified >= oldest, FileManager.default.fileExists(atPath: url.path) else { continue }
+                found.append((url, harness, modified))
+            }
+        }
         let ordered = found.sorted { $0.modified < $1.modified }.map { ($0.url.path, $0.harness) }
         return stride(from: 0, to: ordered.count, by: 200).map { Array(ordered[$0..<min($0 + 200, ordered.count)]) }
     }
-
-    // MARK: Reading
 
     private struct Batch {
         var requests: [TokenUsageRequest] = []
@@ -197,15 +216,12 @@ actor TokenUsageLedger {
         var files: [String: TokenUsageStore.FileState] = [:]
     }
 
-    /// Reads the files past where each stopped, names the sessions' accounts, and records it all at once;
-    /// whether anything was counted.
     private func read(_ paths: [(path: String, harness: HarnessKind)]) async -> Bool {
         guard store != nil else { return false }
         var batch = Batch()
         for (path, harness) in paths { read(path, harness: harness, into: &batch) }
         guard !batch.files.isEmpty else { return false }
         let asked = now()
-        // Taken before the app answers: a turn started or ended meanwhile has these asked again next time.
         let generation = turnsGeneration
         let unknown = Set(batch.requests.map(\.session)).filter { session in
             known[session].map { asked.timeIntervalSince($0.asked) > 600 || $0.generation != generation } ?? true
@@ -213,11 +229,15 @@ actor TokenUsageLedger {
         if !unknown.isEmpty {
             let answer = await resolve(unknown)
             defaults = answer.defaults
+            let unnamed = Set(batch.requests.filter { $0.harness == .antigravityCLI && $0.folder.isEmpty }.map(\.session))
+                .intersection(unknown)
+                .filter { answer.folders[$0] == nil }
+            let lastFolders = unnamed.isEmpty ? [:] : antigravityLastFolders()
             for session in unknown {
-                known[session] = (answer.accounts[session] ?? "", answer.scheduledTurns[session] ?? [], asked, generation)
+                known[session] = (answer.accounts[session] ?? "", answer.scheduledTurns[session] ?? [],
+                                  answer.folders[session] ?? lastFolders[session] ?? "", asked, generation)
             }
         }
-        // The store may have closed while the app answered.
         guard let store else { return false }
         for request in batch.requests { count(request, into: &batch) }
         do {
@@ -225,27 +245,41 @@ actor TokenUsageLedger {
                             seen: batch.seen, files: batch.files)
             files.merge(batch.files) { $1 }
         } catch {
-            // Nothing was recorded, so the same lines are read again next time.
             seen = (try? store.seen(since: day(daysBefore: Self.seenDays))) ?? seen
             return false
         }
         return !batch.rows.isEmpty
     }
 
+    private func antigravityLastFolders() -> [String: String] {
+        var folders: [String: String] = [:]
+        for root in roots.antigravity {
+            for (id, url) in AntigravityConversationStore(root: root.deletingLastPathComponent()).lastConversationFolders() {
+                folders[id] = url.path
+            }
+        }
+        return folders
+    }
+
     private func read(_ path: String, harness: HarnessKind, into batch: inout Batch) {
+        if harness == .openCode { return readDatabase(path, into: &batch) }
         guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
               let size = (attributes[.size] as? NSNumber)?.uint64Value else { return }
-        // Where the file system has no file number, a file is known by its path alone.
         let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
         var state = files[path] ?? TokenUsageStore.FileState(inode: inode, offset: 0, carry: nil)
-        // A file replaced or cut short is read again from its start.
         if state.inode != inode || size < state.offset {
             state = TokenUsageStore.FileState(inode: inode, offset: 0, carry: nil)
         }
         guard size > state.offset, let handle = FileHandle(forReadingAtPath: path) else { return }
         defer { try? handle.close() }
-        var carry = state.carry.flatMap { try? JSONDecoder().decode(CodexUsageReader.Carry.self, from: $0) }
-            ?? CodexUsageReader.Carry()
+        var carry = CodexUsageReader.Carry()
+        var grokCarry = GrokUsageReader.Carry()
+        switch harness {
+        case .codex: carry = state.carry.flatMap { try? JSONDecoder().decode(CodexUsageReader.Carry.self, from: $0) } ?? carry
+        case .grokBuild:
+            grokCarry = state.carry.flatMap { try? JSONDecoder().decode(GrokUsageReader.Carry.self, from: $0) } ?? grokCarry
+        default: break
+        }
         var pending = Data()
         do {
             try handle.seek(toOffset: state.offset)
@@ -254,10 +288,14 @@ actor TokenUsageLedger {
                 pending.append(chunk)
                 let (lines, consumed) = TokenUsageLines.complete(pending)
                 guard consumed > 0 else { continue }
-                let requests = harness == .codex
-                    ? CodexUsageReader.requests(in: lines, carry: &carry)
-                    : ClaudeUsageReader.requests(in: lines)
-                batch.requests += requests
+                switch harness {
+                case .codex: batch.requests += CodexUsageReader.requests(in: lines, carry: &carry)
+                case .antigravityCLI:
+                    batch.requests += AntigravityUsageReader.requests(
+                        in: lines, conversation: roots.antigravityConversation(of: path) ?? "")
+                case .grokBuild: batch.requests += GrokUsageReader.requests(in: lines, carry: &grokCarry)
+                default: batch.requests += ClaudeUsageReader.requests(in: lines)
+                }
                 state.offset += UInt64(consumed)
                 pending.removeFirst(consumed)
             }
@@ -265,6 +303,23 @@ actor TokenUsageLedger {
             return
         }
         if harness == .codex { state.carry = try? JSONEncoder().encode(carry) }
+        if harness == .grokBuild { state.carry = try? JSONEncoder().encode(grokCarry) }
+        batch.files[path] = state
+    }
+
+    private func readDatabase(_ path: String, into batch: inout Batch) {
+        var state = files[path] ?? TokenUsageStore.FileState(inode: 0, offset: 0, carry: nil)
+        var carry = state.carry.flatMap { try? JSONDecoder().decode(OpenCodeUsageReader.Carry.self, from: $0) }
+            ?? OpenCodeUsageReader.Carry()
+        let stamp = OpenCodeUsageReader.stamp(database: URL(filePath: path))
+        guard stamp != carry.stamp,
+              let read = OpenCodeUsageReader.requests(database: URL(filePath: path), since: state.offset,
+                                                      carry: &carry) else { return }
+        databaseReads += 1
+        carry.stamp = stamp
+        batch.requests += read
+        state.offset = carry.updated
+        state.carry = try? JSONEncoder().encode(carry)
         batch.files[path] = state
     }
 
@@ -274,8 +329,6 @@ actor TokenUsageLedger {
         var request = request
         var requests = 1
         if let id = request.messageID {
-            // The same response again, a later line of it or a forked conversation's copy: only output it
-            // had not counted yet.
             let hash = Self.hash(id)
             let output = request.output
             if let counted = seen[hash] {
@@ -293,6 +346,7 @@ actor TokenUsageLedger {
         let session = known[request.session]
         let named = session?.account ?? ""
         let account = named.isEmpty ? defaults[request.harness] ?? "" : named
+        if request.folder.isEmpty { request.folder = session?.folder ?? "" }
         var amount = TokenUsageAmount(freshInput: request.freshInput, cacheWrite: request.cacheWrite + request.longCacheWrite,
                                       cacheRead: request.cacheRead, output: request.output, requests: requests)
         if let rates = TokenUsagePrices.rates(model: request.model, prompt: request.prompt, fast: request.fast,
@@ -310,23 +364,18 @@ actor TokenUsageLedger {
         batch.rows[key, default: TokenUsageStore.Row(
             day: day, harness: request.harness.rawValue, model: request.model, session: request.session,
             folder: request.folder, account: account, amount: TokenUsageAmount())].amount.add(amount)
-        // A request in a turn a schedule's run started counts for the schedule too.
         if let schedule = session?.turns.first(where: { $0.contains(request.date) })?.scheduleID.uuidString {
             batch.scheduleRows["\(day)\u{1F}\(schedule)", default: TokenUsageStore.ScheduleRow(
                 day: day, schedule: schedule, amount: TokenUsageAmount())].amount.add(amount)
         }
     }
 
-    /// FNV-1a of a response's id.
     static func hash(_ id: String) -> Int64 {
         var value: UInt64 = 0xcbf2_9ce4_8422_2325
         for byte in id.utf8 { value = (value ^ UInt64(byte)) &* 0x0000_0100_0000_01B3 }
         return Int64(bitPattern: value)
     }
 
-    // MARK: Summary
-
-    /// A day as `yyyymmdd` in the Mac's calendar and time zone.
     private func day(of date: Date) -> Int {
         let parts = calendar.dateComponents([.year, .month, .day], from: date)
         return (parts.year ?? 0) * 10_000 + (parts.month ?? 0) * 100 + (parts.day ?? 0)
@@ -345,7 +394,6 @@ actor TokenUsageLedger {
         if seen.count > 50_000, let kept = try? store.seen(since: oldest) { seen = kept }
     }
 
-    /// The day the last summary was made for.
     private var summarized: Int?
 
     private func sendSummary() {
@@ -357,19 +405,15 @@ actor TokenUsageLedger {
     }
 }
 
-/// The ledger's counts for the views: the last 30 days, and each range's counts by the key each
-/// grouping reads (model id, provider session, folder, account), which the app names.
 struct TokenUsageSummary: Equatable, Sendable {
     struct Key: Hashable, Sendable {
         let harness: HarnessKind?
         let value: String
-        /// The session's folder, which names a session Yardlet does not know.
         var folder = ""
     }
 
     var days: [TokenUsageDay]
     var groups: [TokenUsageRange: [TokenUsageGrouping: [Key: TokenUsageAmount]]]
-    /// Each range's counts of the turns schedules' runs started, by schedule id.
     var schedules: [TokenUsageRange: [String: TokenUsageAmount]]
     var updatedAt: Date
 

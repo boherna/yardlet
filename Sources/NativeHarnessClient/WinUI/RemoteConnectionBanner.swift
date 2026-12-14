@@ -3,13 +3,10 @@ import Observation
 import UWP
 import WinUI
 
-/// One line above a host's task while the host cannot be reached, closed its connection or removed this computer, as
-/// the Mac's host window draws it (`RemoteConnectionBanner`): why, in orange, and Try Again, or once the host removed
-/// this computer, Remove, which forgets the host here. What was last read stays below it; sending waits for the
-/// connection.
 @MainActor
 final class RemoteConnectionBanner {
     let view = Border()
+    var onRemove: () -> Void = {}
     private let model: RemoteHostModel
     private let directory: RemoteHostDirectory
     private let log: QAEventLog
@@ -18,6 +15,7 @@ final class RemoteConnectionBanner {
     private var action = Button()
     private var removes = false
     private var shown: String?
+    private var generation = 0
 
     init(model: RemoteHostModel, directory: RemoteHostDirectory, log: QAEventLog) {
         self.model = model
@@ -54,14 +52,26 @@ final class RemoteConnectionBanner {
         view.borderBrush = WindowsTheme.separator.brush
         view.borderThickness = Thickness(left: 0, top: 0, right: 0, bottom: 1)
         view.visibility = .collapsed
+    }
+
+    func start() {
         follow()
     }
 
+    func stop() {
+        generation += 1
+    }
+
     private func follow() {
+        generation += 1
+        let current = generation
         let (connection, reason) = withObservationTracking {
             (model.connection, model.closingReason)
         } onChange: { [weak self] in
-            Task { @MainActor in self?.follow() }
+            Task { @MainActor in
+                guard let self, self.generation == current else { return }
+                self.follow()
+            }
         }
         let text = Self.text(connection, reason: reason, host: model.name)
         guard text != shown else { return }
@@ -76,7 +86,6 @@ final class RemoteConnectionBanner {
         log.write("remote banner: \(text)")
     }
 
-    /// Why the host is not there, in the Mac's words; nil while it is, or while connecting.
     private static func text(_ connection: RemoteHostModel.Connection, reason: String?, host: String) -> String? {
         switch connection {
         case .unreachable:
@@ -97,6 +106,7 @@ final class RemoteConnectionBanner {
         if removes {
             log.write("remote forget: \(model.name)")
             let directory = directory, id = model.id
+            onRemove()
             Task { await directory.forget(id) }
         } else {
             model.reconnectNow()

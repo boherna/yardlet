@@ -2,11 +2,6 @@ import Foundation
 import XCTest
 @testable import NativeHarnessClient
 
-/// Schedules in the app: a run is a task started through the new-task path (with a stand-in
-/// harness, so no runtime or model is contacted), skipped while the previous run still works,
-/// sent to its task when it continues one, keeping when the turn it started ended, announced when it was
-/// missed, kept off an account that is nearly spent, paused and resumed, turned off after failed starts,
-/// naming the task that did not start and why, kept across a relaunch, and imported once.
 @MainActor
 final class ScheduledTaskTests: XCTestCase {
     private var root: URL!
@@ -41,7 +36,6 @@ final class ScheduledTaskTests: XCTestCase {
                            clock: Clock) -> AppModel {
         let defaults = SuggestionVolatileDefaults()
         let runtimes = RuntimeSelectionStore(defaults: defaults, discoversRuntimes: false, loadsPersistedSelections: false)
-        // An executable that exists stands in for each runtime; the stand-in harness never runs it.
         runtimes.select(URL(filePath: "/usr/bin/true"), for: .openCode)
         runtimes.select(URL(filePath: "/usr/bin/true"), for: .claudeCode)
         let model = AppModel(
@@ -75,8 +69,6 @@ final class ScheduledTaskTests: XCTestCase {
                           projectID: project.id))
     }
 
-    // MARK: - A run is a task
-
     func testARunStartsATaskThroughTheNewTaskPathBesideThePersonsWork() async throws {
         let adapter = SuggestionRecordingAdapter()
         let clock = Clock(date(16, 20))
@@ -109,8 +101,6 @@ final class ScheduledTaskTests: XCTestCase {
         await model.shutdown()
     }
 
-    /// A schedule of a project the person has hidden since still runs, as a chat in the project's
-    /// folder: the project stays hidden and the run's task is listed under Chats.
     func testARunOfAHiddenProjectStartsAChatAndLeavesTheProjectHidden() async throws {
         let clock = Clock(date(16, 20))
         let model = makeModel(adapter: SuggestionRecordingAdapter(), clock: clock)
@@ -176,7 +166,6 @@ final class ScheduledTaskTests: XCTestCase {
         await model.scheduledTasks.checkDue()
         XCTAssertEqual(model.scheduledTasks.schedules.first?.state.runs.count, 2, "The skipped slot is not tried again")
 
-        // Waiting on the person counts as still going too.
         try await model.store.updateSession(id: first, status: .waitingForApproval)
         XCTAssertEqual(model.scheduledRunBusyReason(try XCTUnwrap(model.scheduledTasks.schedules.first)), .previousRunActive)
 
@@ -221,11 +210,23 @@ final class ScheduledTaskTests: XCTestCase {
         try await model.store.updateSession(id: target.id, status: .running)
         clock.now = date(17, 2, 0, 10)
         await model.scheduledTasks.checkDue()
+        XCTAssertEqual(model.scheduledTasks.schedules.first?.state.runs.first?.outcome, .deferred)
+        XCTAssertEqual(model.scheduledTasks.schedules.first?.state.lastSlot, date(17, 0))
+        clock.now = date(17, 4, 0, 10)
+        await model.scheduledTasks.checkDue()
         let skipped = try XCTUnwrap(model.scheduledTasks.schedules.first?.state.runs.first)
-        XCTAssertEqual(skipped.outcome, .skipped)
+        XCTAssertEqual(skipped.outcome, .skipped, "The next slot closes the one still waiting")
         XCTAssertEqual(skipped.skipReason, .targetBusy)
+        XCTAssertEqual(skipped.slot, date(17, 2))
+        XCTAssertEqual(model.scheduledTasks.schedules.first?.isEnabled, true)
+        XCTAssertNil(model.scheduledTasks.schedules.first?.state.stopReason)
         XCTAssertEqual(model.scheduledTasks.schedules(continuing: target.id).first?.state.runs.first, skipped,
                        "and reads it as it now stands")
+        await model.scheduledTasks.checkDue()
+        XCTAssertEqual(model.scheduledTasks.schedules.first?.state.runs.first?.slot, date(17, 4))
+        XCTAssertEqual(model.scheduledTasks.schedules.first?.state.runs.first?.outcome, .deferred)
+        let prompts2 = await adapter.prompts
+        XCTAssertEqual(prompts2.count, 1, "Nothing was sent while the task was busy")
         var startsTasks = try XCTUnwrap(model.scheduledTasks.schedules.first)
         startsTasks.destination.mode = .newTask
         model.scheduledTasks.update(startsTasks)
@@ -233,9 +234,6 @@ final class ScheduledTaskTests: XCTestCase {
         await model.shutdown()
     }
 
-    /// The turn a run starts is the schedule's from the run's start until that turn ends, which the run keeps;
-    /// the person's next turn in the same task is not, and a run's turn a quit cut off is not running after it.
-    /// Token usage reads those turns by the task's provider session, told as each one starts and ends.
     func testARunKeepsWhenTheTurnItStartedEnded() async throws {
         let file = root.appending(path: ".yardlet/schedules.json")
         let clock = Clock(date(16, 20))
@@ -274,14 +272,12 @@ final class ScheduledTaskTests: XCTestCase {
         XCTAssertEqual(model.scheduledTasks.turns(inTasks: [target.id]), ended)
         XCTAssertEqual(told, 2)
 
-        // The person's own turn after it ends without touching the run.
         try await model.store.updateSession(id: target.id, status: .running)
         await model.turnEnded(target.id, as: .completed, cause: .providerStatus, at: date(17, 1))
         XCTAssertEqual(model.scheduledTasks.schedules.first?.state.runs.first?.endedAt, date(17, 0, 4))
         XCTAssertEqual(model.scheduledTasks.turns(inTasks: [target.id]), ended)
         XCTAssertEqual(told, 2)
 
-        // The next run's turn, cut off by a quit: after it, that run has no turn running and keeps no end.
         clock.now = date(17, 2, 0, 10)
         await model.scheduledTasks.checkDue()
         XCTAssertEqual(model.scheduledTasks.turns(inTasks: [target.id])[target.id]?.count, 2)
@@ -292,9 +288,6 @@ final class ScheduledTaskTests: XCTestCase {
         XCTAssertNil(relaunched.schedules.first?.state.runs.first?.endedAt)
     }
 
-    /// A run's turn is the run's from the moment its message goes, before its start waits on anything else. A turn
-    /// that ends while a missed run's notification is posted, before the run is recorded, ends the run's turn, so the
-    /// person's next turn in that task is not the schedule's.
     func testATurnThatEndsBeforeItsRunIsRecordedIsTheRunsTurn() async throws {
         let notifications = SchedulePostingNotifications()
         let clock = Clock(date(14, 20))
@@ -307,7 +300,6 @@ final class ScheduledTaskTests: XCTestCase {
             await model.turnEnded(task, as: .completed, cause: .providerStatus, at: quickEnd)
         }
 
-        // Yardlet was closed since the 14th: the 17th's slot runs late, and its notice is posted.
         clock.now = date(17, 12)
         await model.scheduledTasks.checkDue()
         let schedule = try XCTUnwrap(model.scheduledTasks.schedules.first)
@@ -325,8 +317,6 @@ final class ScheduledTaskTests: XCTestCase {
         await model.shutdown()
     }
 
-    /// A continuing run whose message waits for the task's usage limit to reset starts no turn of its own: the
-    /// message goes later, after the continue, and the person may write first. Nothing in the task is the run's.
     func testARunWhoseMessageWaitsForAResetStartsNoTurn() async throws {
         let clock = Clock(date(16, 20))
         let model = makeModel(clock: clock)
@@ -353,9 +343,6 @@ final class ScheduledTaskTests: XCTestCase {
         await model.shutdown()
     }
 
-    /// A CLI may stamp its last line a moment after it says the turn ended, and the transcripts are read a little
-    /// later still, when the run already keeps its end. A request stamped up to two seconds past a run's turn counts for
-    /// the run, but never past the start of the task's next turn: the person's, or another run's.
     func testARequestStampedJustAfterARunsTurnCountsUntilTheNextTurn() async throws {
         let clock = Clock(date(16, 20))
         let model = makeModel(clock: clock)
@@ -382,13 +369,11 @@ final class ScheduledTaskTests: XCTestCase {
         XCTAssertTrue(try counts(1), "Stamped a second after the turn ended")
         XCTAssertFalse(try counts(3), "Past the grace")
 
-        // The person's next turn starts half a second after: the grace stops there.
         model.submissionStartedAt[target.id] = end.addingTimeInterval(0.5)
         XCTAssertTrue(try counts(0.4))
         XCTAssertFalse(try counts(1), "The person's next turn's own request")
         model.submissionStartedAt[target.id] = nil
 
-        // The next run's turn in the same task starts a second after: the grace stops there too.
         clock.now = end.addingTimeInterval(1)
         await model.scheduledTasks.runNow(schedule.id)
         XCTAssertEqual(model.scheduledTasks.schedules.first?.state.runs.count, 2)
@@ -398,9 +383,6 @@ final class ScheduledTaskTests: XCTestCase {
         await model.shutdown()
     }
 
-    /// A schedule says what its runs used only where that is counted. Token usage reads Claude Code's and Codex's
-    /// transcripts, so a schedule whose runs go to another harness and has nothing counted shows no Usage row, rather
-    /// than "0 tokens". A schedule that continues a task goes by that task's harness.
     func testOnlyAScheduleOnACountedHarnessSaysItUsedNothing() async throws {
         let clock = Clock(date(16, 20))
         let model = makeModel(clock: clock)
@@ -411,17 +393,17 @@ final class ScheduledTaskTests: XCTestCase {
             ScheduledTask(name: name, prompt: "Go.", trigger: .daily(ScheduleTime(hour: 9, minute: 0)), destination: destination)
         }
         let claude = schedule("On Claude Code", ScheduleDestination(harness: .claudeCode))
-        let openCode = schedule("On OpenCode", ScheduleDestination(harness: .openCode))
-        let counted = schedule("On OpenCode, counted before", ScheduleDestination(harness: .openCode))
+        let cursor = schedule("On Cursor Agent", ScheduleDestination(harness: .cursorAgent))
+        let counted = schedule("On Cursor Agent, counted before", ScheduleDestination(harness: .cursorAgent))
         let continuing = schedule("Continues a Codex task",
-                                  ScheduleDestination(mode: .continueTask, harness: .openCode, targetTaskID: watch.id))
-        for schedule in [claude, openCode, counted, continuing] { model.scheduledTasks.create(schedule) }
+                                  ScheduleDestination(mode: .continueTask, harness: .cursorAgent, targetTaskID: watch.id))
+        for schedule in [claude, cursor, counted, continuing] { model.scheduledTasks.create(schedule) }
         let used = TokenUsageAmount(output: 120, requests: 2)
         model.tokenUsage = TokenUsageCenter(directory: root.appending(path: "usage"), summary: TokenUsageSummary(
             days: [], groups: [:], schedules: [.week: [counted.id.uuidString: used]], updatedAt: clock.now))
 
         XCTAssertEqual(model.tokenUsage(ofSchedule: claude.id), TokenUsageAmount())
-        XCTAssertNil(model.tokenUsage(ofSchedule: openCode.id), "OpenCode's transcripts are not read, so no row")
+        XCTAssertNil(model.tokenUsage(ofSchedule: cursor.id), "Cursor Agent keeps no token counts, so no row")
         XCTAssertEqual(model.tokenUsage(ofSchedule: counted.id), used, "What was counted shows, wherever the runs go now")
         XCTAssertEqual(model.tokenUsage(ofSchedule: continuing.id), TokenUsageAmount(), "By the continued task's harness")
         model.tokenUsage = TokenUsageCenter(directory: root.appending(path: "off"))
@@ -429,8 +411,6 @@ final class ScheduledTaskTests: XCTestCase {
         await model.shutdown()
     }
 
-    /// A task's rail reads the schedules that continue it from an index, drawn again with each event of the task;
-    /// a run or a pause of a schedule that starts new tasks leaves the index as it was, so it redraws no rail.
     func testOnlyAScheduleThatContinuesATaskChangesWhatTheRailsRead() async {
         let center = ScheduledTaskCenter()
         center.start = { _, _, _ in .started(taskID: UUID()) }
@@ -505,8 +485,9 @@ final class ScheduledTaskTests: XCTestCase {
         var busy = true
         var starts = 0
         restored.busyReason = { _ in busy ? .targetBusy : nil }
-        restored.start = { _, _, _ in
+        restored.start = { [unowned restored] schedule, _, _ in
             starts += 1
+            restored.claimStartingSlot(of: schedule.id)
             let duringStart = ScheduledTaskCenter(repository: repository)
             duringStart.now = { clock.now }
             duringStart.start = { _, _, _ in XCTFail("A claimed slot must not replay after restart"); return .started(taskID: UUID()) }
@@ -523,6 +504,156 @@ final class ScheduledTaskTests: XCTestCase {
         XCTAssertEqual(restored.schedules[0].state.runs.count, 1)
         XCTAssertEqual(restored.schedules[0].state.runs.first?.outcome, .started)
         XCTAssertEqual(restored.schedules[0].state.stopReason, .finished)
+    }
+
+    func testRepeatingContinuationsOfOneTaskWaitForEachOtherAndStayOn() async throws {
+        let clock = Clock(date(19, 8))
+        let center = ScheduledTaskCenter()
+        center.now = { clock.now }
+        center.calendar = { [seoul] in seoul }
+        let destination = ScheduleDestination(mode: .continueTask, harness: .openCode, targetTaskID: UUID())
+        var busy = false
+        var started: [String] = []
+        center.busyReason = { _ in busy ? .targetBusy : nil }
+        center.start = { schedule, _, _ in
+            started.append(schedule.name)
+            busy = true
+            return .started(taskID: UUID())
+        }
+        center.create(ScheduledTask(name: "Daily", prompt: "Daily check", trigger: .daily(ScheduleTime(hour: 9, minute: 0)),
+                                    destination: destination))
+        center.create(ScheduledTask(name: "Weekly", prompt: "Weekly check",
+                                    trigger: .weekly(days: [.monday], time: ScheduleTime(hour: 10, minute: 0)),
+                                    destination: destination))
+        let weekly = try XCTUnwrap(center.schedules.first { $0.name == "Weekly" }?.id)
+        clock.now = date(19, 12, 41)
+
+        await center.checkDue()
+        XCTAssertEqual(started, ["Daily"])
+        XCTAssertEqual(center.schedule(id: weekly)?.state.runs.first?.outcome, .deferred)
+        XCTAssertEqual(center.schedule(id: weekly)?.state.runs.first?.slot, date(19, 10))
+        XCTAssertNil(center.schedule(id: weekly)?.state.lastSlot)
+        XCTAssertEqual(center.nextRun(of: try XCTUnwrap(center.schedule(id: weekly))), clock.now)
+
+        clock.now = date(19, 13)
+        await center.checkDue()
+        XCTAssertEqual(started, ["Daily"], "It waits while the first run's turn goes on")
+        busy = false
+        await center.checkDue()
+        XCTAssertEqual(started, ["Daily", "Weekly"])
+        XCTAssertEqual(center.schedule(id: weekly)?.state.runs.map(\.outcome), [.started])
+        XCTAssertEqual(center.schedule(id: weekly)?.state.lastSlot, date(19, 10))
+        busy = false
+        await center.checkDue()
+        XCTAssertEqual(started, ["Daily", "Weekly"], "Each slot runs once")
+
+        busy = true
+        clock.now = date(20, 9)
+        await center.checkDue()
+        let daily = try XCTUnwrap(center.schedules.first { $0.name == "Daily" }?.id)
+        XCTAssertEqual(center.schedule(id: daily)?.state.runs.first?.outcome, .deferred)
+        clock.now = date(21, 9, 0, 30)
+        await center.checkDue()
+        busy = false
+        await center.checkDue()
+        let runs = try XCTUnwrap(center.schedule(id: daily)?.state.runs)
+        XCTAssertEqual(runs.prefix(2).map(\.outcome), [.started, .skipped])
+        XCTAssertEqual(runs.prefix(2).map(\.slot), [date(21, 9), date(20, 9)])
+        XCTAssertEqual(runs[1].skipReason, .targetBusy)
+        XCTAssertEqual(started, ["Daily", "Weekly", "Daily"], "The stale slot does not run next to the new one")
+        XCTAssertEqual(center.schedule(id: daily)?.isEnabled, true)
+        XCTAssertNil(center.schedule(id: daily)?.state.stopReason)
+    }
+
+    func testARunThatStopsBeforeItSendsLeavesItsSlotForTheNextLaunch() async throws {
+        let clock = Clock(date(16, 20))
+        let seoul = seoul
+        let repository = InMemoryScheduledTaskRepository()
+        let center = ScheduledTaskCenter(repository: repository)
+        center.now = { clock.now }
+        center.calendar = { seoul }
+        center.create(ScheduledTask(name: "Daily", prompt: "Go.", trigger: .daily(ScheduleTime(hour: 9, minute: 0)),
+                                    destination: ScheduleDestination(harness: .openCode)))
+        clock.now = date(17, 9)
+        var replayed: [Date?] = []
+        center.start = { _, _, _ in
+            let relaunched = ScheduledTaskCenter(repository: repository)
+            relaunched.now = { clock.now }
+            relaunched.calendar = { seoul }
+            relaunched.start = { _, _, slot in replayed.append(slot); return .started(taskID: UUID()) }
+            await relaunched.checkDue()
+            return .started(taskID: UUID())
+        }
+        await center.checkDue()
+        XCTAssertEqual(replayed, [date(17, 9)], "A quit before the send leaves the slot to run after relaunch")
+        XCTAssertEqual(center.schedules[0].state.lastSlot, date(17, 9), "and the run that returned claims it")
+    }
+
+    func testAQuitWhileARunPreparesLeavesItsSlotAndStartsNothingElse() async throws {
+        let clock = Clock(date(16, 20))
+        let seoul = seoul
+        let center = ScheduledTaskCenter()
+        center.now = { clock.now }
+        center.calendar = { seoul }
+        for name in ["First", "Second"] {
+            center.create(ScheduledTask(name: name, prompt: "Go.", trigger: .daily(ScheduleTime(hour: 9, minute: 0)),
+                                        destination: ScheduleDestination(harness: .openCode)))
+        }
+        clock.now = date(17, 9)
+        var gate: CheckedContinuation<Void, Never>?
+        var started: [String] = []
+        center.start = { [unowned center] schedule, _, _ in
+            started.append(schedule.name)
+            await withCheckedContinuation { gate = $0 }
+            guard !Task.isCancelled else { return .cancelled }
+            center.claimStartingSlot(of: schedule.id)
+            return .started(taskID: UUID())
+        }
+        center.checkInterval = .seconds(60)
+        center.startLoop()
+        try await waitUntil { gate != nil }
+        center.stop()
+        gate?.resume()
+        try await waitUntil { center.startingIDs.isEmpty }
+        await Task.yield()
+        XCTAssertEqual(started, ["First"], "Nothing else starts once Yardlet is closing")
+        for schedule in center.schedules {
+            XCTAssertNil(schedule.state.lastSlot)
+            XCTAssertTrue(schedule.state.runs.isEmpty)
+            XCTAssertEqual(schedule.state.consecutiveFailures, 0)
+        }
+
+        var slots: [Date?] = []
+        center.start = { _, _, slot in slots.append(slot); return .started(taskID: UUID()) }
+        await center.checkDue()
+        XCTAssertEqual(slots, [date(17, 9), date(17, 9)], "Both slots run at the next look")
+    }
+
+    func testAWeeklyContinuationWaitsADayAtMostAndStaysOn() async throws {
+        let clock = Clock(date(18, 20))
+        let center = ScheduledTaskCenter()
+        center.now = { clock.now }
+        center.calendar = { [seoul] in seoul }
+        center.busyReason = { _ in .targetBusy }
+        center.start = { _, _, _ in XCTFail("The task stayed busy"); return .started(taskID: UUID()) }
+        center.create(ScheduledTask(name: "Weekly", prompt: "Weekly check",
+                                    trigger: .weekly(days: [.monday], time: ScheduleTime(hour: 10, minute: 0)),
+                                    destination: ScheduleDestination(mode: .continueTask, harness: .openCode,
+                                                                     targetTaskID: UUID())))
+        clock.now = date(19, 10)
+        await center.checkDue()
+        XCTAssertEqual(center.schedules[0].state.runs.first?.outcome, .deferred)
+        clock.now = date(20, 10, 0, 30)
+        XCTAssertEqual(center.nextRun(of: center.schedules[0]), date(26, 10))
+        await center.checkDue()
+        let run = try XCTUnwrap(center.schedules[0].state.runs.first)
+        XCTAssertEqual(center.schedules[0].state.runs.count, 1)
+        XCTAssertEqual(run.outcome, .skipped)
+        XCTAssertEqual(run.skipReason, .targetBusy)
+        XCTAssertEqual(run.slot, date(19, 10))
+        XCTAssertTrue(center.schedules[0].isEnabled)
+        XCTAssertNil(center.schedules[0].state.stopReason)
+        XCTAssertEqual(center.nextRun(of: center.schedules[0]), date(26, 10))
     }
 
     func testDeferredOneOffExpiresOrCanBePausedWithoutSending() async throws {
@@ -566,7 +697,6 @@ final class ScheduledTaskTests: XCTestCase {
         let project = model.projects.ensureProject(forRoot: try folder("issues"))
         model.scheduledTasks.create(dailySchedule(project: project))
 
-        // Yardlet was closed from the 14th's evening until the 17th at noon.
         clock.now = date(17, 12)
         await model.scheduledTasks.checkDue()
         await model.scheduledTasks.checkDue()
@@ -628,8 +758,6 @@ final class ScheduledTaskTests: XCTestCase {
         XCTAssertNil(chatSubmission.workspaceURL)
         XCTAssertFalse(chatSubmission.startsInNewWorktree, "A chat has no repository for a worktree")
 
-        // Codex's permission goes with its model, under the keys its task keeps them; a Codex schedule saved
-        // before it existed starts in Ask for approval, as its Default did, and so does an earlier Workspace write.
         model.runtimeSelections.select(URL(filePath: "/usr/bin/true"), for: .codex)
         let old = try JSONDecoder().decode(ScheduleDestination.self, from: Data(#"""
             {"mode":"newTask","harness":"codex","modelChoice":{"model":"gpt-6","effort":"high"},"startsInNewWorktree":false}
@@ -637,7 +765,6 @@ final class ScheduledTaskTests: XCTestCase {
         XCTAssertNil(old.modelChoice?.permissionMode)
         var codex = ScheduledTask(name: "Sweep", prompt: "Go.", trigger: .daily(ScheduleTime(hour: 2, minute: 0)),
                                   destination: old)
-        // The selection is kept as JSON, whose key order is not fixed, so it is compared as what it reads back as.
         let selection = CodexModelSelection(model: "gpt-6", reasoningEffort: "high", serviceTier: nil)
         let plain = try model.scheduledSubmission(for: codex, at: date(16, 22)).get().providerOptions
         XCTAssertEqual(Set(plain.keys), [CodexModelSelection.storageKey])
@@ -655,9 +782,6 @@ final class ScheduledTaskTests: XCTestCase {
         XCTAssertEqual(Set(earlier.keys), [CodexModelSelection.storageKey])
     }
 
-    /// A Codex run's thread starts with the schedule's permission, in the requests the App Server takes:
-    /// the thread's permission profile, approval policy and reviewer, then each turn's. Without one it starts
-    /// in Ask for approval, as every Codex task did.
     func testACodexRunsThreadStartsWithTheSchedulesPermission() async throws {
         let executable = root.appending(path: "codex")
         try Data("#!/bin/sh\nprintf 'codex-cli 0.163.0\\n'\n".utf8).write(to: executable)
@@ -715,17 +839,99 @@ final class ScheduledTaskTests: XCTestCase {
         await model.shutdown()
     }
 
-    // MARK: - Accounts
+    func testCodexNewTaskWithCreditsNeedsOneConfirmationBeforeStartingItsThread() async throws {
+        let adapter = SuggestionRecordingAdapter()
+        let store = ProviderConnectionStore()
+        store.usesFixtureSnapshots = true
+        let model = makeModel(adapter: adapter, connections: store, clock: Clock(date(16, 20)))
+        let usage = HarnessAccountBroker.codexRateLimitUsage(from: .object(["rateLimits": .object([
+            "credits": .object(["hasCredits": .bool(true)]),
+            "primary": .object(["usedPercent": .integer(100), "resetsAt": .number(Date().timeIntervalSince1970 + 3600)])
+        ])]))
+        store.publishDefaults([HarnessAccountSnapshot(id: "codex", harness: .codex, providerID: nil,
+            state: .signedIn, accountLabel: "work@example.test", detail: "", credentialOwner: "", checkedAt: Date(),
+            usage: usage, canLogin: false, canLogout: false)])
+        let home = model.composerDrafts.home
+        home.chooseChat()
+        home.harness = .codex
+        home.text = "Review this"
+        let runtime = URL(filePath: "/usr/bin/true")
+        let first = try XCTUnwrap(home.beginSubmission(runtimeURL: runtime))
+        do {
+            _ = try await model.createTask(first)
+            XCTFail("Expected a held draft")
+        } catch let limit as PlanLimit {
+            home.hold(first, at: limit)
+        }
+        XCTAssertTrue(model.store.sessions.isEmpty)
+        XCTAssertEqual(home.text, "Review this")
+        let limit = try XCTUnwrap(home.planLimit(in: store))
+        XCTAssertTrue(limit.hasCredits)
+        home.text = " \n "
+        XCTAssertNil(home.planLimit(in: store))
+        home.text = "Review this"
+        var confirmed = try XCTUnwrap(home.beginSubmission(runtimeURL: runtime))
+        confirmed.approvedLimit = limit
+        let created = try await model.createTask(confirmed)
+        let task = try XCTUnwrap(created)
+        home.complete(confirmed, succeeded: true)
+        XCTAssertTrue(home.text.isEmpty)
+        let prompts = await adapter.prompts
+        XCTAssertEqual(prompts, ["Review this"])
+        model.composerDrafts.tasks.draft(for: task.id).text = "Next"
+        XCTAssertNil(model.sendDraft(of: task))
+        await model.shutdown()
+    }
 
-    /// A run whose account is nearly spent starts on the account automatic assignment picks instead, and
-    /// its line in the run history and its task's hover card say which and why. A run whose account has
-    /// room stays on it. When every account is nearly spent the run starts on the one that frees up
-    /// first, where a refusal shows on its task as it did before.
+    func testExhaustedPlanHoldsTheDraftAndNeverGrantsTheQueueOrScheduleAnOverride() async throws {
+        let adapter = SuggestionRecordingAdapter()
+        let accounts = try claudeAccounts(shared: ["work"], separate: [])
+        let model = makeModel(adapter: adapter, connections: accounts.store, clock: Clock(date(16, 20)))
+        model.runtimeSelections.select(accounts.cli, for: .claudeCode)
+        accounts.read("work", used: 1, resetsIn: 4)
+        let schedule = ScheduledTask(name: "Nightly", prompt: "Run checks",
+            trigger: .daily(ScheduleTime(hour: 22, minute: 0)),
+            destination: ScheduleDestination(harness: .claudeCode, accountID: "work"))
+        let result = await model.startScheduledRun(schedule, trigger: .scheduled, slot: nil)
+        guard case let .failed(reason, _) = result else { return XCTFail("The run should have stopped") }
+        let reset = try XCTUnwrap(accounts.store.snapshots["work"]?.usage.first?.resetsAt)
+        XCTAssertTrue(reason.contains("100%") && reason.contains(ProviderNoticeText.resetTime(reset)), reason)
+        XCTAssertTrue(model.store.sessions.isEmpty)
+        let task = try await model.store.createSession(harness: .claudeCode, workspaceURL: try folder("held"),
+            runtimeExecutableURL: accounts.cli, title: "Check", providerSessionID: UUID().uuidString, connection: accounts["work"])
+        let draft = model.composerDrafts.tasks.draft(for: task.id)
+        draft.text = "Send this once"
+        XCTAssertNil(model.sendDraft(of: task))
+        XCTAssertEqual(draft.text, "Send this once")
+        let limit = try XCTUnwrap(model.planLimit(for: task))
+        let first = await model.deliverAutoFix("Check failures", to: task.id)
+        XCTAssertFalse(first)
+        XCTAssertEqual(model.errorBySessionID[task.id], limit.message)
+        let count = model.transcriptBySessionID[task.id]?.count
+        let repeated = await model.deliverAutoFix("Check failures", to: task.id)
+        XCTAssertFalse(repeated)
+        XCTAssertEqual(model.transcriptBySessionID[task.id]?.count, count)
+        let queued = QueuedFollowUp(draft: CodexComposerDraft("Scheduled"))
+        model.followUps.append(queued, to: task.id)
+        model.scheduleFollowUpDrain(for: task.id)
+        try await waitUntil { model.followUps.item(queued.id, in: task.id)?.state == .failed }
+        XCTAssertEqual(model.followUps.item(queued.id, in: task.id)?.failureMessage, limit.message)
+        let before = await adapter.prompts
+        XCTAssertTrue(before.isEmpty)
+        let sending = try XCTUnwrap(model.sendDraft(of: task, allowing: limit))
+        await sending.value
+        draft.text = "Another message"
+        XCTAssertNil(model.sendDraft(of: task))
+        let after = await adapter.prompts
+        XCTAssertEqual(after, ["Send this once"])
+        await model.shutdown()
+    }
+
     func testARunWhoseAccountIsNearlySpentStartsOnTheAccountAutomaticAssignmentPicks() async throws {
         let clock = Clock(date(16, 20))
         let accounts = try claudeAccounts(shared: ["work", "roomy"], separate: ["own"])
         let model = makeModel(connections: accounts.store, clock: clock)
-        accounts.read("work", used: 0.95)
+        accounts.read("work", used: 1)
         accounts.read("roomy", used: 0.1)
         accounts.read("own", used: 0)
         let modelChoice = NewTaskModelChoice(model: "claude-opus-5-5")
@@ -733,7 +939,6 @@ final class ScheduledTaskTests: XCTestCase {
             trigger: .daily(ScheduleTime(hour: 22, minute: 0)),
             destination: ScheduleDestination(harness: .claudeCode, accountID: "work", modelChoice: modelChoice)))
         let id = try XCTUnwrap(model.scheduledTasks.schedules.first?.id)
-        // Each run's task ends, so the next run is not skipped for it.
         func latestRun() async throws -> (ScheduledTaskRun, SessionRecord) {
             let run = try XCTUnwrap(model.scheduledTasks.schedule(id: id)?.state.runs.first)
             XCTAssertEqual(run.outcome, .started, run.failure ?? "")
@@ -763,7 +968,6 @@ final class ScheduledTaskTests: XCTestCase {
         XCTAssertNil(run.account)
         XCTAssertNil(model.accountAssignments.assignment(for: task.id))
 
-        // Every account is nearly spent: the one that frees up first.
         accounts.read("work", used: 0.95, resetsIn: 4)
         accounts.read("roomy", used: 0.97, resetsIn: 1)
         await model.scheduledTasks.runNow(id)
@@ -779,16 +983,11 @@ final class ScheduledTaskTests: XCTestCase {
         await model.shutdown()
     }
 
-    /// A run that continues a Claude task whose account is nearly spent first moves the task to another
-    /// account that shares its history, as Continue with another account does, keeping its conversation,
-    /// and then sends. With no such account the message goes on the task's own account, as before. While
-    /// tasks move to an account with room on their own, a task whose cache still lives stays.
     func testAContinuingRunMovesItsTaskOffANearlySpentAccountFirst() async throws {
         let adapter = SuggestionRecordingAdapter()
         let clock = Clock(date(16, 20))
         let accounts = try claudeAccounts(shared: ["work", "roomy"], separate: ["own"])
         let model = makeModel(adapter: adapter, connections: accounts.store, clock: clock)
-        // A move asks the task's CLI, the harness's runtime, whether the next account is signed in.
         model.runtimeSelections.select(accounts.cli, for: .claudeCode)
         accounts.read("work", used: 0.97)
         accounts.read("roomy", used: 0.2)
@@ -833,8 +1032,6 @@ final class ScheduledTaskTests: XCTestCase {
         prompts = await adapter.prompts
         XCTAssertEqual(prompts.count, 2)
 
-        // Moving it would write its whole conversation again on the other account; a limit that
-        // stops it moves it then.
         model.startAccountMoves()
         let (live, liveSchedule) = try await continuing("work")
         await model.scheduledTasks.runNow(liveSchedule)
@@ -843,7 +1040,6 @@ final class ScheduledTaskTests: XCTestCase {
         XCTAssertNil(run.account)
         XCTAssertEqual(model.store.sessions.first { $0.id == live.id }?.connection, accounts["work"], "Its cache lives")
 
-        // Turned off, a run moves it as before.
         model.preferences.set(false, forKey: AccountMovePreference.key)
         model.followAccountMovePreference()
         let (offLive, offSchedule) = try await continuing("work")
@@ -853,8 +1049,6 @@ final class ScheduledTaskTests: XCTestCase {
         XCTAssertEqual(model.store.sessions.first { $0.id == offLive.id }?.connection, accounts["roomy"])
         await model.shutdown()
     }
-
-    // MARK: - The center
 
     func testPausingStopsRunsAndResumingDoesNotCatchUp() async throws {
         let clock = Clock(date(16, 20))
@@ -931,8 +1125,6 @@ final class ScheduledTaskTests: XCTestCase {
         XCTAssertFalse(center.isRunning)
     }
 
-    // MARK: - Storage
-
     func testSchedulesSurviveARelaunchExactly() throws {
         let file = root.appending(path: ".yardlet/schedules.json")
         let first = ScheduledTaskCenter(repository: FileScheduledTaskRepository(fileURL: file))
@@ -962,7 +1154,6 @@ final class ScheduledTaskTests: XCTestCase {
         XCTAssertEqual(second.schedules, first.schedules)
         XCTAssertEqual(second.schedules.count, 4)
 
-        // A file this build cannot read is set aside, not lost to the next save.
         try Data("{\"version\": 2, \"schedules\": []}".utf8).write(to: file)
         let third = ScheduledTaskCenter(repository: FileScheduledTaskRepository(fileURL: file))
         XCTAssertTrue(third.schedules.isEmpty)
@@ -970,8 +1161,6 @@ final class ScheduledTaskTests: XCTestCase {
             .filter { $0.hasPrefix("schedules-unreadable-") }
         XCTAssertEqual(aside.count, 1)
     }
-
-    // MARK: - The editor and the quit confirmation
 
     func testTheEditorDraftMakesTheScheduleItShows() throws {
         let now = date(17, 2, 30)
@@ -1050,8 +1239,6 @@ final class ScheduledTaskTests: XCTestCase {
         for _ in 0..<3 { adding.removeTime(adding.timeRows[0].id) }
         XCTAssertEqual(adding.times, [ScheduleTime(hour: 1, minute: 30)], "The last time stays")
 
-        // Each time keeps its row, so a picker stays with its time: removing an earlier time leaves the other
-        // rows' ids as they were, and a new row never takes an old row's id.
         var rows = ScheduleDraft(now: now, calendar: seoul)
         rows.addTime()
         rows.addTime()
@@ -1066,7 +1253,6 @@ final class ScheduledTaskTests: XCTestCase {
         rows.setTime(ScheduleTime(hour: 8, minute: 15), of: ids[1])
         XCTAssertEqual(rows.times, [ScheduleTime(hour: 8, minute: 15), ScheduleTime(hour: 11, minute: 0)])
 
-        // A schedule holds at most 24 times; Add time stops there, and none or more is a problem to fix.
         var full = ScheduleDraft(now: now, calendar: seoul, harness: .claudeCode)
         full.prompt = "Check the queue."
         for _ in 0..<30 { full.addTime() }
@@ -1078,7 +1264,6 @@ final class ScheduledTaskTests: XCTestCase {
         full.times = []
         XCTAssertEqual(full.problem(now: now, calendar: seoul), L10n.string("Choose a time."))
 
-        // Times less than an hour apart are a problem, and Add time passes over the hours that would be.
         full.times = [ScheduleTime(hour: 9, minute: 0), ScheduleTime(hour: 9, minute: 30)]
         XCTAssertEqual(full.problem(now: now, calendar: seoul), L10n.string("Schedules run at most once an hour."))
         full.times = [ScheduleTime(hour: 0, minute: 15), ScheduleTime(hour: 23, minute: 0)]
@@ -1096,9 +1281,6 @@ final class ScheduledTaskTests: XCTestCase {
         XCTAssertFalse(QuitConfirmation(active: [running], continuing: []).message.contains(line))
     }
 
-    /// Schedule text keeps its date formatters between reads, and still reads in the Mac's time zone and locale
-    /// once either changes: an auto-updating calendar compares equal across the change, and a locale change such
-    /// as the 24-hour setting can keep the locale's identifier.
     func testScheduleTimesReadInTheTimeZoneAndLocaleOfNow() throws {
         let original = NSTimeZone.default
         defer { NSTimeZone.default = original }
@@ -1107,7 +1289,6 @@ final class ScheduledTaskTests: XCTestCase {
             calendar.timeZone = try XCTUnwrap(TimeZone(identifier: zone))
             return calendar
         }
-        // Years before `now`, so both zones use the same form.
         let date = Date(timeIntervalSince1970: 1_600_000_000)
         let now = Date(timeIntervalSince1970: 1_792_158_000)
         NSTimeZone.default = try XCTUnwrap(TimeZone(identifier: "Asia/Seoul"))
@@ -1150,9 +1331,6 @@ final class ScheduledTaskTests: XCTestCase {
 }
 
 extension ScheduledTaskTests {
-    /// Claude account folders that a fake Claude reports signed in. The `shared` ones link `projects` to
-    /// the default login's, so automatic assignment may use them and a task moves between them; the
-    /// `separate` ones keep their own. The default login reads as signed out, so it takes no run.
     fileprivate struct ClaudeAccounts {
         let store: ProviderConnectionStore
         let cli: URL
@@ -1160,7 +1338,6 @@ extension ScheduledTaskTests {
 
         subscript(_ name: String) -> ProviderConnection? { connections[name] }
 
-        /// Shows a reading of the account with a 5 hour limit used as given, resetting in `hours`.
         @MainActor func read(_ name: String, used: Double, resetsIn hours: Double = 4) {
             guard let connection = connections[name] else { return }
             let now = Date()
@@ -1209,7 +1386,6 @@ private extension Result where Failure == AppModel.ScheduleStartFailure {
     }
 }
 
-/// Records notifications, authorized.
 final class ScheduleNotificationRecorder: SystemNotificationCenter {
     private(set) var posts: [SystemNotification] = []
     func authorization() async -> SystemNotificationAuthorization { .authorized }
@@ -1218,7 +1394,6 @@ final class ScheduleNotificationRecorder: SystemNotificationCenter {
     func post(_ notification: SystemNotification) async { posts.append(notification) }
 }
 
-/// Does something while a notification is posted, as a turn that ends meanwhile, authorized.
 final class SchedulePostingNotifications: SystemNotificationCenter {
     var whilePosting: ((SystemNotification) async -> Void)?
     func authorization() async -> SystemNotificationAuthorization { .authorized }

@@ -2,13 +2,21 @@ import Foundation
 import XCTest
 @testable import NativeHarnessClient
 
-/// Mail read over IMAP arrives as raw RFC 5322 messages, in the charsets and encodings each service and
-/// mailer writes; the mailbox reads its subject, body, attachments and list snippet from them.
 final class MIMEMessageTests: XCTestCase {
-    /// A Korean webmail message: the subject in `ks_c_5601-1987` encoded words split in the middle of a
-    /// character, and an `euc-kr` quoted-printable body with a character only code page 949 has. A
-    /// subject some Korean mailers send as raw code page 949 bytes reads the same in a message whose top
-    /// level names no charset and in an IMAP envelope; raw Latin-1 still reads as Latin-1.
+    func testAttachmentAtDecodedLimitCanArriveAs64ColumnBase64() {
+        let content = Data(repeating: 0xC1, count: 3072)
+        let encoded = content.base64EncodedData(options: [.lineLength64Characters, .endLineWithCarriageReturn, .endLineWithLineFeed])
+        XCTAssertLessThanOrEqual(encoded.count, IMAPMailSession.attachmentWireLimit(encoding: "BASE64", decodedLimit: content.count))
+        let bytes = MIMETransfer.decode(Array(encoded)[...], encoding: "base64", prefixLimit: content.count + 1)
+        XCTAssertEqual(Data(bytes), content)
+    }
+
+    func testQuotedPrintableStopsAtTheDecodedPrefixIncludingInsideWhitespace() {
+        let wire = Array("=41=\r\nB    C=44".utf8)[...]
+        XCTAssertEqual(String(decoding: MIMETransfer.decode(wire, encoding: "quoted-printable"), as: UTF8.self), "AB    CD")
+        XCTAssertEqual(String(decoding: MIMETransfer.decode(wire, encoding: "quoted-printable", prefixLimit: 3), as: UTF8.self), "AB ")
+    }
+
     func testKoreanMessageReadsInCodePage949() throws {
         let message = MIMEMessage.parse(crlf("""
         Return-Path: <sales@example.co.kr>
@@ -69,7 +77,6 @@ final class MIMEMessageTests: XCTestCase {
         XCTAssertEqual(MIMEWords.decode(malformed), malformed)
     }
 
-    /// LF line endings, as some servers and saved files have them.
     func testAlternativeReadsBothBodiesWithLFLineEndings() {
         let message = MIMEMessage.parse(Data("""
         From: Example Shop <news@example.com>
@@ -120,8 +127,6 @@ final class MIMEMessageTests: XCTestCase {
         XCTAssertEqual(htmlInPlain.bodyText, "Your order shipped.", "A plain part that is HTML gives way to the HTML part")
     }
 
-    /// File names as mailers write them: RFC 2231 in UTF-8, RFC 2231 continuations in a Korean charset,
-    /// and RFC 2047 words in a quoted `name`; an inline image with a name is an attachment too.
     func testAttachmentsKeepTheirNamesAndBytes() {
         let message = MIMEMessage.parse(crlf("""
         From: Example Sales <sales@example.co.kr>
@@ -186,7 +191,6 @@ final class MIMEMessageTests: XCTestCase {
         XCTAssertEqual(attachments[3].text, "item,qty")
     }
 
-    /// A message forwarded as `message/rfc822` is one child holding the whole message, and one attachment.
     func testForwardedMessageIsOneChild() throws {
         let message = MIMEMessage.parse(crlf("""
         From: Support <support@example.com>
@@ -224,8 +228,6 @@ final class MIMEMessageTests: XCTestCase {
         XCTAssertEqual(MIMEMessage.parse(forwarded.body).header("From"), "Customer <customer@example.org>")
     }
 
-    /// The first 2048 bytes a list fetches stop anywhere: inside base64, inside a character, inside a tag
-    /// or a style block.
     func testSnippetFromPartialBodies() throws {
         let text = crlf("""
         This is a multi-part message in MIME format.
@@ -238,7 +240,6 @@ final class MIMEMessageTests: XCTestCase {
         --snippet-b
         Content-Type: text/html; charset="UTF-8"
         """)
-        // Cut 46 characters into the base64: inside the third byte group of "의".
         let base64 = try XCTUnwrap(text.range(of: Data("7JWI".utf8)))
         let cut = text[..<(base64.lowerBound + 46)]
         XCTAssertEqual(MIMESnippet.text(fromPartial: cut, transferEncoding: "7bit", charset: nil,
@@ -252,8 +253,6 @@ final class MIMEMessageTests: XCTestCase {
         XCTAssertEqual(MIMESnippet.text(fromPartial: style, transferEncoding: nil, charset: nil,
                                         contentType: "text/html", boundary: nil), "")
 
-        // A plain alternative that holds the HTML, as some notification senders' does, cut inside a
-        // conditional comment; plain text that only mentions a tag stays as it is.
         let htmlAsPlain = Data(#"<!-- notice --> <!--[if (gte mso 9)|(IE)]> <table width="600"><tr><td> <![endif]--><table><tr><td>Your package&nbsp;has shipped.</td></tr></table><!--[if mso]><table><tr><td"#.utf8)
         XCTAssertEqual(MIMESnippet.text(fromPartial: htmlAsPlain, transferEncoding: nil, charset: "utf-8",
                                         contentType: "text/plain", boundary: nil), "Your package has shipped.")

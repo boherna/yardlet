@@ -4,10 +4,9 @@ import OSLog
 import SwiftUI
 import UIKit
 import UserNotifications
+import YardletMobileCore
 import YardletRemote
 
-/// The app: the Macs this phone paired with, the one shown now, pairing, the demo, notifications and App Lock.
-/// Only one Mac's connection is open at a time, the one on screen, and only while the app is in front.
 @MainActor
 @Observable
 final class PhoneModel {
@@ -17,26 +16,24 @@ final class PhoneModel {
     private(set) var session: HostSession?
     private(set) var isPairing = false
     var pairingError: String?
-    /// A pairing link opened from outside the app (the camera, a message): asked about before it pairs.
     var linkToConfirm: RemoteSecurePairingURL?
-    /// A task a notification asked to open.
+    var suggestsAppLock = false
     var taskToOpen: String?
-    /// A task whose browser tab a notification asked to open, over its conversation (§15.18, §15.25).
     var browserToOpen: String?
     let lock = AppLock()
     let account = PhoneAccount()
-    /// A request to one of the account's Macs (§12.1) while it is under way, or why it ended.
+    let outbox: MobileOutbox
     private(set) var accountLink: AccountLink?
 
     @ObservationIgnored private let store: RemoteHostStore
     @ObservationIgnored private let keys = KeychainClientKeys()
     @ObservationIgnored private var demo: DemoMac?
-    /// The app is in front: the scene's first `active` opens the connection, so launching starts it once.
     @ObservationIgnored private var isActive = false
     @ObservationIgnored private var pushRegistration: (provider: String, token: String)?
-    /// A notification's Allow Once, waiting for App Lock and its Mac's connection; dropped once the app leaves the front.
-    @ObservationIgnored private var notificationAllow: Task<Void, Never>?
-    /// When the demo's notification shows, once scheduled; nil until the person leaves the demo with an approval waiting.
+    @ObservationIgnored private var notificationAnswer: Task<Void, Never>?
+    @ObservationIgnored private var answerHolds: Set<UUID> = []
+    @ObservationIgnored private let heldReplies: MobileHeldReplies
+    @ObservationIgnored private lazy var noticeActions = MobileNoticeActionHandler(port: self)
     @ObservationIgnored private var demoNoticeAt: Date?
 
     private var selectedHostID: String {
@@ -47,21 +44,25 @@ final class PhoneModel {
     private init() {
         let folder = URL.applicationSupportDirectory.appending(path: "remote", directoryHint: .isDirectory)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        // The list is useless without the keys, which stay on this device: keep it out of backups too.
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         var excluded = folder
         try? excluded.setResourceValues(values)
         store = RemoteHostStore(fileURL: folder.appending(path: "hosts.json"))
-        // Files read from a Mac are kept only while they are shown (§15.22).
+        outbox = MobileOutbox(store: MobileOutboxFileStore(folder: folder.appending(path: "outbox", directoryHint: .isDirectory),
+                                                           key: OutboxKey.load),
+                              link: nil)
+        heldReplies = MobileHeldReplies(store: MobileOutboxFileStore(folder: folder.appending(path: "held", directoryHint: .isDirectory),
+                                                                     key: OutboxKey.load))
         MacFileStore.clearAll()
         hosts = store.all().filter { keys.load(hostID: $0.id) != nil }
+        outbox.setLink(self)
+        outbox.keepOnly(Set(store.all().map(\.id)))
+        heldReplies.keepOnly(Set(store.all().map(\.id)))
+        lock.onUnlock = { [weak self] in self?.sendHeldReplies() }
         if let host = hosts.first(where: { $0.id == selectedHostID }) ?? hosts.first { show(host) }
         #if DEBUG
-        // Screenshots and checks without touching the screen: `-demo YES [-openTask <task ID>]` at launch, and
-        // `-openLink <pairing link>` as if another app opened it.
         if let link = UserDefaults.standard.string(forKey: "openLink"), let url = URL(string: link) { open(url) }
-        // `-turnOnAppLock YES`: the Settings switch's own path, as if turned on a moment after launch.
         if UserDefaults.standard.bool(forKey: "turnOnAppLock") {
             Task { [lock] in
                 try? await Task.sleep(for: .seconds(2))
@@ -72,7 +73,6 @@ final class PhoneModel {
             Task {
                 await startDemo()
                 taskToOpen = UserDefaults.standard.string(forKey: "openTask")
-                // `-sheet browser`: the task's browser tab over it, as a notification of a handed tab opens it.
                 if UserDefaults.standard.string(forKey: "sheet") == "browser" { browserToOpen = taskToOpen }
             }
         }
@@ -86,8 +86,6 @@ final class PhoneModel {
         return RemoteHandshakeHello(name: UIDevice.current.name, platform: "ios", appVersion: version)
     }
 
-    // MARK: - Macs
-
     func select(_ hostID: String) {
         guard hostID != session?.id, let host = hosts.first(where: { $0.id == hostID }) else { return }
         show(host)
@@ -97,10 +95,16 @@ final class PhoneModel {
         guard let key = keys.load(hostID: host.id) else { return }
         endDemo()
         session?.stop()
-        // The saved copy, with what a session learned of the Mac since the list was read.
         let session = HostSession(host: store.host(host.id) ?? host, clientKey: key, hello: Self.hello, store: store)
+        session.onReady = { [weak outbox] in outbox?.kick() }
+        session.onRevoked = { [weak self, hostID = host.id] in
+            self?.outbox.forgetMac(hostID)
+            self?.heldReplies.forgetMac(hostID)
+        }
         attach(session)
         selectedHostID = host.id
+        outbox.switchMac(host.id)
+        sendHeldReplies()
     }
 
     private func attach(_ session: HostSession) {
@@ -112,8 +116,9 @@ final class PhoneModel {
         if isActive { session.start() }
     }
 
-    /// Removes a Mac: tells it to forget this phone when it can be reached, then deletes its key and entry.
     func remove(_ hostID: String) async {
+        outbox.forgetMac(hostID)
+        heldReplies.forgetMac(hostID)
         if let session, session.id == hostID {
             if session.isConnected { _ = await session.perform(.forgetDevice) }
             session.stop()
@@ -129,15 +134,25 @@ final class PhoneModel {
         if let next = hosts.first { show(next) }
     }
 
-    // MARK: - Pairing
+    func submitMessage(macID: String, taskID: String, text: String,
+                       followUp: RemoteFollowUpMode? = nil, untilTried: Bool = false) async -> MobileOutboxSubmission {
+        let paired = hosts.contains { $0.id == macID } || session?.id == macID
+        let revoked = session?.id == macID && session?.connection == .removed
+        guard paired, !revoked else {
+            return MobileOutboxSubmission(id: nil, outcome: .refused(RemoteError(.notFound)))
+        }
+        return await outbox.submit(macID: macID, taskID: taskID, text: text, followUp: followUp, untilTried: untilTried)
+    }
 
-    /// A link from outside the app: shown for confirmation first, since anyone can send a link.
+    func queues(for session: HostSession) -> Bool {
+        outbox.macID == session.id
+    }
+
     func open(_ url: URL) {
         guard let link = RemoteSecurePairingURL.parse(url) else { return }
         linkToConfirm = link
     }
 
-    /// A link the person scanned or pasted in the app.
     func pair(_ link: RemoteSecurePairingURL) async {
         guard !isPairing else { return }
         isPairing = true
@@ -147,7 +162,6 @@ final class PhoneModel {
         let key = RemoteKeyPair.generate()
         do {
             let reply = try await RemoteHostConnection.pair(link, clientKey: key, hello: Self.hello)
-            // A Mac paired again: the old key goes, and the Mac forgets the old device when it still can (§12).
             if let previous, let session, session.id == previous.id {
                 if session.isConnected { _ = await session.perform(.forgetDevice) }
                 session.stop()
@@ -161,7 +175,7 @@ final class PhoneModel {
             store.save(host)
             hosts = store.all()
             show(host)
-            requestNotificationPermission()
+            requestNotificationPermission(thenSuggestAppLock: true)
         } catch let failure as RemoteClientSocket.Failure {
             pairingError = Self.pairingMessage(failure)
         } catch {
@@ -182,23 +196,16 @@ final class PhoneModel {
         }
     }
 
-    // MARK: - Linking through the account
-
     enum AccountLink: Equatable {
-        /// Opening a connection to the Mac.
         case asking(mac: String)
-        /// The Mac shows the request with this code and waits for someone to allow it there.
         case waiting(mac: String, code: String)
         case failed(mac: String, message: String)
     }
 
-    /// The account's Mac this phone is paired with already, if any.
     func pairedHost(_ mac: RemoteAccountClient.Mac) -> RemoteSavedHost? {
         hosts.first { $0.hostKey == mac.macKey }
     }
 
-    /// Asks one of the account's Macs to take this phone without a QR code (§12.1). The Mac, or a device already
-    /// paired with it, allows it by the code both show; then the Mac is saved and shown as pairing does. True once it is.
     func link(_ mac: RemoteAccountClient.Mac) async -> Bool {
         guard let relay = account.relayURL, let hostKey = RemoteEncoding.data(base64url: mac.macKey), hostKey.count == 32 else {
             return false
@@ -230,7 +237,7 @@ final class PhoneModel {
             hosts = store.all()
             accountLink = nil
             show(host)
-            requestNotificationPermission()
+            requestNotificationPermission(thenSuggestAppLock: true)
             return true
         } catch is CancellationError {
             accountLink = nil
@@ -272,8 +279,6 @@ final class PhoneModel {
         }
     }
 
-    // MARK: - Demo
-
     func startDemo() async {
         guard !isPairing else { return }
         isPairing = true
@@ -288,7 +293,10 @@ final class PhoneModel {
             host.update(from: reply)
             session?.stop()
             self.demo = demo
-            attach(HostSession(host: host, clientKey: key, hello: Self.hello, store: nil, isDemo: true))
+            let session = HostSession(host: host, clientKey: key, hello: Self.hello, store: nil, isDemo: true)
+            session.onReady = { [weak outbox] in outbox?.kick() }
+            attach(session)
+            outbox.switchMac(session.id)
         } catch {
             Logger(subsystem: "com.zzunkie.yardlet.remote", category: "demo")
                 .error("The demo did not start: \(String(describing: error), privacy: .public)")
@@ -297,13 +305,13 @@ final class PhoneModel {
         }
     }
 
-    /// Leaves the demo for the saved Macs, or the first screen when there are none. Its notification goes with it.
     func endDemo() {
         guard let demo else { return }
         if let demoID = session?.id {
             UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [Self.demoNotice])
             Task { await PushNotice.withdraw { host, _ in host == demoID } }
             MacFileStore.clear(hostID: demoID)
+            outbox.forgetMac(demoID)
         }
         demoNoticeAt = nil
         session?.stop()
@@ -314,14 +322,10 @@ final class PhoneModel {
 
     static let demoNotice = "demo.approval"
 
-    /// The demo's notification: a few seconds after the person leaves the app, the approval a demo task waits on
-    /// notifies as a Mac's push would, Allow Once included, so a notification can be seen without a Mac. Once per
-    /// demo, and only on this phone: the demo never registers for pushes.
     private func scheduleDemoNotice(_ demo: DemoMac, hostID: String) {
         guard demoNoticeAt == nil else { return }
         let delay: TimeInterval = 4
         demoNoticeAt = Date().addingTimeInterval(delay)
-        // Time to schedule it before iOS suspends the app.
         let background = UIApplication.shared.beginBackgroundTask(expirationHandler: nil)
         Task {
             defer { UIApplication.shared.endBackgroundTask(background) }
@@ -330,7 +334,7 @@ final class PhoneModel {
                 return
             }
             let content = UNMutableNotificationContent()
-            PushNotice.fill(content, with: event, hostID: hostID)
+            PushNotice.fill(content, with: event, hostID: hostID, answers: false)
             let center = UNUserNotificationCenter.current()
             content.badge = NSNumber(value: PushNotice.badge((await center.deliveredNotifications()).map(\.request.content) + [content]))
             let trigger = UNTimeIntervalNotificationTrigger(timeInterval: delay, repeats: false)
@@ -343,30 +347,26 @@ final class PhoneModel {
         if let host = hosts.first(where: { $0.id == selectedHostID }) ?? hosts.first { show(host) }
     }
 
-    // MARK: - App state
-
     func scenePhaseChanged(_ phase: ScenePhase) {
         switch phase {
         case .active:
             isActive = true
             lock.appCameToFront()
-            // Opens the connection closed in the background, or tries an open one again now.
             session?.reconnectNow()
+            outbox.kick()
+            sendHeldReplies()
             PushTargets.removeWaiting()
-            // Back before the demo's notification showed: it waits for the next time the person leaves.
             if let at = demoNoticeAt, Date() < at {
                 UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [Self.demoNotice])
                 demoNoticeAt = nil
             }
-            // Notifications of a Mac no longer paired, or of a demo that ended, go; the badge counts what is left.
             let known = Set(hosts.map(\.id) + [session?.id].compactMap { $0 })
             Task { await PushNotice.withdraw { host, _ in host.map { !known.contains($0) } ?? false } }
         case .background:
             isActive = false
-            notificationAllow?.cancel()
-            notificationAllow = nil
-            // The Mac pushes only to a phone it holds no connection from (§16).
-            session?.stop()
+            notificationAnswer?.cancel()
+            notificationAnswer = nil
+            if answerHolds.isEmpty { session?.stop() }
             lock.appWentAway()
             if let demo, let session, session.isDemo { scheduleDemoNotice(demo, hostID: session.id) }
         default:
@@ -374,14 +374,18 @@ final class PhoneModel {
         }
     }
 
-    // MARK: - Notifications
-
-    /// Asked once a Mac is paired, and when the demo starts (its notification is local, so it registers no push).
-    func requestNotificationPermission() {
+    func requestNotificationPermission(thenSuggestAppLock: Bool = false) {
         Task {
             let granted = (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])) ?? false
             if granted && !isDemo { UIApplication.shared.registerForRemoteNotifications() }
+            if thenSuggestAppLock { suggestAppLockOnce() }
         }
+    }
+
+    private func suggestAppLockOnce() {
+        guard !isDemo, !lock.isEnabled, lock.isAvailable, !UserDefaults.standard.bool(forKey: "appLockSuggested") else { return }
+        UserDefaults.standard.set(true, forKey: "appLockSuggested")
+        suggestsAppLock = true
     }
 
     func registeredForPush(token: Data) {
@@ -390,8 +394,6 @@ final class PhoneModel {
         session?.pushRegistration = registration
     }
 
-    /// A notification opened: its Mac shown, then its task, and the tab a browser notice is about over it. A Mac
-    /// removed since, or the demo's after it ended, opens nothing.
     func openNotification(taskID: String?, hostID: String?, browser: Bool = false) {
         if let hostID, hostID != session?.id { select(hostID) }
         guard hostID == nil || hostID == session?.id else { return }
@@ -401,23 +403,90 @@ final class PhoneModel {
         }
     }
 
-    /// A notification's Allow Once (§4.4): its Mac and task shown as a tap shows them, then, once App Lock is open and
-    /// that Mac's connection is up, the same request allowed if it still waits (`HostSession.allowOnceFromNotification`).
-    /// It waits on App Lock as long as the owner takes, and on the connection for 30 seconds; it is dropped when the
-    /// app leaves the front or another Mac is shown, and a Mac removed since allows nothing.
     func allowOnceFromNotification(taskID: String, hostID: String, requestID: String) {
+        whenUnlocked(taskID: taskID, hostID: hostID) { session, mayAnswer in
+            await session.allowOnceFromNotification(taskID: taskID, requestID: requestID, mayAnswer: mayAnswer)
+        }
+    }
+
+    func answerNotification(_ answer: NoticeAnswer) async {
+        guard isPaired(answer.macID) else { return await NoticeFollowUp.post(.done, for: answer) }
+        if appLockOn, case let .deny(requestID) = answer.kind, UIApplication.shared.applicationState != .background {
+            whenUnlocked(taskID: answer.taskID, hostID: answer.macID) { session, mayAnswer in
+                guard mayAnswer() else { return }
+                if case let .failed(error) = await session.denyFromNotification(taskID: answer.taskID,
+                                                                                requestID: requestID),
+                   error.code != .requestNotFound {
+                    session.commandError = HostSession.message(for: error, host: session.name)
+                }
+            }
+            return
+        }
+        let result = switch answer.kind {
+        case let .deny(requestID):
+            await noticeActions.deny(macID: answer.macID, taskID: answer.taskID, requestID: requestID)
+        case let .reply(text):
+            await noticeActions.reply(macID: answer.macID, taskID: answer.taskID, text: text)
+        }
+        guard !Task.isCancelled else { return }
+        if case let .unlock(words) = result {
+            guard let heldID = heldReplies.hold(macID: answer.macID, taskID: answer.taskID, text: words) else {
+                return await NoticeFollowUp.post(.refused(RemoteError(.internal)), for: answer)
+            }
+            if isActive, !lock.isLocked {
+                sendHeldReplies()
+                return await NoticeFollowUp.clear([answer.noticeID])
+            }
+            await NoticeFollowUp.post(result, for: answer, heldID: heldID)
+            if !heldReplies.contains(macID: answer.macID, id: heldID) {
+                await NoticeFollowUp.clear([NoticeFollowUp.heldNotice(heldID)])
+            }
+            sendHeldReplies()
+            return
+        }
+        await NoticeFollowUp.post(result, for: answer)
+    }
+
+    func sendHeldReplies() {
+        guard isActive, !lock.isLocked, let session, !session.isDemo, isPaired(session.id) else { return }
+        let macID = session.id
+        let taken = heldReplies.take(macID: macID)
+        guard !taken.isEmpty else { return }
+        for reply in taken { outbox.enqueue(macID: macID, taskID: reply.taskID, text: reply.text) }
+        Task { await NoticeFollowUp.clear(taken.map { NoticeFollowUp.heldNotice($0.id) }) }
+    }
+
+    func hold(_ macID: String) -> () -> Void {
+        guard let session, session.id == macID else { return {} }
+        let token = UUID()
+        answerHolds.insert(token)
+        session.reconnectNow()
+        return { [weak self] in
+            guard let self, answerHolds.remove(token) != nil else { return }
+            if answerHolds.isEmpty, !isActive { self.session?.stop() }
+        }
+    }
+
+    func endAnswerHolds() {
+        guard !answerHolds.isEmpty else { return }
+        answerHolds = []
+        if !isActive { session?.stop() }
+    }
+
+    private func whenUnlocked(taskID: String, hostID: String,
+                              _ work: @escaping @MainActor (HostSession, @escaping () -> Bool) async -> Void) {
         openNotification(taskID: taskID, hostID: hostID)
-        guard let session, session.id == hostID else { return }
-        notificationAllow?.cancel()
-        notificationAllow = Task { [weak self] in
+        guard let session, session.id == hostID, isPaired(hostID) else { return }
+        notificationAnswer?.cancel()
+        notificationAnswer = Task { [weak self] in
             let mayAnswer = { [weak self] in
                 self?.session === session && self?.isActive == true && self?.lock.isLocked == false
             }
             var deadline: ContinuousClock.Instant?
-            while !Task.isCancelled, self?.session === session {
+            while !Task.isCancelled, self?.session === session, self?.isPaired(hostID) == true {
                 if mayAnswer() {
                     if session.isConnected {
-                        await session.allowOnceFromNotification(taskID: taskID, requestID: requestID, mayAnswer: mayAnswer)
+                        await work(session, mayAnswer)
                         return
                     }
                     let end = deadline ?? .now + .seconds(30)
@@ -433,9 +502,26 @@ final class PhoneModel {
     }
 }
 
-/// Which APNs environment this build's pushes come from: a build signed for development reads pushes from the
-/// sandbox, TestFlight and App Store builds from production. A development or ad hoc build carries its provisioning
-/// profile, whose `aps-environment` says which; a build from the App Store or TestFlight carries none.
+extension PhoneModel: MobileOutboxLink {
+    func connection(to macID: String) -> MobileOutboxConnection? {
+        guard let session, session.id == macID else { return nil }
+        return session.outboxConnection
+    }
+
+    func send(_ message: MobileQueuedMessage, on connection: MobileOutboxConnection,
+              to macID: String) async -> MobileOutboxSendOutcome {
+        guard let session, session.id == macID else { return .notSent }
+        return await session.sendQueued(message, on: connection)
+    }
+}
+
+enum OutboxKey {
+    static func load() -> Data? {
+        Keychain.readOrCreate(service: "com.zzunkie.yardlet.remote.outbox-key", account: "outbox",
+                              make: MobileOutboxCodec.newKey)
+    }
+}
+
 enum PushEnvironment {
     static let provider: String = {
         guard let url = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),

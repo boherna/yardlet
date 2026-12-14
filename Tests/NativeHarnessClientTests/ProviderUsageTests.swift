@@ -86,9 +86,6 @@ final class ProviderUsageTests: XCTestCase {
         ])))
     }
 
-    /// `SubscriptionUsage` member names from the MSP v1 schema in Muse Code 1.4.0-R4161.1
-    /// (`window`, `weekly`, `tier`, `observedAtMs`; `usedPercent`, `windowDurationMins`,
-    /// `resetsAtMs`). Assembled from that schema, not recorded from a host.
     static let museUsageRead = #"{"usage":{"window":{"usedPercent":42,"windowDurationMins":300,"resetsAtMs":1790440000000},"weekly":{"usedPercent":107,"resetsAtMs":1790900000000},"tier":"muse_pro","observedAtMs":1790430000000}}"#
 
     func testMuseSubscriptionUsageFollowsTheSchemaAndFailsClosed() throws {
@@ -99,7 +96,6 @@ final class ProviderUsageTests: XCTestCase {
             durationMinutes: 300,
             resetsAt: Date(timeIntervalSince1970: 1_790_440_000)
         ))
-        // The weekly block has no length on the wire, and a percentage above 100 is kept.
         XCTAssertEqual(usage.weekly, MuseSubscriptionUsage.Window(
             usedPercent: 107,
             durationMinutes: nil,
@@ -108,7 +104,6 @@ final class ProviderUsageTests: XCTestCase {
         XCTAssertEqual(usage.tier, "muse_pro")
         XCTAssertEqual(usage.observedAt, Date(timeIntervalSince1970: 1_790_430_000))
 
-        // `usage/read` omits `usage` while the host has observed nothing.
         XCTAssertNil(MuseSubscriptionUsage(JSONValue.object([:])["usage"]))
         var object = result["usage"]?.objectValue ?? [:]
         object.removeValue(forKey: "observedAtMs")
@@ -154,8 +149,6 @@ final class ProviderUsageTests: XCTestCase {
         let store = MuseSubscriptionUsageStore()
         let broker = HarnessAccountBroker(museUsageStore: store)
 
-        // Before a session has read anything there is no usage row and no guessed quota; a runtime
-        // that cannot answer `muse usage` leaves the login unknown.
         let before = await broker.snapshot(for: descriptor, executableURL: executable)
         XCTAssertEqual(before.state, .unknown)
         XCTAssertEqual(before.usage, [])
@@ -165,16 +158,12 @@ final class ProviderUsageTests: XCTestCase {
         XCTAssertEqual(after.state, .unknown)
         XCTAssertEqual(after.usage, HarnessAccountBroker.museSubscriptionUsage(from: usage))
         XCTAssertEqual(after.checkedAt, usage.observedAt)
-        // The account tab's usage block reads the same quota rows.
         let blocks = AccountGroupProjection.usageBlocks(for: [
             AccountChoice(harness: .museCode, connection: nil, snapshot: after)
         ])
         XCTAssertEqual(blocks.map(\.metrics), [after.usage])
         XCTAssertEqual(blocks.first?.checkedAt, usage.observedAt)
 
-        // `muse usage --json` is the login's evidence: "not logged in" (as Muse 1.4.14 prints it)
-        // is signed out, and an answer is signed in with the allowance it read, newer than the
-        // session's.
         func answer(_ script: String) throws {
             try ("#!/bin/sh\n[ \"$MUSE_NO_AUTO_UPDATE\" = 1 ] || exit 8\n[ \"$1 $2\" = \"usage --json\" ] || exit 9\n" + script).write(to: executable, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
@@ -195,12 +184,8 @@ final class ProviderUsageTests: XCTestCase {
         XCTAssertEqual(signedIn.checkedAt, Date(timeIntervalSince1970: 1_790_435_000))
     }
 
-    /// Antigravity CLI 1.4.12's `agy --print /usage --output-format json`: a row per bucket, named by
-    /// its model group and its window's length, from what is left; an answer that failed, or none, is
-    /// no rows. The five-hour bucket is as an account check recorded it, which kept its ID and not its
-    /// `window`: the length comes from the ID, not from the bucket's English name.
     func testAntigravityUsageNamesEachBucketByItsGroupAndFailsClosed() throws {
-        let answer = #"{"conversation_id":"","status":"SUCCESS","response":"","num_turns":0,"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.75,"reset_time":"2026-11-02T14:06:40Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","remaining_fraction":0.5,"reset_time":"2026-11-02T14:37:17Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":1,"reset_time":"2026-11-08T18:59:05Z"}]}]}}}"#
+        let answer = #"{"conversation_id":"","status":"SUCCESS","response":"","num_turns":0,"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.75,"reset_time":"2026-11-02T14:06:40Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","remaining_fraction":0.5,"reset_time":"2026-11-02T14:37:17Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":1,"reset_time":"2026-11-08T18:59:05Z"},{"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","disabled":true,"remaining_fraction":1}]}]}}}"#
         let week = L10n.format("%.0f day limit", 7.0), fiveHours = L10n.format("%.0f hour limit", 5.0)
         XCTAssertEqual(AntigravityUsage.metrics(fromOutput: "A newer version is available.\n" + answer), [
             AccountUsageMetric(id: "antigravity:gemini-weekly", label: "Gemini · \(week)", usedFraction: 0.25,
@@ -218,6 +203,33 @@ final class ProviderUsageTests: XCTestCase {
         ])
         XCTAssertNil(AntigravityUsage.metrics(fromOutput: #"{"status":"ERROR","num_turns":0}"#))
         XCTAssertNil(AntigravityUsage.metrics(fromOutput: "not signed in"))
+        XCTAssertNil(AntigravityUsage.metrics(fromOutput: #"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","disabled":true,"remaining_fraction":1}]}]}}}"#),
+                     "Only disabled buckets are no reading")
+        XCTAssertEqual(AntigravityUsage.arguments(forVersion: "1.5.22"), ["usage", "--json"])
+        XCTAssertEqual(AntigravityUsage.arguments(forVersion: "1.6.0"), ["usage", "--json"])
+        XCTAssertEqual(AntigravityUsage.arguments(forVersion: "1.5.21"), ["--print", "/usage", "--output-format", "json"])
+        XCTAssertEqual(AntigravityUsage.arguments(forVersion: nil), ["--print", "/usage", "--output-format", "json"])
+    }
+
+    func testGrokUsageReadsPlanLimitAndFailsClosed() throws {
+        let answer = #"{"config":{"creditUsagePercent":42.5,"monthlyLimit":20000,"onDemandCap":5000,"onDemandUsed":1250,"billingPeriodStart":"2026-11-15T00:00:00Z"},"on_demand_enabled":true,"subscription_tier":"pro"}"#
+        XCTAssertEqual(GrokUsage.arguments, ["usage", "--json"])
+        XCTAssertEqual(GrokUsage.metrics(fromOutput: "Checking for updates…\n" + answer, exitCode: 0), [
+            AccountUsageMetric(id: "grok:monthly", label: L10n.string("Monthly limit"), usedFraction: 0.425,
+                               detail: L10n.format("%.0f%% used", 42.5),
+                               resetsAt: Date(timeIntervalSince1970: 1_797_292_800), evidence: .exactQuota),
+            AccountUsageMetric(id: "grok:on-demand", label: L10n.string("On-demand spending"), usedFraction: 0.25,
+                               detail: L10n.format("%.0f%% used", 25.0), resetsAt: nil, evidence: .exactQuota)
+        ])
+        XCTAssertEqual(GrokUsage.metrics(fromOutput: #"{"creditUsagePercent":130,"billingPeriodStart":1794700800000}"#,
+                                         exitCode: 0)?.first?.usedFraction, 1)
+        let pretty = "warning: update available\n{\n  \"creditUsagePercent\": null,\n  \"config\": {\n    \"creditUsagePercent\": 10,\n    \"onDemandCap\": \"Infinity\",\n    \"onDemandUsed\": 1\n  }\n}\n"
+        XCTAssertEqual(GrokUsage.metrics(fromOutput: pretty, exitCode: 0)?.map(\.id), ["grok:monthly"])
+        XCTAssertNil(GrokUsage.metrics(fromOutput: answer, exitCode: 1))
+        XCTAssertNil(GrokUsage.metrics(fromOutput: "Error: `grok usage` can't show your plan's usage here yet. Run /usage inside grok instead.", exitCode: 1))
+        XCTAssertNil(GrokUsage.metrics(fromOutput: "Usage limits are managed by your team.", exitCode: 0))
+        XCTAssertNil(GrokUsage.metrics(fromOutput: #"{"config":{"creditUsagePercent":"#, exitCode: 0))
+        XCTAssertNil(GrokUsage.metrics(fromOutput: "{}", exitCode: 0))
     }
 
     func testClaudeAndPiManifestsDeclareUsageSoTheBridgeCanRelayIt() {

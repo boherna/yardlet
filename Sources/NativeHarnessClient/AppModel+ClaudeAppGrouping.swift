@@ -1,14 +1,7 @@
 import Foundation
 
-/// Hardened fork: Claude app sessions listed as the Claude app lists them, by repository and with each scheduled
-/// task's runs folded under its latest run.
 extension AppModel {
-    // MARK: - Repository projects
 
-    /// Once: moves the tasks of each one-folder project that sits inside a Git repository (`Acme/COO`) into the
-    /// repository's project (`Acme`), made when there is none, and takes the emptied project away. Imports already
-    /// join the repository's project (`ConversationImportPlacement`); this regroups what an earlier build imported.
-    /// A project the person hid, or one inside a repository whose project is hidden, is left as it is.
     func mergeSubfolderProjectsIntoRepositoriesOnce(defaults: UserDefaults = .yardlet) async {
         let key = "Yardlet.hardened.repositoryProjectsMerged"
         guard !isVisualFixture, hasRestoredIndex, !defaults.bool(forKey: key) else { return }
@@ -35,11 +28,6 @@ extension AppModel {
         }
     }
 
-    // MARK: - Scheduled runs
-
-    /// Reads which tasks are Claude app scheduled runs from the app's session files (read only), for the Scheduled
-    /// tasks list and the task list that leaves them out, and puts any run an earlier build nested under another run
-    /// back at the top level (`ScheduledRunGrouping`). Run after imports and at launch.
     func groupScheduledRunsFromTheClaudeApp() async {
         guard !isVisualFixture, store.sessions.contains(where: { $0.harness == .claudeCode && $0.providerSessionID != nil })
         else { return }
@@ -55,7 +43,6 @@ extension AppModel {
         }.value
         let unnested = ScheduledRunGrouping.unnesting(runs: runs, sessions: store.sessions)
         if !unnested.isEmpty { try? await store.setScheduledRunParents(unnested) }
-        // The schedules with their runs, for the Scheduled tasks list.
         let schedules = ScheduledRunGrouping.schedules(runs: runs, sessions: store.sessions)
         if schedules != claudeAppSchedules { claudeAppSchedules = schedules }
     }

@@ -1,14 +1,10 @@
 import SwiftUI
 import YardletRemote
 
-/// Where the window's account and harness entries open. Accounts and harnesses are Settings
-/// sections; adding or connecting an account from a new task keeps its own sheet, which returns to
-/// the task's draft when done.
 enum ConnectionEntryRoute: Equatable {
     case settings(SettingsSection, harness: HarnessKind?)
     case accountSheet
 
-    /// The sidebar's Connections entry and the account picker's Manage accounts.
     static func accounts(harness: HarnessKind? = nil, adds: Bool = false, connects: Bool = false) -> Self {
         adds || connects ? .accountSheet : .settings(.accounts, harness: harness)
     }
@@ -16,28 +12,21 @@ enum ConnectionEntryRoute: Equatable {
     static let harnesses = Self.settings(.harnesses, harness: nil)
 }
 
-/// What Settings › Usage draws: the overview the app reads anew in the page's body, whether counting is
-/// on, and when the limits were last read.
 struct SettingsUsageContext {
     var overview: () -> TokenUsageOverview
     var isCounting: () -> Bool
     var limitsCheckedAt: () -> Date?
 }
 
-/// What the Accounts and Harnesses sections need from the app.
 struct SettingsAccountsContext {
     let runtimeSelections: RuntimeSelectionStore
     let connections: ProviderConnectionStore
-    /// The harness the Accounts list opens filtered to.
     var initialHarness: HarnessKind? = nil
-    /// Starts Settings › Harness Accounts in its Add Account step.
     var startsAddingAccount = false
     var harnessUsage: AccountHarnessScope.Usage? = nil
     var codexEnvironmentManager: CodexEnvironmentManager? = nil
     var localSessionUsage: LocalSessionUsageOverview? = nil
-    /// The tasks on a saved account, archived ones included, so removing one keeps a folder they use.
     var tasksUsingAccount: ((ProviderConnection) -> AccountTaskCount)? = nil
-    /// Moves a saved account's tasks to another folder of the same account, then removes it.
     var moveTasks: ((ProviderConnection, ProviderConnection) -> Void)? = nil
     var fixtureSnapshots: [HarnessAccountSnapshot]? = nil
     var fixtureLogin: (HarnessKind, AccountInteractiveCommand)? = nil
@@ -46,53 +35,34 @@ struct SettingsAccountsContext {
 struct SettingsCenterView: View {
     @Environment(\.dismiss) private var dismiss
     let notificationCenter: any SystemNotificationCenter
-    /// Nil where this build has no connectors; the section is then left out.
     let connectors: ConnectorCenter?
-    /// Nil where the window has no vault for agents (tests, fixtures); the section is then left out.
     let vault: VaultCenter?
-    /// Nil where the window has no account stores; Accounts and Harnesses are then left out.
     let accounts: SettingsAccountsContext?
-    /// Nil where the app has no phone remote; Remote is then left out, and so is the Yardlet account, which
-    /// also needs a Yardlet server to sign in to.
     let remote: RemoteControlService?
-    /// Nil where the app does not check harness CLIs (tests, fixtures); CLI Updates is then left out.
     let cliUpdates: CLIUpdateCenter?
-    /// Nil where the app has no Yardlet instructions (tests, fixtures); the section is then left out.
     let instructions: YardletInstructionsStore?
-    /// The routing evaluation's switch, shown with Yardlet Instructions; nil leaves it out.
     let evaluation: RoutingEvaluationStore?
-    /// Nil where the window does not count token usage (tests, fixtures); Usage is then left out.
     let usage: SettingsUsageContext?
-    /// Yardlet's lid helper; nil where the app has none (tests, fixtures), and General leaves its
-    /// switch out.
     let lidHelper: LidSleepHelper?
-    /// Yardlet as a login item; nil where this copy cannot be one, and General leaves its switch out.
     let launchAtLogin: LaunchAtLogin?
-    /// Non-nil when this sheet shows a remote Mac's Settings (§15.36).
     let remoteHost: RemoteHostModel?
+    let externalAgents: ExternalAgentBridge?
     private let initialSectionRawValue: String?
     @State private var section: SettingsSection
     @State private var focusedSection: SettingsSection?
-    /// Settings search (`SettingsSearch`): what the field at the top of the section list holds, and the result
-    /// last opened from it.
     @State private var searchText = ""
     @State private var selectedResultID: String?
     @FocusState private var isSearchFocused: Bool
-    /// The row a link or a search result landed on, scrolled to and highlighted for a moment; each visit is a new
-    /// value, so landing on the same row again scrolls and highlights it again.
     @State private var visit: SettingsVisit?
     @State private var highlightedAnchor: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var appliedInitialRemoteSection = false
     @State private var pendingRemoteConfirmation: RemoteHostSettingsProjection.Confirmation?
-    /// The section list takes the keyboard when Settings opens, as the sidebar list it replaced did.
     @FocusState private var isSectionListFocused: Bool
     @State private var notifications: SystemNotificationSettingsModel
-    /// One Account Center for both connection sections, so moving between them keeps its checks.
     @State private var accountCenter: AccountCenterModel
     @State private var hasShownConnectionSection = false
     @State private var addingAccount = false
-    /// Settings opened on adding an account.
     private let opensAddingAccount: Bool
     @State private var setupExpanded = false
     @AppStorage(YardletPreferenceKeys.appearance) private var appearanceRawValue =
@@ -101,40 +71,28 @@ struct SettingsCenterView: View {
     @State private var themeDraft: AppearanceThemeDraft
     @AppStorage(YardletPreferenceKeys.interfaceSize) private var interfaceSizeRawValue =
         YardletInterfaceSizePreference.standard.rawValue
-    /// Read by each window as it changes (`YardletWindowPreferences`).
     @AppStorage(CodeFontPreference.nameKey) private var codeFontName = ""
     @AppStorage(CodeFontPreference.sizeKey) private var codeFontSize = String(CodeFontPreference.standardSize)
-    /// The monospaced families installed, read when Appearance shows.
     @State private var codeFontFamilies: [String] = []
     @Environment(\.yardletInterfaceScale) private var interfaceScale
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage(PersonalAgentNotificationPreference.key) private var notifiesPersonalAgentMessages = true
-    /// Followed by the app's mailbox as it changes (`AppModel.followMailbox`); off by default.
     @AppStorage(MailboxPreference.key) private var showsMailbox = false
     @AppStorage(MailboxPreference.notificationsKey) private var notifiesNewMail = true
-    /// Read by each notification as it goes (`TaskNotificationKind`, `NotificationSound`).
     @AppStorage(TaskNotificationKind.turnEndedKey) private var turnCompletionNotifications =
         TurnCompletionNotifications.whenNotShown.rawValue
     @AppStorage(NotificationSound.key) private var notificationSound = NotificationSound.standard
-    /// The keys a row's tooltip names (`YardletSetting.keysHint`).
     @AppStorage(SendShortcut.preferenceKey) private var sendShortcut = SendShortcut.return
-    /// Read by the browser host client as it changes and by each memory check (`MemorySaverPreference`).
     @AppStorage(MemorySaverPreference.key) private var savesMemory = true
     @AppStorage(MemorySaverPreference.levelKey) private var memorySaverLevel = BrowserMemorySaver.Level.balanced
-    /// `RunningWorkActivity` registers or removes the lid helper as it changes.
     @AppStorage(LidClosedWorkPreference.key) private var keepsWorkingWithLidClosed = false
-    /// Not `@AppStorage`: System must remove the app's own `AppleLanguages`, not store a value.
     @State private var language = AppLanguagePreference.stored()
-    /// Quits and opens Yardlet again, for a language chosen since it opened; nil without an app (tests).
     @Environment(\.yardletRelaunch) private var relaunch
 
-    /// The sheet's size; it must fit inside the window it is shown on.
     let size: CGSize
 
     static let preferredSize = CGSize(width: 820, height: 620)
 
-    /// The preferred size, made smaller to leave a margin inside a smaller window. The window's
-    /// own minimum (760×560) still leaves a usable sheet.
     static func fittingSize(in window: CGSize, margin: CGFloat = 24) -> CGSize {
         guard window.width > 0, window.height > 0 else { return preferredSize }
         return CGSize(width: max(560, min(preferredSize.width, window.width - margin * 2)),
@@ -157,6 +115,7 @@ struct SettingsCenterView: View {
         lidHelper: LidSleepHelper? = nil,
         launchAtLogin: LaunchAtLogin? = nil,
         remoteHost: RemoteHostModel? = nil,
+        externalAgents: ExternalAgentBridge? = nil,
         themeDraft: AppearanceThemeDraft? = nil,
         shortcutEditor: ShortcutEditor? = nil
     ) {
@@ -174,6 +133,7 @@ struct SettingsCenterView: View {
         self.lidHelper = lidHelper
         self.launchAtLogin = launchAtLogin
         self.remoteHost = remoteHost
+        self.externalAgents = externalAgents
         let initialSection = destination?.section.rawValue ?? initialSection
         self.initialSectionRawValue = initialSection
         self.notificationCenter = notificationCenter
@@ -202,7 +162,6 @@ struct SettingsCenterView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: ParitySpace.s12) {
-                // The two apps' top row: the word alone, then the way out, as a window's title.
                 Text(L10n.string("Settings"))
                     .font(.parity(.control, weight: .semibold, scale: 1))
                 Spacer()
@@ -217,9 +176,6 @@ struct SettingsCenterView: View {
             Rectangle().fill(ParityTheme.separator).frame(height: 1)
 
             HStack(spacing: 0) {
-                // The two apps' settings lists: the chosen section on a light fill with its words in
-                // the text colour. A sidebar `List` drew its selection in the shell's monochrome tint, a
-                // black bar the words disappeared into (2026-10-22).
                 VStack(spacing: 0) {
                     searchField
                         .padding(.horizontal, SettingsMetrics.listInset)
@@ -230,6 +186,7 @@ struct SettingsCenterView: View {
                         sectionList
                     }
                 }
+                .disabled(accountCenter.loginController.isRunning)
                 .frame(width: Self.sidebarWidth)
                 .background(ParityTheme.sidebar)
 
@@ -245,13 +202,11 @@ struct SettingsCenterView: View {
                         }
                         .padding(SettingsMetrics.pageInset)
                     } else if section.isConnectionSection, let accounts {
-                        // These pages scroll their own lists under a fixed search and filter row.
                         VStack(alignment: .leading, spacing: 0) {
                             detailHeader.padding(.horizontal, SettingsMetrics.pageInset).padding(.top, SettingsMetrics.pageInset)
                             connectionContent(accounts)
                         }
                     } else if section.isConnectionSection, let remoteHost {
-                        // Another Mac's Accounts and Harnesses, drawn by the same content from its values (§15.37).
                         VStack(alignment: .leading, spacing: 0) {
                             detailHeader.padding(.horizontal, SettingsMetrics.pageInset).padding(.top, SettingsMetrics.pageInset)
                             if section == .harnesses {
@@ -283,7 +238,6 @@ struct SettingsCenterView: View {
                                 .padding(.bottom, SettingsMetrics.pageBottomInset)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            // The page of a section just chosen lays out first, then its row comes into view.
                             .task(id: visit) {
                                 guard let anchor = visit?.anchor else { return }
                                 try? await Task.sleep(for: .milliseconds(60))
@@ -300,8 +254,6 @@ struct SettingsCenterView: View {
         }
         .frame(width: size.width, height: size.height)
         .background(ParityTheme.canvas)
-        // Escape clears the search's words first, then leaves adding an account for the account list; a
-        // sign-in in progress keeps Settings open.
         .modalKeyboardScope(isBusy: accountCenter.loginController.isRunning, back: {
             if !searchText.isEmpty {
                 searchText = ""
@@ -313,13 +265,9 @@ struct SettingsCenterView: View {
             return true
         }, dismiss: { dismiss() })
         .modalShortcut(MacShortcut.conversationFind.binding) { isSearchFocused = true }
-        // As macOS System Settings, Settings opens ready to search; with no words the arrow keys still move
-        // between sections and Escape still closes it. Opened to add an account, the section list holds the
-        // keyboard instead, so the field does not take the keys the page answers.
         .modalInitialFocus(opensAddingAccount ? $isSectionListFocused : $isSearchFocused)
         .task { focusedSection = section }
         .task(id: visit) {
-            // The row a link landed on shows a light fill for a moment, then fades.
             guard let anchor = visit?.anchor else { return }
             try? await Task.sleep(for: .milliseconds(60))
             highlightedAnchor = anchor
@@ -335,8 +283,8 @@ struct SettingsCenterView: View {
         .onChange(of: section, initial: true) { _, value in
             focusedSection = value
             if value.isConnectionSection { hasShownConnectionSection = true }
-            // Adding an account is a step of the Accounts page; leaving the page ends it.
             if value != .accounts { addingAccount = false; setupExpanded = false }
+            if !accountCenter.loginController.isRunning { accountCenter.closeConsole() }
         }
         .onChange(of: remoteHost?.hostSettings != nil, initial: true) { _, hasSettings in
             guard hasSettings, !appliedInitialRemoteSection else { return }
@@ -367,8 +315,6 @@ struct SettingsCenterView: View {
             Text(confirmation.message)
         }
         .background {
-            // The checks start when a connection section first shows and run while the window is
-            // open, whichever section is selected.
             if let accounts {
                 Color.clear.modifier(ConnectionCenterLifecycle(
                     model: accountCenter,
@@ -395,8 +341,6 @@ struct SettingsCenterView: View {
 
     static let sidebarWidth: CGFloat = 220
 
-    /// The sections under their headings: the Yardlet account above them, as both apps put the account first; then
-    /// each heading over its sections, as the ChatGPT app's Personal, Integrations, Coding.
     private var sectionList: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 2) {
@@ -438,9 +382,6 @@ struct SettingsCenterView: View {
         }
     }
 
-    /// The field at the top of the section list, as macOS System Settings has one: words find sections, settings
-    /// and the parts of a page by their names and synonyms. With no words the arrow keys move between sections, as
-    /// in the list; with words they move between results and open each, and Escape clears them.
     private var searchField: some View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass")
@@ -485,7 +426,6 @@ struct SettingsCenterView: View {
         !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// What the words find in this window, best first, with at most a few keyboard commands after the settings.
     private var searchResults: [SettingsSearchItem] {
         let found = SettingsSearch.results(searchText, in: searchItems)
         let commands = found.filter { $0.kind == .command }.prefix(Self.commandResultLimit)
@@ -498,7 +438,6 @@ struct SettingsCenterView: View {
         selectedResultID.flatMap { id in searchResults.first { $0.id == id } }
     }
 
-    /// The results in the section list's place: each with its section's symbol, its name and, under it, its section.
     private var searchResultList: some View {
         let results = searchResults
         return ScrollViewReader { proxy in
@@ -526,8 +465,6 @@ struct SettingsCenterView: View {
         .accessibilityLabel(L10n.string("Search results"))
     }
 
-    /// Everything Settings search finds in this window (`SettingsSearch.items`): the sections it offers, the catalog's
-    /// settings it shows, the parts of its pages, and on this Mac the commands whose keys Keyboard shortcuts changes.
     private var searchItems: [SettingsSearchItem] {
         let settings: [(setting: YardletSetting, target: YardletSetting)]
         if let remoteHost {
@@ -563,10 +500,8 @@ struct SettingsCenterView: View {
         open(item.destination)
     }
 
-    /// Shows a destination: its section, the Keyboard shortcuts page searched for its command, and its row scrolled
-    /// to and highlighted.
     private func open(_ destination: SettingsDestination) {
-        guard sections.contains(destination.section) else { return }
+        guard sections.contains(destination.section), !accountCenter.loginController.isRunning else { return }
         section = destination.section
         focusedSection = destination.section
         if let query = destination.shortcutQuery { shortcutEditor.query = query }
@@ -597,14 +532,13 @@ struct SettingsCenterView: View {
             localSessionUsage: accounts.localSessionUsage,
             tasksUsingAccount: accounts.tasksUsingAccount,
             moveTasks: accounts.moveTasks,
-            // Settings stays open after an add or sign-in step; the list shows the result.
             onFinish: {}
         )
         .id(section)
     }
 
-    /// A clicked section: the list takes the keyboard, so ↑ and ↓ go on from it.
     private func choose(_ item: SettingsSection) {
+        guard !accountCenter.loginController.isRunning else { return }
         section = item
         isSectionListFocused = true
     }
@@ -614,12 +548,12 @@ struct SettingsCenterView: View {
             in: sections.map(\.rawValue),
             focusedID: focusedSection?.rawValue,
             offset: offset
-        ), let target = SettingsSection(rawValue: targetID) else { return }
+        ), let target = SettingsSection(rawValue: targetID),
+              !accountCenter.loginController.isRunning else { return }
         section = target
         focusedSection = target
     }
 
-    /// The page's name as both apps title a settings page: words only; the list beside it carries the symbol.
     private var detailHeader: some View {
         Text(section.title)
             .font(.parity(.section, scale: 1))
@@ -638,8 +572,6 @@ struct SettingsCenterView: View {
             case .yardletAccount:
                 if let remote { YardletAccountSettingsView(service: remote) }
             case .general:
-                // The rows come from the settings catalog, which the agent's settings tools list too, under
-                // their headings.
                 let rows = catalogRows(in: .general)
                 VStack(alignment: .leading, spacing: SettingsMetrics.groupSpacing) {
                     ForEach(GeneralSettingsGroup.allCases, id: \.self) { group in
@@ -657,15 +589,18 @@ struct SettingsCenterView: View {
                 .disabled(!isRemoteWritable)
             case .browser:
                 let rows = catalogRows(in: .browser)
-                SettingsGroup {
-                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, setting in
-                        if index > 0 { Divider() }
-                        generalRow(setting)
+                VStack(alignment: .leading, spacing: SettingsMetrics.groupSpacing) {
+                    SettingsGroup {
+                        ForEach(Array(rows.enumerated()), id: \.element.id) { index, setting in
+                            if index > 0 { Divider() }
+                            generalRow(setting)
+                        }
                     }
+                    .disabled(!isRemoteWritable)
+                    if remoteHost == nil, MacBrowserHost.isAvailable { BrowserProfilesSettings() }
                 }
-                .disabled(!isRemoteWritable)
             case .keyboardShortcuts:
-                EmptyView() // Owns its search field above the scrolling list.
+                EmptyView()
             case .appearance:
                 appearanceDetail
             case .notifications:
@@ -686,7 +621,10 @@ struct SettingsCenterView: View {
                 }
             case .connectors:
                 if let connectors {
-                    ConnectorSettingsView(center: connectors)
+                    VStack(alignment: .leading, spacing: SettingsMetrics.groupSpacing) {
+                        ConnectorSettingsView(center: connectors)
+                        if let externalAgents { ExternalAgentBridgeSettings(bridge: externalAgents) }
+                    }
                 } else if let remoteHost {
                     remoteHost.connectorsSettingsSectionView()
                 }
@@ -712,7 +650,6 @@ struct SettingsCenterView: View {
                     let rows = remoteHost != nil
                         ? RemoteHostSettingsProjection.usageRows(remoteHost?.hostSettings)
                         : YardletSettingCatalog.rows(in: .usage, context: settingsContext)
-                    // The page's counts, then its switch as the settings catalog draws it.
                     TokenUsagePage(
                         overview: usage.overview, isCounting: usage.isCounting, limitsCheckedAt: usage.limitsCheckedAt,
                         switchRow: AnyView(VStack(spacing: 0) {
@@ -728,14 +665,12 @@ struct SettingsCenterView: View {
         }
     }
 
-    /// A section's rows from the settings catalog: this Mac's, or the ones another Mac sent values for.
     private func catalogRows(in section: SettingsSection) -> [YardletSetting] {
         remoteHost != nil
             ? RemoteHostSettingsProjection.rows(in: section, remoteHost?.hostSettings)
             : YardletSettingCatalog.rows(in: section, context: settingsContext)
     }
 
-    /// What the settings catalog reads its rows' presence from: the objects this window has.
     private var settingsContext: YardletSettingsContext {
         YardletSettingsContext(
             vault: vault, remote: remote, cliUpdates: cliUpdates, instructions: instructions, evaluation: evaluation,
@@ -758,7 +693,6 @@ struct SettingsCenterView: View {
 
     @ViewBuilder
     private func preferenceRow(_ setting: YardletSetting) -> some View {
-        // A tooltip that names the composer's keys names this Mac's, which its composers follow.
         let hint = setting.hint(keys: sendShortcut)
         if let remoteHost {
             SettingsPreferenceRow(
@@ -772,9 +706,6 @@ struct SettingsCenterView: View {
         }
     }
 
-    /// One General or Browser row: the catalog's row for a setting in Yardlet's defaults, or the row of a setting
-    /// kept elsewhere. The Codex app's General rows (`settings.ide.language`, `settings.general.macMenuBar`) come
-    /// first and in its order.
     @ViewBuilder
     private func generalRow(_ setting: YardletSetting) -> some View {
         switch setting.id {
@@ -812,8 +743,6 @@ struct SettingsCenterView: View {
     private func languageRow(_ setting: YardletSetting) -> some View {
         SettingsRow(setting: setting) {
             HStack(spacing: ParitySpace.s8) {
-                // As System Settings offers for an app whose language it changed: the language applies as
-                // Yardlet opens, so the row offers the relaunch rather than leaving the person to find Quit.
                 if let relaunch, language.changesShownLanguage() {
                     Button(L10n.string("Relaunch")) {
                         dismiss()
@@ -836,7 +765,6 @@ struct SettingsCenterView: View {
         }
     }
 
-    /// Theme, interface size and the code font as rows of one group, each control at the row's end.
     private var appearanceDetail: some View {
         VStack(alignment: .leading, spacing: SettingsMetrics.groupSpacing) {
             SettingsGroup {
@@ -863,8 +791,6 @@ struct SettingsCenterView: View {
         }
     }
 
-    /// The code font and its size as one pair, as the Claude app's and the Codex app's Appearance offer them: the
-    /// system's monospaced face or one installed, and a size, with a few lines drawn in them.
     private var codeFontDetail: some View {
         let setting = YardletSetting.codeFontSize
         let codeFont = YardletCodeFont(name: codeFontFamilies.contains(codeFontName) ? codeFontName : "",
@@ -925,7 +851,6 @@ struct SettingsCenterView: View {
         )
     }
 
-    /// "Memory saver", and while it is on Chrome's levels under it, each with its line, as Chrome's Memory page has them.
     private func memorySaverRow(_ setting: YardletSetting) -> some View {
         let isOn = savesMemoryBinding.wrappedValue
         return VStack(alignment: .leading, spacing: 0) {
@@ -956,8 +881,6 @@ struct SettingsCenterView: View {
         }
     }
 
-    /// "Keep tasks working with the lid closed", with one line while it is on and macOS has not let
-    /// the helper run yet.
     private func lidClosedWorkRow(_ helper: LidSleepHelper, setting: YardletSetting) -> some View {
         let note: String? = switch (helper.hasLoadedStatus, keepsWorkingWithLidClosed, helper.status) {
         case (true, true, .needsApproval): L10n.string("Allow Yardlet in the background in System Settings")
@@ -978,7 +901,6 @@ struct SettingsCenterView: View {
         }
     }
 
-    /// "Launch at login", with one line and System Settings while macOS keeps Yardlet's login item turned off.
     private func launchAtLoginRow(_ item: LaunchAtLogin, setting: YardletSetting) -> some View {
         SettingsRow(title: setting.title,
                     detail: item.status == .needsApproval ? L10n.string("Allow Yardlet in Login Items in System Settings") : nil,
@@ -992,7 +914,6 @@ struct SettingsCenterView: View {
                 .toggleStyle(.paritySwitch)
                 .controlSize(.small)
         }
-        // The person may have changed it in System Settings since.
         .onAppear { item.refresh() }
     }
 
@@ -1016,8 +937,6 @@ struct SettingsCenterView: View {
         }
     }
 
-    /// macOS's permission for Yardlet's notifications, then the Codex app's four in its order (when a finished turn
-    /// notifies, approvals, questions, the sound) and Yardlet's own, in one group as General's rows are.
     private var notificationDetail: some View {
         SettingsGroup {
             SettingsRow(title: L10n.string("macOS notifications"),
@@ -1084,7 +1003,6 @@ struct SettingsCenterView: View {
         }
     }
 
-    /// A notification setting with its choices in a menu.
     private func notificationMenuRow(_ setting: YardletSetting, selection: Binding<String>) -> some View {
         SettingsRow(setting: setting) {
             Picker(setting.title, selection: selection) {
@@ -1099,7 +1017,6 @@ struct SettingsCenterView: View {
         }
     }
 
-    /// A notification setting's switch, on the key the notifications read.
     private func notificationSwitchRow(_ setting: YardletSetting) -> some View {
         SettingsRow(setting: setting) {
             if case let .flag(key, defaultValue) = setting.storage {
@@ -1109,8 +1026,6 @@ struct SettingsCenterView: View {
     }
 }
 
-/// One section in Settings' list: its symbol and name, filled when chosen and lighter on hover, as
-/// the sidebar's rows are.
 private struct SettingsSectionRow: View {
     let item: SettingsSection
     let isSelected: Bool
@@ -1145,8 +1060,6 @@ private struct SettingsSectionRow: View {
     }
 }
 
-/// One Settings search result in the section list's place: its section's symbol, its name in up to two lines, and
-/// its section under it, filled when it is the one shown, as a section row is.
 private struct SettingsSearchResultRow: View {
     let item: SettingsSearchItem
     let isSelected: Bool
@@ -1194,8 +1107,6 @@ private struct SettingsSearchResultRow: View {
     }
 }
 
-/// The Yardlet account above the section list's headings, as macOS System Settings puts the Apple Account at
-/// the top of its list: a person symbol, the section's name and the account or that nobody is signed in.
 private struct SettingsAccountSectionRow: View {
     let summary: String
     let isSelected: Bool
@@ -1238,8 +1149,6 @@ private struct SettingsAccountSectionRow: View {
     }
 }
 
-/// General's switch for hiding keys and tokens from agents (`VaultCenter.hidesCredentials`), which follows the vault as
-/// it changes; turning it off asks Touch ID or the login password.
 private struct CredentialHidingRow: View {
     @ObservedObject var vault: VaultCenter
     let setting: YardletSetting
@@ -1273,11 +1182,6 @@ private struct CredentialHidingContentRow: View {
     }
 }
 
-/// The sizes every settings page shares, as both apps set theirs, on the design tokens at the standard size (Settings
-/// keeps its size under View › Zoom): a 13 pt title, a 12 pt line under it in the secondary colour, 12 pt above and
-/// below, 16 pt inside a group's sides; a group's heading 8 pt over it and 24 pt between a page's groups, so a heading
-/// reads with the rows under it; the page's 18 pt heading 16 pt over its content, inside a 20 pt margin, with 40 pt
-/// under a scrolling page's end.
 enum SettingsMetrics {
     static let titleFont = Font.parity(.control, weight: .medium, scale: 1)
     static let detailFont = Font.parity(.caption, scale: 1)
@@ -1288,15 +1192,11 @@ enum SettingsMetrics {
     static let groupSpacing = ParitySpace.s24
     static let headerSpacing = ParitySpace.s16
     static let pageInset = ParitySpace.s20
-    /// Added under a scrolling page's last group, so scrolled to its end the group stands clear of the window's
-    /// edge rather than running into it.
     static let pageBottomInset = ParitySpace.s20
-    /// The section list's margin, and the inset of its rows' words.
     static let listInset = ParitySpace.s12
     static let listRowInset = ParitySpace.s8
 }
 
-/// A settings row's words: the setting's title, with its line under it where it has one.
 struct SettingsRowText: View {
     let setting: YardletSetting
 
@@ -1305,7 +1205,6 @@ struct SettingsRowText: View {
     }
 }
 
-/// A title and the lines under it, in the row's sizes.
 struct SettingsRowWords: View {
     let title: String
     var detail: String?
@@ -1324,13 +1223,10 @@ struct SettingsRowWords: View {
     }
 }
 
-/// One settings row as both apps draw it: the words on the left and the control at the trailing edge, with no
-/// symbol of its own (the section list carries the symbols).
 struct SettingsRow<Control: View>: View {
     let title: String
     var detail: String?
     var notes: [String] = []
-    /// Where a link into Settings lands on this row (`SettingsDestination.anchor`): the setting's id for a setting.
     var anchor: String?
     @ViewBuilder let control: () -> Control
 
@@ -1363,14 +1259,12 @@ private struct SettingsHighlightKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
-    /// The row a link into Settings just landed on, which shows a light fill for a moment.
     var settingsHighlight: String? {
         get { self[SettingsHighlightKey.self] }
         set { self[SettingsHighlightKey.self] = newValue }
     }
 }
 
-/// A visit to a row from a link or a search result; each is new, so landing on the same row again scrolls again.
 struct SettingsVisit: Equatable {
     let anchor: String
     let id = UUID()
@@ -1379,8 +1273,6 @@ struct SettingsVisit: Equatable {
 }
 
 extension View {
-    /// Marks where a link into Settings can land (`SettingsDestination.anchor`): the page scrolls it into view and
-    /// gives it a light accent fill for a moment. Nil marks nothing.
     @ViewBuilder func settingsAnchor(_ anchor: String?) -> some View {
         if let anchor { modifier(SettingsAnchorModifier(anchor: anchor)) } else { self }
     }
@@ -1402,7 +1294,6 @@ private struct SettingsAnchorModifier: ViewModifier {
     }
 }
 
-/// Rows in one rounded group with dividers between them, under an optional heading, as General's groups are.
 struct SettingsGroup<Content: View>: View {
     var title: String?
     @ViewBuilder let content: () -> Content
@@ -1427,14 +1318,11 @@ struct SettingsGroup<Content: View>: View {
     }
 }
 
-/// A General row for a setting kept in Yardlet's defaults: its words, and a switch, or segments for a choice, on
-/// the key the rest of the app reads, so a change the agent's settings tools make shows here.
 private struct SettingsPreferenceRow: View {
     let setting: YardletSetting
     let hint: String?
     var remoteValue: String? = nil
     var onSelectRemote: ((String) -> Void)? = nil
-    /// What a switch the app keeps reads and changes its value through.
     var context = YardletSettingsContext()
 
     var body: some View {
@@ -1487,8 +1375,6 @@ private struct SettingsPreferenceRow: View {
     }
 }
 
-/// A switch kept by the app rather than in Yardlet's defaults alone, changed through the setting's own call (the
-/// one the agent's settings tool makes). A change it could not make leaves the switch as it was, with the reason.
 private struct AppSettingSwitch: View {
     let setting: YardletSetting
     let context: YardletSettingsContext
@@ -1507,7 +1393,6 @@ private struct AppSettingSwitch: View {
             .toggleStyle(.paritySwitch)
             .controlSize(.small)
             .help(failure ?? "")
-            // Changed elsewhere: the agent's settings tool, or another device's Settings.
             .onReceive(NotificationCenter.default.publisher(for: AntigravityLiveSteer.didChangeNotification)) { _ in
                 isOn = setting.value(in: context) == YardletSetting.on
             }
@@ -1522,7 +1407,6 @@ private struct AppSettingSwitch: View {
     }
 }
 
-/// A control's tooltip and accessibility hint, where its setting has one.
 private struct SettingsHint: ViewModifier {
     let hint: String?
 
@@ -1577,14 +1461,11 @@ private struct PreferenceSegments: View {
 }
 
 private extension View {
-    /// Segments for up to three choices; a menu for more, as each segment is as wide as the longest one.
     @ViewBuilder func settingsChoiceStyle(count: Int) -> some View {
         if count > 3 { pickerStyle(.menu) } else { pickerStyle(.segmented) }
     }
 }
 
-/// Plays a sound chosen in Settings › Notifications once, as the Codex app plays a sound picked from its list. The
-/// standard notification sound and none have nothing to play here.
 @MainActor
 enum NotificationSoundPreview {
     private static var playing: NSSound?

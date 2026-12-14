@@ -3,10 +3,6 @@ import SwiftUI
 import XCTest
 @testable import NativeHarnessClient
 
-/// Where a chat goes: a task started or imported in a folder the person did not add as a project
-/// gets no project, a new chat gets a folder of its own under
-/// `~/Documents/Yardlet/<yyyy-MM-dd>/new-chat`, and a folder the person added as a project stays one.
-/// Every folder here is in a temporary home.
 @MainActor
 final class ChatPlacementTests: XCTestCase {
     private var root: URL!
@@ -19,8 +15,6 @@ final class ChatPlacementTests: XCTestCase {
 
     override func tearDownWithError() throws { try? FileManager.default.removeItem(at: root) }
 
-    // MARK: - New chat folders
-
     func testANewChatsFolderIsNamedForTheDayAndNeverReusesOne() throws {
         let chats = ChatWorkspaces.yardletRoot(home: home)
         let day = try XCTUnwrap(Calendar(identifier: .gregorian).date(from: DateComponents(
@@ -32,7 +26,6 @@ final class ChatPlacementTests: XCTestCase {
                        chats.appending(path: "2026-10-12/new-chat").path(percentEncoded: false))
         let second = try ChatWorkspaces.makeFolder(in: chats, on: day)
         XCTAssertEqual(second.lastPathComponent, "new-chat-2")
-        // A folder someone else made with the next name is skipped, not reused.
         try FileManager.default.createDirectory(at: chats.appending(path: "2026-10-12/new-chat-3"),
                                                 withIntermediateDirectories: false)
         try Data("kept".utf8).write(to: chats.appending(path: "2026-10-12/new-chat-3/notes.txt"))
@@ -44,8 +37,6 @@ final class ChatPlacementTests: XCTestCase {
                        chats.appending(path: "2026-10-13/new-chat").path(percentEncoded: false))
         XCTAssertTrue(ChatWorkspaces.isChat(first, home: home))
     }
-
-    // MARK: - The new-task draft
 
     func testTheDraftStartsAChatWithoutAFolder() throws {
         let project = URL(filePath: "/tmp/chat-placement-project")
@@ -59,7 +50,6 @@ final class ChatPlacementTests: XCTestCase {
         XCTAssertNil(draft.projectID)
         XCTAssertTrue(draft.canCreate(runtimeURL: URL(filePath: "/usr/bin/true")))
 
-        // The choice survives navigation and a relaunch, as the chosen folder does.
         draft.prepare(defaultWorkspaceURL: project, availableHarnesses: [.claudeCode])
         XCTAssertTrue(draft.startsChat)
         let restored = NewTaskDraft()
@@ -79,12 +69,10 @@ final class ChatPlacementTests: XCTestCase {
         XCTAssertEqual(draft.text, "", "A started chat clears the draft")
         XCTAssertTrue(draft.startsChat, "The next task starts as a chat again")
 
-        // Choosing a project or a folder is choosing not to start a chat.
         draft.workspaceURL = project
         XCTAssertFalse(draft.startsChat)
         XCTAssertFalse(NewTaskDraft().startsChat)
 
-        // With no project chosen the home starts a chat: the project removed, or none to start in.
         draft.workspaceURL = nil
         XCTAssertTrue(draft.startsChat)
         let empty = NewTaskDraft()
@@ -93,8 +81,6 @@ final class ChatPlacementTests: XCTestCase {
         XCTAssertTrue(empty.startsChat)
         XCTAssertNil(try XCTUnwrap(empty.beginSubmission(runtimeURL: URL(filePath: "/usr/bin/true"))).workspaceURL)
     }
-
-    // MARK: - App model
 
     func testANewChatGetsItsOwnFolderAndNoProject() async throws {
         let fixture = try makeModel()
@@ -120,7 +106,6 @@ final class ChatPlacementTests: XCTestCase {
         let started = await fixture.adapter.createdWorkspaces
         XCTAssertEqual(started.map { $0.path(percentEncoded: false) }, [created.workspaceURL.path(percentEncoded: false)])
 
-        // The next chat gets the next folder.
         draft.complete(submission, succeeded: true)
         draft.text = "Another question"
         let next = try XCTUnwrap(draft.beginSubmission(runtimeURL: fixture.cli))
@@ -139,7 +124,8 @@ final class ChatPlacementTests: XCTestCase {
         for folder in [codexChat, explicit, plain] {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         }
-        XCTAssertNil(model.projectForNewTask(workspaceURL: codexChat, projectID: nil))
+        let forNewTask = await model.projectForNewTask(workspaceURL: codexChat, projectID: nil)
+        XCTAssertNil(forNewTask)
         let added = model.projects.ensureProject(forRoot: explicit, name: "Notes")
 
         let chatResult = await model.createSession(
@@ -158,8 +144,6 @@ final class ChatPlacementTests: XCTestCase {
         XCTAssertEqual(model.projects.projects.map(\.name), ["Notes"])
         XCTAssertEqual(Set(model.projects.chats(sessions: model.store.sessions).map(\.id)), [chat.id, ordinary.id])
 
-        // A project the person hid stays hidden with its tasks; a new task in its folder is a chat,
-        // kept in Chats, and shows it nowhere.
         model.projects.hide(added.id)
         let besideHiddenResult = await model.createSession(
             harness: .claudeCode, workspaceURL: explicit, runtimeExecutableURL: fixture.cli, title: "After hiding")
@@ -171,19 +155,17 @@ final class ChatPlacementTests: XCTestCase {
                        [chat.id, ordinary.id, besideHidden.id])
         XCTAssertFalse(model.projects.visibleGroups(sessions: model.store.sessions).flatMap(\.sessions)
             .contains { $0.id == inProject.id }, "Its earlier task stays hidden with it")
-        // Named by its ID, as a child of its task or a schedule names it, it stays hidden all the same.
-        XCTAssertNil(model.projectForNewTask(workspaceURL: explicit, projectID: added.id))
+        let forChosenProject = await model.projectForNewTask(workspaceURL: explicit, projectID: added.id)
+        XCTAssertNil(forChosenProject)
         let namedResult = await model.createSession(
             harness: .claudeCode, workspaceURL: explicit, runtimeExecutableURL: fixture.cli, title: "Named",
             projectID: added.id)
         let named = try XCTUnwrap(namedResult)
         XCTAssertNil(named.projectID)
         XCTAssertTrue(named.isMovedToChats)
-        // And by its folder, as `create_task` names one.
         let caller = try XCTUnwrap(model.sessionToolCaller(chat.id))
         XCTAssertNil(try model.sessionToolPlace(explicit.path(percentEncoded: false), caller: caller).get().project)
 
-        // So does a conversation imported or followed from another app in its folder.
         let conversation = ImportableConversation(
             harness: .claudeCode, providerSessionID: "55555555-2222-4333-8444-666666666666", title: "From the app",
             workspaceURL: explicit, updatedAt: Date(), isOpenElsewhere: false)
@@ -218,14 +200,12 @@ final class ChatPlacementTests: XCTestCase {
         }
         let model = fixture.model
 
-        // Picking a folder in the draft without starting a task must not create a project yet.
         let draft = NewTaskDraft()
         draft.prepare(defaultWorkspaceURL: nil, availableHarnesses: [.claudeCode])
         draft.workspaceURL = realFolder
         draft.projectID = nil
         XCTAssertTrue(model.projects.projects.isEmpty, "Merely selecting a folder in the draft registers nothing")
 
-        // Starting the task registers the real folder as a project.
         draft.text = "Inspect the repo"
         let firstSubmission = try XCTUnwrap(draft.beginSubmission(runtimeURL: fixture.cli))
         let firstResult = try await model.createTask(firstSubmission)
@@ -235,7 +215,6 @@ final class ChatPlacementTests: XCTestCase {
         XCTAssertEqual(model.projects.projects.count, 1)
         draft.complete(firstSubmission, succeeded: true)
 
-        // Starting again in the same folder reuses the existing shown project.
         draft.text = "Follow up"
         let secondSubmission = try XCTUnwrap(draft.beginSubmission(runtimeURL: fixture.cli))
         let secondResult = try await model.createTask(secondSubmission)
@@ -244,7 +223,6 @@ final class ChatPlacementTests: XCTestCase {
         XCTAssertEqual(model.projects.projects.count, 1)
         draft.complete(secondSubmission, succeeded: true)
 
-        // Choosing a linked git worktree registers the main repository root, not the worktree.
         draft.workspaceURL = worktree
         draft.projectID = nil
         draft.text = "Work in a worktree"
@@ -257,7 +235,6 @@ final class ChatPlacementTests: XCTestCase {
         XCTAssertNil(model.projects.project(containingRoot: worktree), "No duplicate project for the worktree")
         draft.complete(wtSubmission, succeeded: true)
 
-        // Choosing a chat folder never creates a project and lands in Chats.
         draft.workspaceURL = codexChat
         draft.projectID = nil
         draft.text = "Scratch question"
@@ -269,7 +246,6 @@ final class ChatPlacementTests: XCTestCase {
         XCTAssertTrue(model.projects.chats(sessions: model.store.sessions).contains { $0.id == chatTask.id })
         draft.complete(chatSubmission, succeeded: true)
 
-        // Choosing a hidden project's folder (or its worktree) keeps it hidden and puts the task in Chats.
         let hidden = model.projects.ensureProject(forRoot: hiddenRepo, name: "Hidden")
         model.projects.hide(hidden.id)
         let projectCount = model.projects.projects.count
@@ -288,8 +264,6 @@ final class ChatPlacementTests: XCTestCase {
             draft.complete(submission, succeeded: true)
         }
 
-        // Single-conversation import from a linked worktree without a pre-filled origin resolves
-        // to the main repository root (reusing its project, or staying in Chats when hidden).
         let wtImport = ImportableConversation(
             harness: .claudeCode, providerSessionID: "66666666-2222-4333-8444-777777777777", title: "WT import",
             workspaceURL: worktree, updatedAt: Date(), isOpenElsewhere: false)
@@ -331,14 +305,11 @@ final class ChatPlacementTests: XCTestCase {
         XCTAssertTrue(imported.additionalRoots.isEmpty)
         XCTAssertTrue(model.projects.projects.isEmpty, "Importing a chat makes no project")
         XCTAssertEqual(model.projects.chats(sessions: model.store.sessions).map(\.id), [imported.id])
-        // Importing starts no runtime; the chat resumes when the person first sends.
         let resumed = await fixture.adapter.resumed
         XCTAssertEqual(resumed, [])
         XCTAssertEqual(imported.providerSessionID, conversation.providerSessionID)
     }
 
-    /// The new-task screen offers a chat as a destination in its folder control, not as a button
-    /// of its own; chosen, the control names it and the screen asks for no folder.
     func testTheNewTaskScreenOffersAChatAsItsDestination() throws {
         let suite = testDefaultsSuite("ChatPlacement")
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -367,13 +338,41 @@ final class ChatPlacementTests: XCTestCase {
             if appearance == .light { lightElements = host.accessibilityElements() }
             host.close()
         }
-        // The menu button's value is the destination; AppKit names the button itself.
         XCTAssertTrue(lightElements.contains { $0.role == "AXMenuButton" && $0.value == L10n.string("Chat (no project)") },
                       "\(lightElements)")
         XCTAssertFalse(lightElements.contains { $0.label == L10n.string("Where to run") }, "No worktree for a chat")
     }
 
-    // MARK: - Helpers
+    func testCreatingATaskResolvesItsGitOriginOffTheMainThread() async throws {
+        let gate = OriginGate()
+        defer { gate.open() }
+        let repository = root.appending(path: "repository", directoryHint: .isDirectory)
+        let worktree = root.appending(path: "worktrees/fix", directoryHint: .isDirectory)
+        for folder in [repository, worktree] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        let repositoryPath = (repository.path(percentEncoded: false) as NSString).standardizingPath
+        let worktreePath = worktree.path(percentEncoded: false)
+        let fixture = try makeModel { url in
+            gate.pass()
+            guard url.path(percentEncoded: false) == worktreePath else { return .none }
+            return WorkspaceGitOrigin(originWorkspacePath: repositoryPath, worktreeName: "fix", branch: "fix")
+        }
+        let project = fixture.model.projects.ensureProject(forRoot: repository, name: "Repository")
+        let creation = Task {
+            await fixture.model.createSession(harness: .claudeCode, workspaceURL: worktree,
+                                              runtimeExecutableURL: fixture.cli, title: "Fix")
+        }
+        try await waitUntil(message: "The main actor keeps running while the Git origin is read") { gate.calls > 0 }
+        gate.open()
+        let result = await creation.value
+        let created = try XCTUnwrap(result)
+        XCTAssertFalse(gate.calledOnMainThread)
+        XCTAssertEqual(created.projectID, project.id)
+        XCTAssertEqual(created.originWorkspacePath, repositoryPath)
+        XCTAssertEqual(created.worktreeName, "fix")
+        XCTAssertEqual(created.branch, "fix")
+    }
 
     private struct Fixture {
         let model: AppModel
@@ -382,7 +381,7 @@ final class ChatPlacementTests: XCTestCase {
     }
 
     private func makeModel(
-        workspaceOrigin: @escaping (URL) -> WorkspaceGitOrigin = { GitWorktreeOriginResolver.resolve(workspaceURL: $0) }
+        workspaceOrigin: @escaping @Sendable (URL) -> WorkspaceGitOrigin = { GitWorktreeOriginResolver.resolve(workspaceURL: $0) }
     ) throws -> Fixture {
         let cli = root.appending(path: "claude")
         try Data("#!/bin/sh\n".utf8).write(to: cli)
@@ -397,7 +396,6 @@ final class ChatPlacementTests: XCTestCase {
         return Fixture(model: model, adapter: adapter, cli: cli)
     }
 
-    /// A Claude adapter that records the sessions it starts and resumes, and sends nothing.
     private actor ChatRecorder: HarnessAdapter {
         nonisolated let kind = HarnessKind.claudeCode
         private(set) var createdWorkspaces: [URL] = []
@@ -426,4 +424,27 @@ final class ChatPlacementTests: XCTestCase {
         }
         func close(_ session: HarnessSessionHandle) async {}
     }
+}
+
+private final class OriginGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private let opened = DispatchSemaphore(value: 0)
+    private var callCount = 0
+    private var sawMainThread = false
+
+    var calls: Int { lock.withLock { callCount } }
+    var calledOnMainThread: Bool { lock.withLock { sawMainThread } }
+
+    func pass() {
+        let onMain = Thread.isMainThread
+        lock.withLock {
+            callCount += 1
+            sawMainThread = sawMainThread || onMain
+        }
+        guard !onMain else { return }
+        opened.wait()
+        opened.signal()
+    }
+
+    func open() { opened.signal() }
 }

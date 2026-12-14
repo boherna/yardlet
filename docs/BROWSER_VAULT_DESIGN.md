@@ -161,11 +161,17 @@ new snapshot and call again; the steps below run on the next call. With "Shared 
    origin, or a frame around it, changed while the person was asked.
 2. **Step check:** the step from section 6.1, the vault's lock state, and Touch ID if needed. A fill on a page where
    the agent ran its own scripts asks the person whatever the step (section 5.3).
-3. **Field kind check:** a password goes only into `input[type=password]`, and so does each of a sign-in's other secrets
-   (section 17), into the one of the same `id`, `name` or label. A username goes only into a text or email
+3. **Field kind check:** Yardlet recognizes a password input even after the page toggles its type to show the password.
+   A CSS-masked text input also qualifies when its attributes, label or a single-input prompt identify it as a password
+   and nothing identifies it as a username, search, code or wallet field. A prompt must ask for the password within one
+   sentence and have a single visible input. Yardlet reads the visible instruction around the field, ignoring link text,
+   hidden content and password recovery instructions. The same redaction and GET submission guards apply. If a plain text field
+   asks for a password, Yardlet leaves it empty and directs the agent to `browser_handoff`.
+   Other saved secrets go only into matching password fields (section 17). A username goes only into a text or email
    field of the same form (`autocomplete=username` first), and TOTP only into a text, number or tel field that has
    `autocomplete=one-time-code`, or that nothing marks as another field and that has a name or label meaning a code, a
-   maximum length of 10 or less, numeric input, or a page asking for a code around it (section 14.3). A code split into
+   maximum length of 10 or less, numeric input, or a page asking for a code around it (section 14.3). In Korean and Chinese
+   prompts, the code check looks for code or number words outside the word for “password”. A code split into
    one-character fields is spread over the consecutive fields. This blocks injection that tries to put the password into
    a public text field on the same site (a comment, a bio).
 4. **Destination check:** before a password or a code goes in, the field's form must send its fields only to the
@@ -210,13 +216,13 @@ Agent tools do not expose raw CDP, so the private key from `WebAuthn.getCredenti
 |---|---|
 | Tool arguments (text the model writes) | The model does not know the value. The arguments are only the item name and a reference |
 | Tool results | No value or length is written (section 5.1) |
-| Reading the field value with `browser_evaluate`, or `fetch` to the outside | Refused on the document the value was filled into, whether or not the field still holds it, and in the tabs linked to that tab by `window.opener` (one opened the other, directly or through other tabs, also ones that have closed since) while it shows the document. It lifts when the tab goes to another document (a main frame navigation or a reload); an SPA that keeps its document after signing in needs a reload first, which the refusal says. The same holds whoever filled: the agent's tool, or the person's key button, code bar and strong password bar (section 15), which are recorded with the tab before the values go in. A page where the person typed into a password field in the panel, and a page the vault saw showing a two-factor setup (its QR code or `otpauth://` link), count as filled too, and so does a page where a card went in (section 18). Only passwords, codes and card values count:
+| Reading the field value with `browser_evaluate`, or `fetch` to the outside | Refused on the document the value was filled into, whether or not the field still holds it, and in the tabs linked to that tab by `window.opener` (one opened the other, directly or through other tabs, also ones that have closed since) while it shows the document. It lifts when the tab goes to another document (a main frame navigation or a reload); an SPA that keeps its document after signing in needs a reload first, which the refusal says. The same holds whoever filled: the agent's tool, or the person's key button, code bar and strong password bar (section 15), or a one-time code the person typed on their paired phone for a tab an agent handed them ([REMOTE_PROTOCOL](REMOTE_PROTOCOL.md) §15.18, with the vault on or off), which are recorded with the tab before the values go in. A page where the person typed into a password field in the panel, and a page the vault saw showing a two-factor setup (its QR code or `otpauth://` link), count as filled too, and so does a page where a card went in (section 18). Only passwords, codes and card values count:
 a username is no secret, so a first sign-in step that filled only the username leaves `browser_evaluate` working and
 the username unmasked in screenshots. When a script the agent ran (`browser_evaluate`) may still reach the document, the fill asks the person first whatever the item's policy, and fills nothing without them: it ran on the document or in a tab linked to it, or the document loaded later in a tab linked to one it may reach. The refusal tells the agent to close the other linked tabs, reload and fill without scripts. The ordinary flow, a fill without scripts first, does not ask |
 | `browser_snapshot` (accessibility tree) | Blink replaces a password field's accessibility value with • of the same length (`IsPasswordFieldAndShouldHideValue`; [BROWSER_HOST](BROWSER_HOST.md) section 3, "Vault"). Yardlet replaces that value with `<redacted>` too, so the length does not show (the same marker as Codex's browser service uses). This rule always applies, vault or not. On a filled document, the fields that took a value and the innermost elements whose text shows one (a code drawn in boxes of the page's own), in the main frame's document and in that of each frame a fill went into, read as `<redacted>` by node, with nothing of what is in them, so a code split over one-digit boxes does not show; when Yardlet cannot tell which those are (a filled frame that does not describe itself, for one), the snapshot is refused. Values are scrubbed from each name and value before a long one is cut. As a backstop, "scrubbing matching strings" below covers everything else |
 | `browser_screenshot` | Refused on a filled document, for as long as `browser_evaluate` is: a page can draw a value again in ways no cover of the filled fields reaches (a field of its own, a canvas, a code in boxes). While the vault is on, a screenshot that shows a two-factor setup QR code is not handed over; its key is scrubbed from results and the page counts as filled. The element picker's picture, which the person attaches, hides typed values and is left out when they cannot be hidden |
 | `browser_console_messages` | Messages that a filled document logged are left out, and the result says how many |
-| Every text result (snapshot, page address and title, `browser_wait_for`, console, JS dialog text, tab list, errors, notes at the end of a result) | **Scrubbing matching strings:** a value filled in the last 30 minutes is replaced with `[saved value]` (the same convention as GitHub Actions secret masking): as written, escaped in JSON, in base64 or hex, and each of these percent-encoded once or twice in either case, with `+` or `%2B` for a space. A password the person typed into a sign-in form they submitted in a task's tab is scrubbed the same way. This happens in the one place where `BrowserAgentTools.run` collects results. The values are only in memory and are discarded after 30 minutes |
+| Every text result (snapshot, page address and title, `browser_wait_for`, console, network requests, JS dialog text, tab list, errors, notes at the end of a result) | **Scrubbing matching strings:** a value filled in the last 30 minutes is replaced with `[saved value]` (the same convention as GitHub Actions secret masking): as written, escaped in JSON, in base64 or hex, and each of these percent-encoded once or twice in either case, with `+` or `%2B` for a space. A password the person typed into a sign-in form they submitted in a task's tab is scrubbed the same way. This happens in the one place where `BrowserAgentTools.run` collects results. The values are only in memory and are discarded after 30 minutes |
 | Addresses the page opens | See "Filled values and addresses" below: the browser host refuses the navigation before anything is sent |
 | What Yardlet keeps of pages | A tab does not remember an address or title that carries a filled value: the task's saved tabs, a closed tab to reopen and the tabs reopened after the browser host ended keep the page before it, and the address field's history does not count it as a visit |
 | Harness conversation history | If the above holds, values have no path into the history. Provider history is not edited |
@@ -317,10 +323,20 @@ section 5.3).
   (Apple's `#account_name_text_field`, the Chrome-style username-first flow) is picked by name. The person's key
   button's target walks past any field that `visibility: hidden`, `display: none`, `opacity: 0`, `disabled` or `readOnly`
   turns off, and falls back to a visible text or email field whose name, id, placeholder, label or autocomplete looks
-  like a username (`user`, `e-mail`, `login`, `account`, `아이디`, `이메일`, `계정`). On the next page the password field
+  like a username (`user`, `e-mail`, `login`, `account`, 아이디, 이메일, 계정). On the next page the password field
   is visible again and takes precedence. The fill function uses the same visible test on both sides, and guards
   `inputs.indexOf(passwordField)` to keep the one visible username field from being dropped when a hidden password field
   is also in the DOM.
+- **Username extraction** (`bestUsernameField`): the watch script, the new-password context and the standalone
+  `typedUsername` script share the same extraction logic to find the username field beside a password field.
+  A field with `autocomplete="username"` is taken first, even when hidden (a two-step flow's previous page may leave
+  one). Among the visible text, email or tel fields before the password, the extraction skips non-account autocomplete
+  values (`one-time-code`, `cc-*`, address, `bday`, `transaction-*`), code fields (detected with the full code field
+  tests in all three contexts), search fields (`type="search"`, `role="searchbox"` or a search-related word in the
+  field's identifiers), and non-account wallet fields (card, address, postal code, country and organization fields;
+  `name` and `tel` autocomplete values are kept when the field's identifiers match the username pattern; email wallet
+  fields are never excluded). Of the remaining candidates, it prefers an email field, then one whose identifiers
+  match the username pattern, then the nearest text field.
 - Cards and addresses fill only the main frame's document (section 18): they have no sites to bind a frame to.
 - When an item named explicitly is refused because it belongs to another site, that is a phishing sign, so Yardlet sends
   a notification (section 6.3), naming the page that is not the item's: the field's own, or a page around its frame (the
@@ -452,7 +468,7 @@ one, shows only as "Passkey · made <date>", and it is not created here (section
 
 - **Save bar:** when the person submits a sign-in form in the panel (the password field holds a value the person
   typed, and then the page navigates or the form disappears; section 15.2 says what counts as sending), a bar above the
-  page asks "Save the password for github.com? [Not for This Site] [Save] ×". If the password differs from an existing
+  page asks "Save the password for github.com? [Not for This Site] [Save] ×" (or "Save the password for user@example.com on github.com?" when the extraction found a username). If the password differs from an existing
   item, it asks to update it instead ("Update the saved password of dev for github.com?", section 17). Values the agent
   filled do not trigger it. The × closes the bar and remembers nothing; "Not for This Site" stops offers for the site.
   Detection is done by a listener in Yardlet's own isolated world, only on pages with a password field, and the value
@@ -586,9 +602,12 @@ imports an authenticator app's export.
 - **At setup:** when the watcher script sees an image of QR size and shape on screen (a near-square `img`, `canvas` or
   `svg`, 96 to 640 CSS px), it reports it, and Yardlet captures that tab's screen with CDP `Page.captureScreenshot` and
   reads the QR with Vision (`VNDetectBarcodesRequest`). If it finds an `otpauth://totp/` address whose key is not yet in
-  the vault, it shows the setup bar. The default target is the site's item whose username matches the QR's account;
-  failing that, the site's only item; failing that, a new item for the site. With several items, [Save] saves to the
-  default target, and the arrow beside it picks another item or "New Item". After saving, if the page has a code field
+  the vault, it shows the setup bar. The default target is the site's item whose username matches the QR's account
+  (case-insensitive); failing that, the site's only item when the account is empty or the item has no username;
+  failing that, a new item for the site. When no target matches and the account is known, the bar names it
+  (“Save the two-factor code for ada@example.test on github.com?”). When a target is chosen, the bar names it
+  with its username (“Save the two-factor code for github.com in “GitHub · ada”?”). When the site has items, [Save] saves
+  to the default target, and the arrow beside it picks another item or “New Item”. After saving, if the page has a code field
   (the field asking for the first code to finish setup), the new code is filled right away. The code bar does not show
   on a setup page (that field belongs to the new code). An `otpauth:` link on the page is taken through the same bar.
   An agent that fills the first code of a setup the vault does not hold gets the same bar for the person first (section
@@ -599,7 +618,9 @@ imports an authenticator app's export.
   again.
 - **Moving over:** Settings → Passwords "Import QR Code…" (several image files) and the right-click above read Google
   Authenticator's `otpauth-migration://` and create an item without site or password for each time-based account. The
-  name is the issuer (or the account if there is none), and the username is the account. Keys already present are
+  name is the issuer (or the account if there is none), and the username is the account. When the label is
+  just the service name (identical to the issuer, case-insensitive), the account is cleared so it does not become
+  a saved username. Keys already present are
   skipped, and counter-based (HOTP) and MD5 accounts are counted and reported. An imported image is a file that holds
   the secrets in the clear, so, as with CSV, Yardlet asks whether to move it to the Trash. CSV import reads the
   `OTPAuth` column of 1Password and the Apple Passwords app and Bitwarden's `login_totp` column, and also accepts rows
@@ -694,7 +715,9 @@ person links them.
   request the service sent to that app, so there is no shared secret. If the service also allows TOTP, register that
   method too and read its QR with Yardlet.
 - **Text messages:** the service sends the code to the registered number, so there is no secret to store ([Google
-  help](https://support.google.com/accounts/answer/185839?hl=en)).
+  help](https://support.google.com/accounts/answer/185839?hl=en)). When an agent hands the tab to the person
+  (`browser_handoff`), they can type the code on their paired phone and Yardlet puts it in the page's code field on this
+  fill path, keeping nothing ([REMOTE_PROTOCOL](REMOTE_PROTOCOL.md) §15.18). Yardlet does not read the phone's messages.
 - **Email codes:** the code bar does not read mail. An agent that can read the person's mail types such a code itself
   (section 19.2).
 

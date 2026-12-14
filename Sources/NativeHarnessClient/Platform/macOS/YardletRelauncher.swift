@@ -1,13 +1,7 @@
 import Darwin
 import Foundation
 
-/// Opens Yardlet again once it has quit, for Settings › Language's Relaunch.
-///
-/// Hardened fork: this is all that is left of upstream's `YardletUpdater`. Yardlet installs no updates of any kind
-/// (no Sparkle, no staged builds): it is built from source, and a new build replaces the app by hand.
 enum YardletRelauncher {
-    /// Opens `target` again once `processID` has exited. It runs in its own session and gives up after two minutes if
-    /// the app never quits.
     @discardableResult
     static func launchReopener(target: URL, processID: Int32) throws -> pid_t {
         try spawnDetached(["/bin/sh", "-c", reopenerScript, "reopen", String(processID), target.path(percentEncoded: false)])
@@ -23,8 +17,6 @@ enum YardletRelauncher {
     /usr/bin/open "$2"
     """#
 
-    /// Runs `arguments` with /bin/sh in a session of its own, with no inherited descriptors, so ending
-    /// the app's process group cannot stop it.
     private static func spawnDetached(_ arguments: [String]) throws -> pid_t {
         var attributes: posix_spawnattr_t?
         var actions: posix_spawn_file_actions_t?

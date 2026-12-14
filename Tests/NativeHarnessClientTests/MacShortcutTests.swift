@@ -54,7 +54,6 @@ final class MacShortcutTests: XCTestCase {
         ]
         for (key, command) in commands {
             XCTAssertEqual(match(key, .command), command)
-            // Close Tab and the address field take ⌘ alone: ⌥⌘W, ⌃⌘W and ⇧⌘L stay the window's.
             XCTAssertEqual(match(key, [.command, .option]), ["w", "l"].contains(key) ? nil : command)
             XCTAssertNil(match(key, []))
         }
@@ -64,7 +63,16 @@ final class MacShortcutTests: XCTestCase {
         XCTAssertEqual(match("g", [.command, .shift]), .browserFindPrevious)
         XCTAssertEqual(match("r", [.command, .shift]), .browserHardReload, "Shift-Command-R reloads ignoring the cache")
         XCTAssertEqual(match("p", .command), .browserPrint)
-        // In the address field or the find bar the panel's commands still act; the field keeps its editing keys.
+        for (flags, unmodified) in [(NSEvent.ModifierFlags([.command, .option]), "i"), ([.command, .option], "ㅑ"),
+                                     ([.command, .option, .capsLock], "I")] {
+            let devTools = MacShortcutEvent(flags: flags, keyCode: 34, character: "i", unmodified: unmodified)
+            XCTAssertEqual(MacShortcut.browserPageCommands.first { $0.matches(devTools) }, .browserDevTools,
+                           "Option-Command-I opens DevTools with \(unmodified) under the key")
+            XCTAssertEqual(MacShortcut.browserPanelCommands.first { $0.matches(devTools) }, .browserDevTools)
+        }
+        XCTAssertNil(MacShortcut.browserPageCommands.first {
+            $0.matches(MacShortcutEvent(flags: [.command, .option, .shift], keyCode: 34, character: "i", unmodified: "I"))
+        })
         XCTAssertEqual(MacShortcut.browserPanelCommands.first { $0.matches(.init(flags: .command, keyCode: 0, character: "w",
                                                                                      unmodified: "w")) }, .browserClose)
         XCTAssertNil(MacShortcut.browserPanelCommands.first { $0.matches(.init(flags: .command, keyCode: 0, character: "c",
@@ -85,8 +93,6 @@ final class MacShortcutTests: XCTestCase {
 }
 
 extension MacShortcutTests {
-    /// View › Zoom In takes ⌘= beside its menu key ⌘+ (shown together in Settings), after the window's views: a
-    /// browser page or an image that zooms itself keeps the key while it has it.
     @MainActor
     func testZoomInTakesCommandEqualsAfterTheWindowsOwnZoom() throws {
         XCTAssertEqual(MacShortcutPreferences.shared.displayedKeys(for: .zoomIn, send: .return), "⌘+ / ⌘=")
@@ -243,7 +249,6 @@ extension MacShortcutTests {
         host.settle()
         editor.start(.palette)
         await host.settle(until: { host.window.firstResponder is ShortcutRecorder.KeyView })
-        // Returning to the same row after the search field took focus starts recording again.
         host.window.makeFirstResponder(nil)
         editor.start(.palette)
         await host.settle(until: { host.window.firstResponder is ShortcutRecorder.KeyView })

@@ -2,7 +2,6 @@ import Foundation
 import YardletRemote
 
 extension AppModelRemoteBridge {
-    /// Resolve every ID again on the host, then use the local menu's own operation.
     func performTaskAction(_ taskID: String, action: RemoteTaskAction) async -> RemoteError? {
         guard let model, let id = UUID(uuidString: taskID) else { return RemoteError(.notFound) }
         if action.kind == .unarchive {
@@ -11,7 +10,6 @@ extension AppModelRemoteBridge {
                   Self.listsArchived(record, model: model) else { return RemoteError(.notFound) }
             await model.unarchive(record)
             guard !model.store.sessions.contains(where: { $0.id == id }) else { return nil }
-            // The archived list's own line on the Mac (`archivedTaskError`).
             return model.archivedTaskError.map { RemoteError(.internal, $0, reason: .failed) }
                 ?? RemoteError(.internal, "The task was not restored")
         }
@@ -21,13 +19,12 @@ extension AppModelRemoteBridge {
             let mode = AccountListMode.switchTask(session)
             guard let choice = AccountListProjection.choices(mode, store: model.connections)
                 .first(where: { $0.id == action.value }),
-                  AccountListProjection.canChoose(choice, mode: mode), let connection = choice.connection else {
+                  AccountListProjection.canChoose(choice, mode: mode), let connection = choice.switchTarget else {
                 return RemoteError(.notAllowed)
             }
             await model.chooseAccount(connection, for: session)
-            guard model.store.sessions.first(where: { $0.id == id })?.connection == connection
+            guard model.store.sessions.first(where: { $0.id == id })?.connection == TaskAccountSwitch.binding(for: connection)
                     || model.accountSwitchesAfterTurn[id] == connection else {
-                // The reason is the task's error, which its notices carry (§15.31).
                 return RemoteError(.internal, "The task did not move to the account")
             }
         case .rename:
@@ -59,7 +56,6 @@ extension AppModelRemoteBridge {
                 return RemoteError(.busy, "The task is running", reason: .running)
             }
             guard !model.isAttached(id) else { return RemoteError(.notAllowed, "The task is connected already") }
-            // What the Mac's Resume would only say in its composer's notice is said here instead.
             if let refusal = Self.composerRefusal(of: session, in: model) { return refusal }
             await model.resume(session)
             guard model.isAttached(id) else {
@@ -97,7 +93,6 @@ extension AppModelRemoteBridge {
             cursor: start + page.count < records.count ? page.last?.id.uuidString : nil))
     }
 
-    /// A task in a project the person hid stays off other devices, archived or not: restoring it would reveal the project.
     static func listsArchived(_ record: ArchivedSessionRecord, model: AppModel) -> Bool {
         model.project(for: record.session)?.isHidden != true
     }
@@ -108,11 +103,9 @@ extension AppModelRemoteBridge {
         guard let model, let session = session(taskID) else { return .failure(RemoteError(.notFound)) }
         let modeBeforeRead = AccountListMode.switchTask(session)
         let choices = AccountListProjection.choices(modeBeforeRead, store: model.connections)
-        let scope = AccountListProjection.checkScope(modeBeforeRead, choices: choices)
         await RemoteServer.waitAtMost(15) { @MainActor in
-            await model.connections.check(defaultsOf: scope.defaults, savedOf: scope.saved,
-                connectionIDs: scope.connectionIDs, policy: refresh ? .refresh : .ifStale,
-                runtimeSelections: model.runtimeSelections)
+            await model.connections.checkList(modeBeforeRead, choices: choices, policy: refresh ? .refresh : .ifStale,
+                                              runtimeSelections: model.runtimeSelections)
         }
         guard let current = self.session(taskID) else { return .failure(RemoteError(.notFound)) }
         let mode = AccountListMode.switchTask(current)
@@ -155,7 +148,6 @@ extension AppModelRemoteBridge {
         }
     }
 
-    /// A menu action that did not take, with the reason the Mac's own window shows (`bootstrapError`) when it has one.
     static func failure(of model: AppModel, _ diagnostic: String) -> RemoteError {
         guard let reason = model.bootstrapError else { return RemoteError(.internal, diagnostic) }
         return RemoteError(.internal, reason, reason: .failed)
@@ -182,8 +174,9 @@ extension AppModelRemoteBridge {
             usage: choice.quotas.map(AccountLimitWindow.init(metric:)).map { window in
                 RemoteAccount.Usage(label: window.name, usedPercent: window.remainingPercent.map { Int((100 - $0).rounded()) },
                     resetsAt: window.resetsAt.map(RemoteJSON.milliseconds))
-            }, current: choice.connection == current.connection ? true : nil,
+            }, current: choice.connection?.id == current.connection?.id ? true : nil,
             available: AccountListProjection.canChoose(choice, mode: mode) ? true : nil)
+        account.organization = choice.organization
         account.state = choice.snapshot.flatMap { RemoteAccount.State(rawValue: $0.state.rawValue) }
         account.checkedAt = choice.snapshot.map { RemoteJSON.milliseconds($0.checkedAt) }
         return account

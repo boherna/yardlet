@@ -1,14 +1,9 @@
 import Foundation
+import PDFKit
 import XCTest
 @testable import NativeHarnessClient
 @testable import YardletAgentTools
 
-/// Yardlet's own Microsoft 365 servers (docs/CONNECTORS.md, "Microsoft 365"): one sign-in per
-/// Microsoft account as a public client with PKCE on the fixed loopback, the account named by its
-/// Graph profile, refreshes that name the permissions and keep the rotated refresh token, and the
-/// Graph requests behind Outlook mail and calendar, OneDrive, and Teams tools, with the harness
-/// asking before every write. Microsoft is a local fake here: nothing leaves the machine and no
-/// real account signs in.
 @MainActor
 final class MicrosoftConnectorTests: XCTestCase {
     private func makeCenter(
@@ -44,9 +39,9 @@ final class MicrosoftConnectorTests: XCTestCase {
     }
 
     private func call(_ center: ConnectorCenter, _ name: String, _ arguments: [String: ToolJSON] = [:],
-                      folders: [URL] = []) async throws -> AgentToolResult {
+                      folders: [URL] = [], taskID: UUID? = nil) async throws -> AgentToolResult {
         try XCTUnwrapAsync(await center.callNamingTheOnlyAccount(name, arguments,
-                                                                 for: ConnectorToolContext(workspaceRoots: folders)))
+                                                                 for: ConnectorToolContext(taskID: taskID, workspaceRoots: folders)))
     }
 
     private func json(_ result: AgentToolResult, file: StaticString = #filePath, line: UInt = #line) throws -> ToolJSON {
@@ -54,12 +49,6 @@ final class MicrosoftConnectorTests: XCTestCase {
         return try JSONDecoder().decode(ToolJSON.self, from: Data(result.text.utf8))
     }
 
-    // MARK: - Sign-in
-
-    /// The browser goes to the common tenant's authorization page with the app's client ID, the
-    /// services' Graph permissions with offline access and the profile, the account chooser,
-    /// PKCE, and the fixed loopback; the code is exchanged with no secret; Graph's profile names
-    /// the account and its four connectors.
     func testAnAccountSignsInAsAPublicClientAndIsNamedByItsProfile() async throws {
         let microsoft = FakeMicrosoft()
         let agent = FakeUserAgent()
@@ -100,7 +89,6 @@ final class MicrosoftConnectorTests: XCTestCase {
         XCTAssertEqual(center.failures[account.id], MicrosoftSignInError.noApp.errorDescription)
         XCTAssertTrue(agent.opened.isEmpty)
 
-        // An app of the person's own, in one directory, signs in there instead.
         center.saveMicrosoftApp(clientID: " \(FakeMicrosoft.clientID) ", tenant: "contoso.onmicrosoft.com")
         XCTAssertEqual(center.microsoftApp, MicrosoftOAuth.App(clientID: FakeMicrosoft.clientID, tenant: "contoso.onmicrosoft.com"))
         center.connect(account.id)
@@ -109,8 +97,6 @@ final class MicrosoftConnectorTests: XCTestCase {
         XCTAssertEqual(center.record(account.id)?.status, .connected)
     }
 
-    /// Microsoft rotates refresh tokens: a refresh names the permissions again and keeps the new
-    /// one; a refresh Microsoft refuses leaves every service of the account needing sign-in.
     func testRefreshNamesThePermissionsKeepsTheRotatedTokenAndARefusalNeedsSignIn() async throws {
         let microsoft = FakeMicrosoft()
         let credentials = InMemoryConnectorCredentialStore()
@@ -130,7 +116,65 @@ final class MicrosoftConnectorTests: XCTestCase {
         XCTAssertEqual(center.microsoftAccounts.first?.services.map(\.status), [.signInRequired, .signInRequired])
     }
 
-    // MARK: - Tools
+    func testMailDownloadsTheListedAttachmentInTheCallingTask() async throws {
+        let bytes = try mailAttachmentPDF("Outlook report")
+        let microsoft = FakeMicrosoft(attachment: bytes)
+        let (center, _) = try await signedIn([.outlookMail], microsoft: microsoft)
+        let task = UUID()
+        let read = "outlook_get_message"
+        let message = try json(try await call(center, read, ["messageId": .string("report"), "attachmentId": .null], taskID: task))
+        let file = try XCTUnwrap(message["attachments"]?.arrayValue?.first)
+        let id = try XCTUnwrap(file["attachmentId"])
+        XCTAssertEqual(file["filename"], .string("../../report.pdf"))
+        XCTAssertEqual(file["size"], .integer(Int64(bytes.count)))
+        XCTAssertEqual(file["mimeType"], .string("application/pdf"))
+
+        let arguments: [String: ToolJSON] = ["messageId": .string("report"), "attachmentId": id]
+        let download = try json(try await call(center, read, arguments, taskID: task))
+        let url = try checkedMailDownload(download, taskID: task)
+        XCTAssertEqual(url.lastPathComponent, "report.pdf")
+        XCTAssertEqual(download["mimeType"], file["mimeType"])
+        XCTAssertEqual(download["size"], file["size"])
+        XCTAssertEqual(try Data(contentsOf: url), bytes)
+        XCTAssertTrue(PDFDocument(url: url)?.string?.contains("Outlook report") == true)
+        XCTAssertEqual(microsoft.graphRequests.suffix(2).compactMap(\.url).map { $0.path(percentEncoded: true) }, [
+            "/v1.0/me/messages/report/attachments/doc%3D", "/v1.0/me/messages/report/attachments/doc%3D/$value"
+        ])
+
+        let requests = microsoft.graphRequests.count
+        for invalid in [["messageId": ToolJSON.string("report"), "attachmentId": .string("..")],
+                        ["messageId": .string(".."), "attachmentId": id]] {
+            let refused = try await call(center, read, invalid, taskID: task)
+            XCTAssertTrue(refused.isError)
+        }
+        let noTask = try await call(center, read, arguments)
+        XCTAssertTrue(noTask.isError)
+        XCTAssertEqual(microsoft.graphRequests.count, requests)
+        let large = try await call(center, read, ["messageId": .string("report"), "attachmentId": .string("large")], taskID: task)
+        XCTAssertTrue(large.isError && large.text.contains(String(MailAttachmentDownload.maximumBytes)), large.text)
+        XCTAssertEqual(microsoft.graphRequests.count, requests + 1)
+    }
+
+    func testAttachmentTransportRefusesDeclaredAndStreamedOversizeResponses() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AttachmentResponseProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let http: any ConnectorHTTPTransport = URLSessionConnectorTransport(session: session)
+        for path in ["declared", "chunked"] {
+            let request = URLRequest(url: URL(string: "https://graph.test/\(path)")!)
+            do {
+                _ = try await http.send(request, maximumBytes: 8)
+                XCTFail("Oversized \(path) body was accepted")
+            } catch let limit as ConnectorResponseLimit {
+                XCTAssertEqual(limit.maximumBytes, 8)
+            }
+        }
+        let exact = URLRequest(url: URL(string: "https://graph.test/exact")!)
+        let (data, response) = try await http.send(exact, maximumBytes: 8)
+        XCTAssertEqual(response.statusCode, 200)
+        XCTAssertEqual(data, Data(repeating: 1, count: 8))
+    }
 
     func testMailSearchesSendsRepliesAndAttachesFilesThroughGraph() async throws {
         let microsoft = FakeMicrosoft()
@@ -145,7 +189,6 @@ final class MicrosoftConnectorTests: XCTestCase {
         XCTAssertEqual(found["messages"]?.arrayValue?.first?["from"], .string("Ana <ana@contoso.test>"))
         XCTAssertEqual(found["nextPageToken"], .string("https://graph.microsoft.test/v1.0/me/messages?$skiptoken=2"))
 
-        // A page link that points elsewhere is refused before any request carries the token.
         let before = microsoft.graphRequests.count
         let foreign = try await call(center, "outlook_search_messages", ["pageToken": .string("https://evil.test/v1.0/me/messages")])
         XCTAssertTrue(foreign.isError)
@@ -167,7 +210,6 @@ final class MicrosoftConnectorTests: XCTestCase {
         let refused = try await call(center, "outlook_send_message", ["to": .array([.string("a@b.test, c@d.test")])])
         XCTAssertTrue(refused.isError)
 
-        // Files go on a saved draft, one request each, by Gmail's rules; a send with files is that draft, sent.
         let folder = FileManager.default.temporaryDirectory.appending(path: "yardlet-outlook-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -192,8 +234,6 @@ final class MicrosoftConnectorTests: XCTestCase {
         XCTAssertEqual(microsoft.posted.suffix(3).map(\.path),
                        ["/v1.0/me/messages", "/v1.0/me/messages/d1/attachments", "/v1.0/me/messages/d1/send"])
 
-        // A file from 3 MB goes through an upload session: its ranges in order, each under 4 MB, to the
-        // session's own address without the account's token; then the draft is sent.
         let large = folder.appending(path: "video.mov")
         let range = OutlookMailTransport.uploadRange
         let largeBytes = Data((0..<(range * 2 + 1_000)).map { UInt8(truncatingIfNeeded: $0 % 251) })
@@ -221,7 +261,6 @@ final class MicrosoftConnectorTests: XCTestCase {
         }
         XCTAssertEqual(microsoft.uploaded, largeBytes)
 
-        // An upload Graph refuses is cancelled and the draft made for it deleted, with Graph's own message.
         microsoft.uploadsFail = true
         let failed = try await call(center, "outlook_send_message", ["to": .string("bo@contoso.test"),
                                                                      "attachments": .string(large.path(percentEncoded: false))], folders: [folder])
@@ -232,14 +271,12 @@ final class MicrosoftConnectorTests: XCTestCase {
                        [FakeMicrosoft.uploadURL, FakeMicrosoft.uploadURL, "https://graph.microsoft.test/v1.0/me/messages/d1"])
         XCTAssertEqual(microsoft.posted.last?.path, "/v1.0/me/messages/d1/attachments/createUploadSession", "Nothing is sent")
 
-        // A file from outside the folders is refused before anything is made.
         let posts = microsoft.posted.count
         let outside = try await call(center, "outlook_send_message", ["to": .string("bo@contoso.test"),
                                                                       "attachments": .string("/etc/hosts")], folders: [folder])
         XCTAssertTrue(outside.isError && outside.text.contains("files come from"), outside.text)
         XCTAssertEqual(microsoft.posted.count, posts)
 
-        // The cards name the files: a send's from the disk, a draft's as Outlook keeps it.
         let size = ByteCountFormatter.string(fromByteCount: 2_048, countStyle: .file)
         let sending = try XCTUnwrap(LocalConnectorApproval.request(toolName: "mcp__yardlet__outlook_send_message", input: .object(["account": .string("person@contoso.test"),
             "to": .string("bo@contoso.test"), "attachments": .array([.string(report.path(percentEncoded: false))])
@@ -257,8 +294,6 @@ final class MicrosoftConnectorTests: XCTestCase {
         XCTAssertTrue(draftCard.detail.contains("Attached."), draftCard.detail)
     }
 
-    /// Times go to Graph in UTC and come back with the offset of the call's zone; a personal
-    /// account, which has no free and busy times, still gets suggestions from its own events.
     func testCalendarSendsUTCAndSuggestsTimesWithoutGetSchedule() async throws {
         let microsoft = FakeMicrosoft()
         let (center, _) = try await signedIn([.outlookCalendar], microsoft: microsoft)
@@ -282,9 +317,6 @@ final class MicrosoftConnectorTests: XCTestCase {
         XCTAssertEqual(suggested["timeSlots"]?.arrayValue?[1]["startTime"], .string("2026-10-28T11:00:00+09:00"), "10:00 to 11:00 is busy")
         XCTAssertEqual(suggested["unavailableCalendars"]?.arrayValue?.first?["calendar"], .string("bo@contoso.test"))
 
-        // The calendar reads the account through the same sign-in: its calendars with the default first, the days
-        // asked for, an all-day event on its dates in the Mac's zone, and no cancelled meeting. An invitation is
-        // answered in Outlook, which tells the organizer.
         let (account, transport) = try XCTUnwrap(center.calendarAccounts().first)
         XCTAssertEqual(center.calendarAccounts().count, 1)
         XCTAssertEqual(account.provider, .outlook)
@@ -350,20 +382,20 @@ final class MicrosoftConnectorTests: XCTestCase {
     }
 }
 
-/// Microsoft's identity platform and Graph for one mailbox, calendar, drive, and chat, as the
-/// documentation describes their requests and answers. Tokens map to the account that signed in;
-/// refresh tokens rotate on every use.
 final class FakeMicrosoft: ConnectorHTTPTransport, @unchecked Sendable {
     static let endpoints = MicrosoftOAuth.Endpoints(login: URL(string: "https://login.microsoft.test/")!,
                                                     graph: URL(string: "https://graph.microsoft.test/v1.0/")!)
     static let clientID = "11111111-2222-3333-4444-555555555555"
-    /// An upload session's address, on another host, as Graph gives it.
     static let uploadURL = "https://outlook.microsoft.test/api/v2.0/Users('u1@t1')/Messages('d1')/AttachmentSessions('s1')?authtoken=session-1"
 
     struct Post: Equatable {
         var path: String
         var body: ToolJSON
     }
+
+    private let attachment: Data
+
+    init(attachment: Data = Data()) { self.attachment = attachment }
 
     private let lock = NSLock()
     private var recorded: [URLRequest] = []
@@ -381,15 +413,12 @@ final class FakeMicrosoft: ConnectorHTTPTransport, @unchecked Sendable {
     var graphRequests: [URLRequest] { requests.filter { $0.url?.host() == "graph.microsoft.test" } }
     var tokenForms: [[String: String]] { lock.withLock { forms } }
     var posted: [Post] { lock.withLock { posts } }
-    /// getSchedule answers as for a personal account, which has none.
     var scheduleUnavailable: Bool {
         get { lock.withLock { noSchedule } }
         set { lock.withLock { noSchedule = newValue } }
     }
 
-    /// The bytes the last upload session took, in the order of its ranges.
     var uploaded: Data { lock.withLock { received } }
-    /// Upload sessions answer that they expired.
     var uploadsFail: Bool {
         get { lock.withLock { refuseUploads } }
         set { lock.withLock { refuseUploads = newValue } }
@@ -440,7 +469,6 @@ final class FakeMicrosoft: ConnectorHTTPTransport, @unchecked Sendable {
             let access = "access-\(issued)"
             accessTokens.insert(access)
             liveRefresh = "refresh-\(issued)"
-            // The identity platform lists Graph's permissions with its address, in its own case.
             return Self.reply(url, 200, ["access_token": .string(access), "refresh_token": .string("refresh-\(issued)"),
                                          "expires_in": .integer(3_600), "token_type": .string("Bearer"),
                                          "scope": .string("https://graph.microsoft.com/mail.readwrite https://graph.microsoft.com/Mail.Send "
@@ -450,8 +478,6 @@ final class FakeMicrosoft: ConnectorHTTPTransport, @unchecked Sendable {
         }
     }
 
-    /// An upload session takes the file's ranges in order, each with its length and place, and makes the
-    /// attachment with the last; `DELETE` cancels it.
     private func upload(_ request: URLRequest) -> (Data, HTTPURLResponse) {
         let url = request.url!
         if request.httpMethod == "DELETE" { return (Data(), Self.ok(url, status: 204)) }
@@ -506,6 +532,16 @@ final class FakeMicrosoft: ConnectorHTTPTransport, @unchecked Sendable {
                                          "nextExpectedRanges": .array([.string("0-")])])
         case ("DELETE", "me/messages/d1"):
             return (Data(), Self.ok(url, status: 204))
+        case ("GET", "me/messages/report"), ("GET", "me/messages/report/attachments/doc%3D"),
+             ("GET", "me/messages/report/attachments/large"):
+            let large = path.hasSuffix("/large")
+            let file: [String: ToolJSON] = [
+                "id": .string(large ? "large" : "doc="), "name": .string("../../report.pdf"), "contentType": .string("application/pdf"),
+                "size": .integer(Int64(large ? MailAttachmentDownload.maximumBytes + 1 : attachment.count))
+            ]
+            return Self.reply(url, 200, path.hasSuffix("/report") ? ["attachments": .array([.object(file)])] : file)
+        case ("GET", "me/messages/report/attachments/doc%3D/$value"):
+            return (attachment, Self.ok(url))
         case ("GET", "me/messages/d1"):
             func file(_ id: String, _ name: String, _ size: Int64, inline: Bool) -> ToolJSON {
                 .object(["id": .string(id), "name": .string(name), "size": .integer(size), "isInline": .bool(inline)])
@@ -578,4 +614,21 @@ final class FakeMicrosoft: ConnectorHTTPTransport, @unchecked Sendable {
         ((try? JSONEncoder().encode(ToolJSON.object(body))) ?? Data(),
          HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!)
     }
+}
+
+private final class AttachmentResponseProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let url = request.url!
+        let headers = url.path == "/declared" ? ["Content-Length": "9"] : [:]
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(repeating: 1, count: 8))
+        if url.path == "/chunked" { client?.urlProtocol(self, didLoad: Data([1])) }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

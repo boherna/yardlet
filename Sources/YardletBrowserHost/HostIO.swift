@@ -1,9 +1,34 @@
 import Darwin
 import Foundation
+import Security
 
-/// The browser host's launch settings. Paths come as arguments; the Mach bootstrap name and the
-/// per-launch token for IOSurface hand-off come in the environment
-/// (YARDLET_BROWSER_HOST_PORT, YARDLET_BROWSER_HOST_TOKEN as 64 hex digits).
+func acceptsCommandSource() -> Bool {
+    var own: SecCode?
+    var staticCode: SecStaticCode?
+    var info: CFDictionary?
+    guard SecCodeCopySelf([], &own) == errSecSuccess, let own,
+          SecCodeCopyStaticCode(own, [], &staticCode) == errSecSuccess, let staticCode,
+          SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+          let signing = info as? [String: Any] else { return false }
+    guard let team = signing[kSecCodeInfoTeamIdentifier as String] as? String else { return true }
+    guard let properties = signing[kSecCodeInfoPList as String] as? [String: Any],
+          let identifier = properties["YardletCommandSourceIdentifier"] as? String else { return false }
+    var sourcePID: pid_t = 0
+    var pidLength = socklen_t(MemoryLayout.size(ofValue: sourcePID))
+    var token = audit_token_t()
+    var length = socklen_t(MemoryLayout.size(ofValue: token))
+    var peer: SecCode?
+    var requirement: SecRequirement?
+    let expected = "anchor apple generic and identifier \"\(identifier)\" and certificate leaf[subject.OU] = \"\(team)\""
+    guard getsockopt(STDIN_FILENO, SOL_LOCAL, LOCAL_PEERPID, &sourcePID, &pidLength) == 0, sourcePID == getppid(),
+          getsockopt(STDIN_FILENO, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &length) == 0,
+          SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributeAudit: withUnsafeBytes(of: &token) { Data($0) }] as CFDictionary,
+                                         [], &peer) == errSecSuccess, let peer,
+          SecRequirementCreateWithString(expected as CFString, [], &requirement) == errSecSuccess, let requirement
+    else { return false }
+    return SecCodeCheckValidity(peer, [], requirement) == errSecSuccess
+}
+
 struct HostArguments {
     var surfacePortName = ""
     var surfaceToken: [UInt8] = []
@@ -14,13 +39,8 @@ struct HostArguments {
     var acceptLanguages = "en-US,en"
     var acceleratedPaint = true
     var frameRate: Int32 = 60
-    var switches = ""
-    /// DEBUG builds only: a folder where every raw CEF accessibility value is saved (QA fixture).
     var accessibilityRecordPath = ""
-    /// DEBUG builds only: the most browsers to open, below the host's own (QA fixture); 0 keeps the host's.
     var browserLimit: Int32 = 0
-    /// DEBUG builds only: a shown tab's view frames are held back until the host has taken this many of its steps for a
-    /// frame (`noteIfNoFrame`), as when the engine's frame for a show is lost (QA fixture); 0 holds none.
     var unpaintedShows = 0
 
     static func parse(_ arguments: [String] = CommandLine.arguments,
@@ -40,7 +60,6 @@ struct HostArguments {
             case "--accept-languages": result.acceptLanguages = value; index += 1
             case "--paint": result.acceleratedPaint = value != "software"; index += 1
             case "--frame-rate": result.frameRate = Int32(value) ?? 60; index += 1
-            case "--switches": result.switches = value; index += 1
 #if DEBUG
             case "--accessibility-record": result.accessibilityRecordPath = value; index += 1
             case "--browser-limit": result.browserLimit = Int32(value) ?? 0; index += 1
@@ -65,9 +84,6 @@ struct HostArguments {
     }
 }
 
-/// Paths inside the host bundle (`Yardlet.app/Contents/Frameworks/Yardlet Browser Host.app`), which
-/// carries the CEF framework and helper apps in its own Contents/Frameworks. It is CEF's main bundle:
-/// the helpers' sandbox profile only lets them read inside it.
 struct HostBundleLayout {
     let hostBundle: URL
     let frameworksDirectory: URL
@@ -86,11 +102,9 @@ struct HostBundleLayout {
     }
 }
 
-/// Writes length-prefixed JSON events to the stream Yardlet reads. Standard output is moved to
-/// standard error first, so nothing else Chromium prints can corrupt the event stream.
 final class EventOutput: @unchecked Sendable {
+    static let maximumMessageLength = 64 * 1024 * 1024
     private let descriptor: Int32
-    /// Events come from the main thread and from the accessibility queue.
     private let lock = NSLock()
 
     init() {
@@ -98,10 +112,13 @@ final class EventOutput: @unchecked Sendable {
         dup2(STDERR_FILENO, STDOUT_FILENO)
     }
 
-    /// Returns the event's size in bytes.
     @discardableResult
     func write(_ event: [String: Any]) -> Int {
         guard let body = try? JSONSerialization.data(withJSONObject: event) else { return 0 }
+        guard body.count <= Self.maximumMessageLength else {
+            HostLog.write("event not sent: \(event.keys.sorted().joined(separator: ",")) is \(body.count) bytes")
+            return 0
+        }
         var length = UInt32(body.count).bigEndian
         var data = Data(bytes: &length, count: 4)
         data.append(body)
@@ -122,8 +139,6 @@ final class EventOutput: @unchecked Sendable {
     }
 }
 
-/// Reads length-prefixed JSON commands from standard input on a background thread and hands each
-/// one to the main thread. End of input means Yardlet is gone.
 enum CommandReader {
     static func start(onCommand: @escaping @Sendable (Data) -> Void, onEnd: @escaping @Sendable () -> Void) {
         let thread = Thread {
@@ -150,19 +165,21 @@ enum CommandReader {
     }
 }
 
-/// Hands the host's work to its main thread through the main run loop in its common modes, never through the main
-/// dispatch queue. Chromium runs the system's print dialog modal (`NSPrintPanel runModalWithPrintInfo:` in
-/// `PrintingContextMac::AskUserForSettings`) inside a Core Animation transaction's completion block, which AppKit runs
-/// as a block of the main queue, and that queue runs one block at a time: until the dialog closes, nothing else given
-/// to it runs, Yardlet's commands that show and close the dialog and the end of input among them. The run loop keeps
-/// serving its common modes in the dialog's modal mode (`NSModalPanelRunLoopMode`). Blocks run in the order given.
+enum TerminationSignal {
+    static func start(_ onSignal: @escaping @Sendable () -> Void) -> DispatchSourceSignal {
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: DispatchQueue(label: "Yardlet browser host termination"))
+        source.setEventHandler(handler: onSignal)
+        source.resume()
+        return source
+    }
+}
+
 enum MainRunLoop {
     static func perform(_ block: @escaping @MainActor () -> Void) {
         CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) { MainActor.assumeIsolated { block() } }
         CFRunLoopWakeUp(CFRunLoopGetMain())
     }
 
-    /// `block` once `seconds` have passed, on a timer of the main run loop in its common modes.
     @MainActor
     @discardableResult
     static func after(_ seconds: TimeInterval, repeats: Bool = false, _ block: @escaping @MainActor () -> Void) -> Timer {
@@ -172,8 +189,6 @@ enum MainRunLoop {
     }
 }
 
-/// The host's own lines in host.log (standard error), each after its local time in the form Chromium's lines carry it
-/// (`[MMDD/HHMMSS.mmm]`), so that a line reads against what the person saw and when.
 enum HostLog {
     static func write(_ line: String) {
         var now = timeval()

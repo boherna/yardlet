@@ -2,14 +2,6 @@ import Foundation
 import UWP
 import WinUI
 
-/// A message's Markdown drawn as XAML from the engine's reading of it (`TranscriptMarkdownDocument`), as the Mac
-/// draws it (`TranscriptProse`, `TranscriptCodeBlock`): paragraphs at 14 with the Mac's spacing between lines and
-/// 15 between blocks; headings at 17, 15 and 13; bold, italic, code, struck and linked words, code in Windows' code
-/// font at the size of its line; lists with their marks in the secondary tone; quotes in the secondary tone beside a
-/// bar; code blocks in a ringed box under a header with their language and Copy, colored as the Mac colors them
-/// (`TranscriptCodeSyntax`), the first 40 lines shown until "View full code"; tables and rules. What only the Codex
-/// app's cards show (a suggested task, review comments, a visualization) is left out; a disclosure shows its summary
-/// and what it holds.
 @MainActor
 enum MarkdownView {
     static func element(_ markdown: String, dialect: TranscriptMarkdownDialect = .standard) -> StackPanel {
@@ -55,7 +47,6 @@ enum MarkdownView {
         case let .code(language, code):
             return codeBlock(language: language, code: code)
         case let .mermaid(code):
-            // The Windows app does not draw diagrams; the block stays the code it is.
             return codeBlock(language: "mermaid", code: code)
         case let .table(headers, rows, _):
             return table(headers: headers, rows: rows, tone: tone)
@@ -71,18 +62,15 @@ enum MarkdownView {
             panel.children.append(stack(blocks, tone: tone))
             return panel
         case let .pictures(pictures):
-            // The Windows app does not draw pictures yet; their descriptions keep the words the Mac showed before.
             return text(TranscriptInlineContent(plainText: pictures.map(\.label).joined(separator: " ")), tone: .secondary)
         case .suggestedTask, .reviewComments, .visualization:
             return nil
         }
     }
 
-    /// One paragraph's words, each run with its styles: code in the code font, links in the accent.
     static func text(_ content: TranscriptInlineContent, size: Double = ConversationStyle.bodySize,
                      tone: ConversationStyle.Tone = .primary) -> TextBlock {
         let block = ConversationStyle.text("", size: size, tone: tone)
-        block.lineHeight = ConversationStyle.lineHeight(size)
         let attributed = content.attributed
         for run in attributed.runs {
             let words = Run()
@@ -93,16 +81,24 @@ enum MarkdownView {
                 if intent.contains(.code) { words.fontFamily = ConversationStyle.codeFont() }
                 if intent.contains(.strikethrough) { words.textDecorations = .strikethrough }
             }
-            if run.link != nil {
-                words.foreground = WindowsTheme.accent.brush
-                words.textDecorations = .underline
+            if let link = run.link.flatMap(ConversationLinkPolicy.externalURL) {
+                block.inlines.append(Self.link(words, to: link))
+            } else {
+                block.inlines.append(words)
             }
-            block.inlines.append(words)
         }
         return block
     }
 
-    /// Items beside their marks: a column for the marks, one for what each item holds.
+    private static func link(_ words: Run, to url: URL) -> Hyperlink {
+        let link = Hyperlink()
+        link.foreground = WindowsTheme.accent.brush
+        link.inlines.append(words)
+        try? ToolTipService.setToolTip(link, url.absoluteString)
+        link.click.addHandler { _, _ in _ = WindowsBrowser.openLink(url) }
+        return link
+    }
+
     private static func list(_ items: [(mark: String, item: TranscriptMarkdownListItem)], isLoose: Bool,
                              tone: ConversationStyle.Tone) -> Grid {
         let grid = Grid()
@@ -118,7 +114,6 @@ enum MarkdownView {
             row.height = GridLength(value: 0, gridUnitType: .auto)
             grid.rowDefinitions.append(row)
             let mark = ConversationStyle.text(entry.mark, tone: .secondary, selectable: false, wraps: false)
-            mark.lineHeight = ConversationStyle.lineHeight(ConversationStyle.bodySize)
             mark.margin = Thickness(left: 4, top: 0, right: 10, bottom: 0)
             try? Grid.setRow(mark, Int32(index))
             grid.children.append(mark)
@@ -153,7 +148,6 @@ enum MarkdownView {
                 grid.children.append(text)
             }
         }
-        // A table wider than the message scrolls sideways.
         let scroller = ScrollViewer()
         scroller.horizontalScrollBarVisibility = .auto
         scroller.horizontalScrollMode = .enabled
@@ -163,11 +157,6 @@ enum MarkdownView {
         return scroller
     }
 
-    // MARK: - Code blocks
-
-    /// A code block as the Mac's (`TranscriptCodeBlock`): its language, or "Code", and Copy over the code, which
-    /// scrolls sideways, in a box with a one-point ring and 9-point corners. Past its first 40 lines (or 6,000
-    /// characters, `TranscriptCodeWindow`) it shows those and "View full code", which shows the rest in place.
     static func codeBlock(language: String?, code: String) -> UIElement {
         let title = ConversationStyle.text(language ?? L10n.string("Code"), size: ConversationStyle.captionSize,
                                            tone: .secondary, selectable: false, wraps: false)
@@ -222,7 +211,6 @@ enum MarkdownView {
         return frame
     }
 
-    /// Code in the code font, its comments, strings, keywords and numbers colored as the Mac colors them.
     private static func highlighted(_ code: String, language: String?) -> TextBlock {
         let block = ConversationStyle.text("", size: ConversationStyle.codeSize, wraps: false)
         block.textTrimming = .none

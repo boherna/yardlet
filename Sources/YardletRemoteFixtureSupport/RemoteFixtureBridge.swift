@@ -1,36 +1,6 @@
 import Foundation
 import YardletRemote
 
-/// Fixture projects, tasks and conversations behind the remote protocol, for building the phone
-/// client without a Mac running real tasks (`yardlet-remote-fixture`, docs/REMOTE_PROTOCOL.md §9).
-/// Its tasks act out what real ones do: an approval that runs a command and streams an answer once
-/// allowed, an answer streaming word by word that `stopTurn` interrupts, a long finished history
-/// whose earliest turns the "provider" hands over only when asked, a question only the Mac answers,
-/// a reply to any message sent to an idle task, and a message sent to a running task queued until
-/// its turn ends. For v2 phones (§15) the question and a plan review are answerable, lines open into
-/// output and diffs, a suggested task can be started, and tasks can be pinned, archived and started.
-/// Since 2026-10-27 (§15.13–§15.18) the approval also allows for the session or takes a note with its
-/// denial, messages carry images and steer or queue, queued messages act like the Mac's chips, a new
-/// task picks its harness, model and worktree, a task a plan limit stopped continues under another
-/// account, and a task waits on a browser tab handed to the person. Later the same day (§15.19, §15.20) the
-/// approval offers every answer its card gives, one task waits on an MCP form and one on a question with a secret
-/// answer, and messages and new tasks carry files. Since 2026-11-02 (§15.21) it lists scheduled tasks: one that runs
-/// every morning and whose last run started a task, a paused one that continues a task, one that turned itself off
-/// after failed starts, and a one-off that ran. Run now starts or continues a task, or records a skip while that task
-/// is busy and a failure for the one that cannot start; Pause and Resume act as on the Mac. Since then (§15.22) a phone
-/// opens what a task made: each project's tasks have a folder of their own in a temporary folder, and "Summarize the
-/// crash reports" lists two outputs, a PDF beside its folder and a PNG inside it, and names a text file in its folder;
-/// a file beside them that is neither is refused. Since 2026-11-03 (§15.23) a task's composer settings change (Bypass
-/// permissions and Full access only once confirmed), "Check the footer on mobile" reads its settings first as a task
-/// not connected to its harness does, each task offers its slash commands that may run from elsewhere (Compact, a new
-/// chat, Codex's fork and Plan mode), and a task's latest message is edited and its turns forked as on the Mac. Since then
-/// (§15.25) "Publish the release notes" has two browser tabs, a static page and the sign-in page it hands to the person,
-/// which draws as PNG and takes clicks, typing and keys (`RemoteFixtureTabs`); the static page's site asks for the camera
-/// and microphone, and asks again 30 seconds after an answer. "Fix the footer links" links its subtask in its answer
-/// (`[title](#<task ID>)`). It answers a subscription in full detail (§15.24, §15.31, `RemoteFixtureFullDetail`):
-/// pictures, the release build's output while it runs, a thought process, a compaction, a provider's notice, a limit's
-/// windows, and two subagents, one that opens its child task and one that is read and stopped. Nothing else is read
-/// from or written to the Mac.
 public actor RemoteFixtureBridge: RemoteBridge {
     public enum ID {
         public static let approval = "0F1E0001-0000-4000-8000-000000000001"
@@ -48,7 +18,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         public static let secret = "0F1E000D-0000-4000-8000-00000000000D"
         static let yardlet = "0F1E00A1-0000-4000-8000-0000000000A1"
         static let website = "0F1E00A2-0000-4000-8000-0000000000A2"
-        // Schedules (§15.21)
         public static let morningSchedule = "0F1E5001-0000-4000-8000-000000005001"
         public static let footerSchedule = "0F1E5002-0000-4000-8000-000000005002"
         public static let screenshotsSchedule = "0F1E5003-0000-4000-8000-000000005003"
@@ -58,20 +27,14 @@ public actor RemoteFixtureBridge: RemoteBridge {
     private struct Entry {
         var task: RemoteTask
         var turns: [RemoteTurn]
-        /// Turns the "provider" still holds before `turns`, handed over by `loadEarlierConversation`.
         var held: [RemoteTurn] = []
         var pendingRequest: (id: String, kind: RemotePendingRequest)?
-        /// Messages sent while the turn ran, taken when it ends.
         var queue: [RemoteItem] = []
-        /// The account the task runs under (the plan limit task's list, §15.17).
         var account = "fixture-home"
-        /// Its composer's settings (§15.23), and whether they were read, as a task not connected to its harness reads
-        /// them when a menu opens.
         var settings: [RemoteSetting] = []
         var settingsRead = true
     }
 
-    /// A scheduled task as the Mac keeps it (§15.21): when, where its runs go, whether it is on, and its runs.
     private struct Schedule {
         enum When: Equatable {
             case daily(hour: Int, minute: Int)
@@ -96,7 +59,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
             var at: Date
             var outcome: RemoteSchedule.Run.Outcome
             var taskID: String?
-            /// Why it started nothing, in the Mac's run history's words.
             var reason: String?
         }
 
@@ -108,9 +70,7 @@ public actor RemoteFixtureBridge: RemoteBridge {
         var enabled = true
         var stop: Stop?
         var failures = 0
-        /// Why a start fails, for the schedule that cannot start.
         var failure: String?
-        /// Newest first.
         var runs: [Run] = []
         var starting = false
         var modelChoice: [String: String] = [:]
@@ -118,7 +78,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         var worktree = false
         var createdAt = Date()
 
-        /// The task its latest started run started or continued.
         var latestTaskID: String? { runs.first { $0.outcome == .started && $0.taskID != nil }?.taskID }
     }
 
@@ -128,25 +87,18 @@ public actor RemoteFixtureBridge: RemoteBridge {
     private let projects: [RemoteProject]
     private var handler: (@Sendable (RemoteBridgeChange) -> Void)?
     private var scripts: [String: Task<Void, Never>] = [:]
-    /// What starts again later: a new request, the next release build.
     private var timers: [String: Task<Void, Never>] = [:]
     private var counter = 0
-    /// How much faster than real time the scripts run (tests run them fast).
     private let speed: Double
-    /// Where the tasks' folders and files are (§15.22), made the first time a phone asks for them.
     public nonisolated let filesFolder: URL
     private var madeFiles = false
     private let filesWrittenAt: Date
-    /// The handoff task's browser tabs (§15.25), and what a phone watches of them.
     private var browser = RemoteFixtureTabs()
     private var watchedTabs: Set<RemoteTabWatch> = []
-    /// The static page's next permission prompt, once its last was answered.
     private var permissionTimer: Task<Void, Never>?
 
-    /// Harnesses (by id) whose login the fixture Mac has signed out: a new task on one is refused (§15.16).
     private let signedOut: Set<String>
 
-    /// `filesFolder` holds the tasks' folders and files; by default a new folder in the temporary folder.
     public init(speed: Double = 1, filesFolder: URL? = nil, signedOut: Set<String> = []) {
         self.speed = max(0.01, speed)
         self.signedOut = signedOut
@@ -200,7 +152,19 @@ public actor RemoteFixtureBridge: RemoteBridge {
         filesWrittenAt = now.addingTimeInterval(-6 * 60)
     }
 
-    // MARK: - Bridge
+    public func fillCode(taskID: String, requestID: String, tabID: String, code: String) -> Result<String, RemoteError> {
+        guard let item = pendingItem(taskID, requestID) else {
+            return .failure(tasks[taskID] == nil ? RemoteError(.notFound) : RemoteError(.requestNotFound))
+        }
+        guard item.requestKind == "browserHandoff", item.tabId == tabID else {
+            return .failure(RemoteError(.requestNotFound, "The handoff is no longer waiting for a code"))
+        }
+        guard item.codeField != nil else { return .failure(RemoteError(.notAllowed, "The page shows no code field")) }
+        browserChanged()
+        resolve(taskID, item: item, status: "answered",
+                reply: "Thanks, the code went in and the session is signed in. The release notes are published at github.com/acme/web/releases.")
+        return .success("https://github.com")
+    }
 
     public func setChangeHandler(_ handler: @escaping @Sendable (RemoteBridgeChange) -> Void) {
         self.handler = handler
@@ -222,6 +186,7 @@ public actor RemoteFixtureBridge: RemoteBridge {
             summaries[entry.task.id] = summary
             listed[index].task.pendingSummary = summary
             listed[index].task.pendingKind = item?.requestKind
+            listed[index].task.codeField = item?.codeField
         }
         var snapshot = RemoteSnapshot(projects: projects, tasks: listed.map(\.task), newestRequestIDs: requests,
                               requestSummaries: summaries,
@@ -239,8 +204,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         return snapshot
     }
 
-    /// The task's conversation as a subscription in that detail reads it: a basic one without what only the Mac's own
-    /// cards draw (§15.24).
     public func conversation(of taskID: String, detail: RemoteConversationDetail) -> RemoteConversation? {
         guard var conversation = fullConversation(of: taskID) else { return nil }
         if detail == .basic {
@@ -255,8 +218,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         conversation(of: taskID, detail: .basic)
     }
 
-    /// The task's turns with what each offers (§15.23), and the messages queued behind its running turn at the end of
-    /// the last one.
     private func fullConversation(of taskID: String) -> RemoteConversation? {
         guard let entry = tasks[taskID] else { return nil }
         var turns = entry.turns
@@ -289,6 +250,7 @@ public actor RemoteFixtureBridge: RemoteBridge {
     }
 
     public func setWatchedTasks(_ taskIDs: Set<String>) {}
+    public func setWatchedRailTasks(_ taskIDs: Set<String>) {}
 
     public func perform(_ command: RemoteCommand) async -> RemoteError? {
         switch command {
@@ -298,7 +260,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
                   Self.turnOptions(turn, in: entry).contains("edit") else {
                 return RemoteError(.notAllowed, "This message can no longer be edited")
             }
-            // The turn goes, and the edited message starts it again.
             tasks[taskID]?.turns.removeAll { $0.id == turnID }
             startReply(to: text, in: taskID)
             return nil
@@ -352,7 +313,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
             guard let entry = tasks[taskID] else { return RemoteError(.notFound) }
             guard var item = entry.turns.flatMap(\.items).first(where: { $0.suggestionId == suggestionID }),
                   item.options?.contains(action.rawValue) == true else { return RemoteError(.notAllowed) }
-            // The chip's Options (§15.9), checked as `createTask` checks the same choices, before the chip changes.
             var harness = Harness(id: entry.task.harness) ?? .claude
             var project = entry.task.projectId
             var model: String?
@@ -473,7 +433,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         case let .runScheduledTask(scheduleID, _):
             guard let index = schedules.firstIndex(where: { $0.id == scheduleID }) else { return RemoteError(.notFound) }
             guard !schedules[index].starting else { return RemoteError(.busy, "A run of it is starting") }
-            // As the Mac's Run now: a skip while the task of its previous run (or the task it continues) is busy.
             let (busyTask, reason): (String?, String) = switch schedules[index].destination {
             case .newTask: (schedules[index].latestTaskID, "Skipped: the previous run is still going")
             case let .continueTask(taskID): (taskID, "Skipped: the task was busy")
@@ -533,7 +492,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         })
     }
 
-    /// The native editor's value, without importing the desktop target into the portable fixture.
     private func scheduleDefinition(_ schedule: Schedule) -> Data? {
         let trigger: [String: Any]
         switch schedule.when {
@@ -581,7 +539,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         let accounts = Self.scheduleAccounts(current: selectedAccount)
         guard accounts.contains(where: { $0.id == selectedAccount && $0.available == true }) else { return .failure(RemoteError(.notAllowed)) }
         var offered = Self.taskSettings(for: chosen)
-        // A second account has its own default, so the fixture catches stale menu values after a switch.
         if selectedAccount == "fixture-work", let model = offered.firstIndex(where: { $0.id == "model" }) {
             offered[model].value = chosen == .codex ? "gpt-6-astra" : "sonnet"
         }
@@ -687,8 +644,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         return [RemoteSessionSchedule(taskId: ID.idle, job: data)]
     }
 
-    // MARK: - Files (§15.22)
-
     public func taskOutputs(taskID: String) async -> Result<[RemoteOutput], RemoteError> {
         guard tasks[taskID] != nil else { return .failure(RemoteError(.notFound)) }
         let written = RemoteJSON.milliseconds(filesWrittenAt)
@@ -698,19 +653,14 @@ public actor RemoteFixtureBridge: RemoteBridge {
         })
     }
 
-    // MARK: - Browser tabs (§15.25)
-
     public func browserTabs(taskID: String) async -> Result<[RemoteBrowserTab], RemoteError> {
         guard tasks[taskID] != nil else { return .failure(RemoteError(.notFound)) }
         guard taskID == ID.handoff else { return .success([]) }
         return .success(browser.listed(handoff: pendingHandoff))
     }
 
-    /// Async as the requirement is, so a bridge that forwards to the fixture reaches this rather than the protocol's
-    /// default.
     public func setWatchedTabs(_ watches: Set<RemoteTabWatch>) async {
         watchedTabs = watches
-        // A phone's own size while it watches one of the task's tabs, the default again once none asks.
         let asked = watches.compactMap { $0.taskID == ID.handoff && $0.tabID != nil ? $0.viewport : nil }
             .min { ($0.width, $0.height) < ($1.width, $1.height) }
         let size = asked.map { (width: $0.width, height: $0.height) } ?? RemoteFixtureTabs.viewport
@@ -731,6 +681,9 @@ public actor RemoteFixtureBridge: RemoteBridge {
         guard permit.isValid else { return RemoteError(.notAllowed, "The watch ended") }
         guard taskID == ID.handoff, [RemoteFixtureTabs.signInTab, RemoteFixtureTabs.docsTab].contains(tabID) else {
             return RemoteError(.notFound)
+        }
+        if tabID == RemoteFixtureTabs.docsTab, browser.isAgentHoldingDocs, input.kind != .navigate {
+            return RemoteError(.notAllowed, "The agent is using this tab; take control first")
         }
         if let copied = browser.copy(input, on: tabID) {
             if input.key == "Meta+x" { browserChanged(picture: true, list: false) }
@@ -762,12 +715,23 @@ public actor RemoteFixtureBridge: RemoteBridge {
         return .success(asked)
     }
 
+    public func takeTabControl(taskID: String, tabID: String, permit: RemoteTabPermit) async -> RemoteError? {
+        guard permit.isValid else { return RemoteError(.notAllowed, "The watch ended") }
+        guard taskID == ID.handoff, [RemoteFixtureTabs.signInTab, RemoteFixtureTabs.docsTab].contains(tabID) else {
+            return RemoteError(.notFound)
+        }
+        if tabID == RemoteFixtureTabs.docsTab, browser.isAgentHoldingDocs {
+            browser.agentHolds = false
+            browserChanged()
+        }
+        return nil
+    }
+
     private func askPermissionAgain(after prompt: Int) {
         browser.askAgain(after: prompt)
         browserChanged()
     }
 
-    /// The handoff the sign-in tab waits on, if one does.
     private var pendingHandoff: (requestID: String, reason: String)? {
         guard let request = tasks[ID.handoff]?.pendingRequest,
               let item = pendingItem(ID.handoff, request.id), item.requestKind == "browserHandoff" else { return nil }
@@ -777,7 +741,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
     private func browserChanged(picture: Bool = false, list: Bool = true) {
         guard watchedTabs.contains(where: { $0.taskID == ID.handoff }) else { return }
         if list { handler?(.browserTabs(ID.handoff)) }
-        // Whatever size the watch asked the tab to be drawn at.
         if picture, watchedTabs.contains(where: { $0.taskID == ID.handoff && $0.tabID == RemoteFixtureTabs.signInTab }) {
             handler?(.tabPainted(taskID: ID.handoff, tabID: RemoteFixtureTabs.signInTab))
         }
@@ -791,7 +754,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         return .success(RemoteFileScope(folder: folder, outputs: outputs(of: taskID), named: named(of: taskID, in: folder)))
     }
 
-    /// The files the crash task's last answer names beyond its outputs: its timeline, in a folder beside its own.
     private func named(of taskID: String, in folder: URL) -> RemoteNamedFiles {
         guard taskID == ID.history else { return RemoteNamedFiles() }
         return RemoteNamedFiles([Self.crashTimeline].compactMap {
@@ -799,15 +761,12 @@ public actor RemoteFixtureBridge: RemoteBridge {
         })
     }
 
-    /// Newest first: the summary it saved on the "Desktop", beside its folder, and the chart inside it.
     private func outputs(of taskID: String) -> [URL] {
         guard taskID == ID.history else { return [] }
         makeFiles()
         return [filesFolder.appending(path: "Desktop/crash-summary.pdf"), filesFolder.appending(path: "Website/reports/crash-chart.png")]
     }
 
-    /// Each project's folder, the crash task's files (one beside its folder that its answer names), and a file beside
-    /// them a phone may not open.
     private func makeFiles() {
         guard !madeFiles else { return }
         madeFiles = true
@@ -829,7 +788,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         }
     }
 
-    /// A one-page PDF with a line of text each.
     private static func pdf(_ lines: [String]) -> Data {
         var text = "BT /F1 14 Tf 72 720 Td 18 TL"
         for line in lines {
@@ -858,10 +816,8 @@ public actor RemoteFixtureBridge: RemoteBridge {
         return Data(pdf.utf8)
     }
 
-    /// A small bar chart.
     private static let chartPNG = "iVBORw0KGgoAAAANSUhEUgAAADAAAAAgCAIAAADbtmxLAAAATElEQVR42u3YMQ0AIAxE0bpiJ4jCAI5wUxvdwUHZ4BL+zwl489kSywC9A8W0ZIAA/QyqI5IBAgQIkAbIW0kGCBAgQIAA3QR1sTgbTm2R8Ia3mL5g4AAAAABJRU5ErkJggg=="
 
-    /// Where the crash task's answer says its timeline is: outside the task's folder, as a conversation writes it.
     public static let crashTimeline = "../Notes/crash-timeline.md"
 
     private static let crashTimelineText = """
@@ -881,7 +837,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
 
     """
 
-    /// A run starting, as the Mac's new-task path or a continued task's next message takes a moment.
     private func startRun(_ scheduleID: String) async {
         await pause(0.6)
         guard let index = schedules.firstIndex(where: { $0.id == scheduleID }) else { return }
@@ -908,7 +863,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         }
     }
 
-    /// A run recorded as the Mac records one: three failed starts in a row turn the schedule off.
     private func record(_ run: Schedule.Run, in scheduleID: String) {
         guard let index = schedules.firstIndex(where: { $0.id == scheduleID }) else { return }
         schedules[index].runs.insert(run, at: 0)
@@ -936,7 +890,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
 
     public func createTask(_ start: RemoteTaskStart) async -> Result<String, RemoteError> {
         guard projects.contains(where: { $0.id == start.projectID }) else { return .failure(RemoteError(.notFound)) }
-        // The fixture's projects offer no user commands for a new task's first message.
         if RemoteServer.isSlashCommand(start.text) { return .failure(RemoteError(.unsupportedCommand)) }
         guard let harness = start.harness.map(Harness.init(id:)) ?? .claude else {
             return .failure(RemoteError(.notAllowed, reason: .harness))
@@ -960,7 +913,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
                                   parent: nil, harness: harness))
     }
 
-    /// Why the menus `offered` do not take `settings`, or nil when they do (§15.16): a choice that asks only `confirmed`.
     private static func refusal(_ settings: [String: String], in offered: [RemoteSetting], confirmed: Bool) -> RemoteError? {
         for (id, value) in settings {
             guard let setting = offered.first(where: { $0.id == id }) else {
@@ -976,7 +928,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         return nil
     }
 
-    /// A chip's Options (§15.9): the task's own harness and project, after the client's picks.
     public func suggestionOptions(taskID: String, suggestionID: String, harness: String?, settings: [String: String],
                                   projectID: String?, accountID: String?, composer: Bool) async -> Result<RemoteNewTaskOptions, RemoteError> {
         guard let entry = tasks[taskID] else { return .failure(RemoteError(.notFound)) }
@@ -985,10 +936,8 @@ public actor RemoteFixtureBridge: RemoteBridge {
         if let projectID, !projects.contains(where: { $0.id == projectID }) { return .failure(RemoteError(.notFound)) }
         let own = Harness(id: entry.task.harness) ?? .claude
         guard let chosen = harness.map(Harness.init(id:)) ?? own else { return .failure(RemoteError(.notAllowed, reason: .harness)) }
-        // The desktop's extended catalog has the permission too, and the choices that ask (§15.33).
         let offered = composer ? Self.taskSettings(for: chosen) : Self.settings(for: chosen)
         if let error = Self.refusal(settings, in: offered, confirmed: composer) { return .failure(error) }
-        // As the Mac reads a model list it has not read yet.
         await pause(0.4)
         let place = projectID ?? entry.task.projectId
         var options = RemoteNewTaskOptions(
@@ -1006,7 +955,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
     public func newTaskOptions(projectID: String?, harness: String?, settings: [String: String] = [:]) async -> Result<RemoteNewTaskOptions, RemoteError> {
         if let projectID, !projects.contains(where: { $0.id == projectID }) { return .failure(RemoteError(.notFound)) }
         guard let chosen = harness.map(Harness.init(id:)) ?? .claude else { return .failure(RemoteError(.notAllowed, reason: .harness)) }
-        // As the Mac reads a model list it has not read yet.
         await pause(0.4)
         return .success(RemoteNewTaskOptions(
             harness: chosen.option, harnesses: Harness.allCases.map(\.option), settings: Self.settings(for: chosen),
@@ -1016,7 +964,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
     public func limitAccounts(taskID: String) async -> Result<[RemoteAccount], RemoteError> {
         guard let entry = tasks[taskID] else { return .failure(RemoteError(.notFound)) }
         guard latestLimit(in: entry) != nil else { return .failure(RemoteError(.unavailable)) }
-        // As the Mac rereads the limits it has not checked within the last minute.
         await pause(0.6)
         return .success(Self.accounts(current: entry.account))
     }
@@ -1037,7 +984,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         }
     }
 
-    /// The approval task's subagent (§15.31): its conversation, or Stop while it runs.
     public func subtask(taskID: String, activityID: String, stop: Bool) async -> Result<RemoteSubtaskTranscript, RemoteError> {
         guard let entry = tasks[taskID],
               let item = entry.turns.flatMap(\.items).last(where: { $0.subagent?.activityId == activityID }) else {
@@ -1052,12 +998,9 @@ public actor RemoteFixtureBridge: RemoteBridge {
         return .success(RemoteSubtaskTranscript())
     }
 
-    // MARK: - A task's controls (§15.23)
-
     public func taskSettings(taskID: String, prepare: Bool) async -> Result<[RemoteSetting], RemoteError> {
         guard tasks[taskID] != nil else { return .failure(RemoteError(.notFound)) }
         if prepare, tasks[taskID]?.settingsRead == false {
-            // As the Mac connects a task to its harness to read its settings when a menu opens.
             await pause(0.5)
             tasks[taskID]?.settingsRead = true
         }
@@ -1137,7 +1080,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         appendItem(item, to: taskID)
     }
 
-    /// A fork from a turn (Codex) or of the whole conversation from the latest turn (Claude Code), nested under the task.
     private func forkTask(_ entry: Entry, through turnID: String?) -> Result<String, RemoteError> {
         guard let turn = turnID.map({ id in entry.turns.first { $0.id == id } }) ?? entry.turns.last,
               Self.turnOptions(turn, in: entry).contains("fork"),
@@ -1156,7 +1098,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         return .success(id)
     }
 
-    /// A blank task in the same project, harness and settings: Claude Code's `/clear`, Codex's New chat.
     private func blankTask(like entry: Entry) -> String {
         counter += 1
         let id = String(format: "0F1E3%03d-0000-4000-8000-%012d", counter % 1000, counter)
@@ -1169,9 +1110,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         return id
     }
 
-    /// What a turn offers, by the Mac's rules: Codex forks from any finished turn and edits its latest request once
-    /// every turn finished; Claude Code edits its latest message and forks its whole conversation from its latest turn,
-    /// while idle.
     private static func turnOptions(_ turn: RemoteTurn, in entry: Entry) -> [String] {
         let finished = turn.items.first { $0.kind == .turn }.map { $0.status != "running" } ?? false
         let isLast = entry.turns.last?.id == turn.id
@@ -1185,7 +1123,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         return isLast && idle && hasRequest ? ["edit", "fork"] : []
     }
 
-    /// The settings as the composer shows them now: before they were read, each menu reads them first.
     private static func shownSettings(_ entry: Entry) -> [RemoteSetting] {
         entry.settingsRead ? entry.settings : entry.settings.map { setting in
             var setting = setting
@@ -1194,7 +1131,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         }
     }
 
-    /// The slash commands a task's composer offers that may run from elsewhere, in its list's words.
     private static func commands(for entry: Entry) -> [RemoteComposerCommand] {
         switch entry.task.harness {
         case "codex":
@@ -1217,7 +1153,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         }
     }
 
-    /// A new task in a project, replying like any idle task.
     private func startTask(title: String, text: String, project: String?, parent: String?, harness: Harness = .claude) -> String {
         counter += 1
         let id = String(format: "0F1E1%03d-0000-4000-8000-%012d", counter % 1000, counter)
@@ -1229,13 +1164,11 @@ public actor RemoteFixtureBridge: RemoteBridge {
         return id
     }
 
-    /// The plan limit card of the task's latest turn, while the task is idle (§15.17).
     private func latestLimit(in entry: Entry) -> RemoteItem? {
         guard !entry.task.running else { return nil }
         return entry.turns.last?.items.last { $0.kind == .error && $0.errorKind == "usageLimit" }
     }
 
-    /// A limit card the task moved past: it offers nothing any more.
     private func settleLimit(_ limit: RemoteItem, in taskID: String) {
         var settled = limit
         settled.options = nil
@@ -1247,7 +1180,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         tasks[taskID]?.turns.last?.items.last { $0.kind == .approval && $0.requestId == requestID && $0.status == "pending" }
     }
 
-    /// The words a question form's answers come to, or nil when they do not answer its steps.
     static func answerText(_ answers: [RemoteQuestionAnswer], to steps: [RemoteQuestionStep]) -> String? {
         var words: [String] = []
         for step in steps {
@@ -1268,7 +1200,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         return words.joined(separator: "; ")
     }
 
-    /// A question or plan review answered: it joins the work and a short answer finishes the turn.
     private func resolve(_ taskID: String, item: RemoteItem, status: String, reply: String) {
         var answered = item
         answered.status = status
@@ -1292,13 +1223,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         }
     }
 
-    // MARK: - Scripts
-
-    /// A message to a running task goes into its turn when steered (the turn reads it at its next
-    /// step) and otherwise waits in its queue, with the queue chip's actions, until the turn ends; to an
-    /// idle task it starts a turn that replies. A task waiting on a request has the request answered once the
-    /// message is in, as on the Mac: declined, its handed tab's wait ended, and the turn goes on with a short
-    /// answer.
     private func send(_ text: String, to taskID: String, followUp: RemoteFollowUpMode = .queue) {
         guard let entry = tasks[taskID] else { return }
         counter += 1
@@ -1324,7 +1248,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         startReply(to: text, in: taskID)
     }
 
-    /// A message the running turn takes now, as a sent message in that turn.
     private func steer(_ text: String, into taskID: String) {
         guard let turnID = tasks[taskID]?.turns.last?.id else { return }
         counter += 1
@@ -1333,14 +1256,12 @@ public actor RemoteFixtureBridge: RemoteBridge {
         appendItem(item, to: taskID)
     }
 
-    /// The message's words, with the files that came with it as the reply reads them.
     private static func withFiles(_ text: String, _ files: [RemoteFile]) -> String {
         guard !files.isEmpty else { return text }
         let names = "[" + files.map(\.name).joined(separator: ", ") + "]"
         return text.isEmpty ? names : "\(text) \(names)"
     }
 
-    /// The message's words, with how many images came with it as the reply reads them.
     private static func withImages(_ text: String, _ count: Int) -> String {
         guard count > 0 else { return text }
         let images = count == 1 ? "1 image" : "\(count) images"
@@ -1419,7 +1340,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         }
     }
 
-    /// A new request in the approval or question task, as after the person asked again on the Mac.
     private func askAgain(_ taskID: String) {
         guard tasks[taskID]?.task.running == false else { return }
         counter += 1
@@ -1448,7 +1368,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
             tasks[taskID]?.pendingRequest = (requestID, .input)
         } else if taskID == ID.handoff {
             let requestID = "handoff_fixture_\(counter)"
-            // The sign-in page again, for the next try.
             browser.signOut()
             browserChanged(picture: true)
             tasks[taskID]?.turns.append(RemoteTurn(id: turnID, items: [
@@ -1511,8 +1430,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         }
     }
 
-    /// The release build's output, a line at a time while its answer streams, as a running command's body (§15.31);
-    /// all of it once printed.
     private func printBuild(_ command: RemoteItem) async -> String {
         var command = command
         var output = ""
@@ -1526,8 +1443,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         return output
     }
 
-    /// The stop button: the running script ends, what ran stops, a waiting request expires, and the
-    /// turn ends interrupted; a message queued behind it is taken next unless the caller sends its own.
     private func stop(_ taskID: String, takingQueue: Bool = true) {
         scripts[taskID]?.cancel()
         scripts[taskID] = nil
@@ -1551,7 +1466,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         finishTurn(taskID, turnID: turn.id, status: "interrupted", takingQueue: takingQueue)
     }
 
-    /// Writes `text` into an answer a few words at a time.
     private func stream(_ text: String, id: String, turnID: String, in taskID: String, wordDelay: Double = 0.06) async {
         var item = RemoteItem(id: id, turnId: turnID, kind: .assistant)
         item.role = "answer"
@@ -1569,8 +1483,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         replaceItem(item, in: taskID)
     }
 
-    /// Ends the turn. A message queued behind it is taken next; otherwise the approval, question and
-    /// release tasks start over 30 seconds later, so each can be tried again.
     private func finishTurn(_ taskID: String, turnID: String, status: String, takingQueue: Bool = true) {
         guard var entry = tasks[taskID], let index = entry.turns.firstIndex(where: { $0.id == turnID }),
               let header = entry.turns[index].items.firstIndex(where: { $0.kind == .turn }) else { return }
@@ -1645,8 +1557,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         tasks[taskID] = Self.withState(entry)
     }
 
-    /// The task's attention, mark and request as the Mac's sidebar would read them. A turn waiting
-    /// on a request is still running, so the stop button applies, as on the Mac.
     private static func withState(_ entry: Entry) -> Entry {
         var entry = entry
         let failed = entry.turns.last?.items.contains { $0.kind == .error } == true
@@ -1671,7 +1581,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
     private func changed(_ taskID: String) {
         handler?(.tasks)
         handler?(.conversation(taskID))
-        // A schedule shows whether the task of its latest run still works.
         if schedules.contains(where: { $0.latestTaskID == taskID }) { handler?(.schedules) }
     }
 
@@ -1679,10 +1588,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         try? await Task.sleep(for: .seconds(seconds / speed))
     }
 
-    // MARK: - Fixture schedules (§15.21)
-
-    /// Every morning, with a run that started the crash report task; a paused one that continues the footer task;
-    /// one that turned itself off after three failed starts; and a one-off that ran in Chats.
     private static func schedules(now: Date) -> [Schedule] {
         let calendar = Calendar.current
         func latest(_ hour: Int, daysBack: Int = 0) -> Date {
@@ -1715,7 +1620,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         return false
     }
 
-    /// The next time it runs on its own: nil while it is off, and for a one-off whose moment passed.
     private static func nextRun(of schedule: Schedule, after now: Date) -> Date? {
         guard schedule.enabled else { return nil }
         let calendar = Calendar.current
@@ -1748,7 +1652,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         }
     }
 
-    /// The Mac's words for when it runs, in English.
     private static func whenText(_ when: Schedule.When, now: Date) -> String {
         func time(_ hour: Int, _ minute: Int) -> String {
             let date = Calendar.current.date(bySettingHour: hour, minute: minute, second: 0, of: now) ?? now
@@ -1767,7 +1670,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         }
     }
 
-    /// The Mac's status line: when it runs next, or why it does not.
     private static func status(_ schedule: Schedule, next: Date?, now: Date) -> String {
         if schedule.starting { return "Starting a run…" }
         switch schedule.stop {
@@ -1779,7 +1681,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         return next.map { "Next run \(moment($0, now: now))" } ?? "No next run"
     }
 
-    /// "Today at 9:00 AM", "Sat 9:00 AM" within the week, else the date, as the Mac writes a moment.
     private static func moment(_ date: Date, now: Date, relative: Bool = true) -> String {
         let calendar = Calendar.current
         let formatter = DateFormatter()
@@ -1796,8 +1697,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         }
         return formatter.string(from: date)
     }
-
-    // MARK: - Fixture content
 
     private enum Harness: CaseIterable {
         case claude
@@ -1843,7 +1742,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         return task
     }
 
-    /// The new-task screen's settings for a harness, as the Mac's menus name them (§15.16).
     private static func settings(for harness: Harness) -> [RemoteSetting] {
         typealias Choice = RemoteSetting.Choice
         switch harness {
@@ -1874,7 +1772,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         }
     }
 
-    /// A task's composer settings, as the Mac's bottom row names them (§15.23): its permissions, then the model menu.
     private static func taskSettings(for harness: Harness) -> [RemoteSetting] {
         typealias Choice = RemoteSetting.Choice
         let menu = settings(for: harness).filter { $0.id != "permissionMode" }.map { setting in
@@ -1914,8 +1811,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         }
     }
 
-    /// The limit card's list for the plan limit task: its account now, one that shares its history
-    /// with most of its limit left, and one signed out (§15.17).
     private static func accounts(current: String) -> [RemoteAccount] {
         let reset = RemoteJSON.milliseconds(Date().addingTimeInterval(2 * 3600))
         let week = RemoteJSON.milliseconds(Date().addingTimeInterval(4 * 86_400))
@@ -2049,6 +1944,7 @@ public actor RemoteFixtureBridge: RemoteBridge {
         item.detail = "Sign in to GitHub so I can publish the release notes."
         item.options = [RemoteHandoffAnswer.done.rawValue, RemoteHandoffAnswer.decline.rawValue]
         item.tabId = RemoteFixtureTabs.signInTab
+        item.codeField = RemoteHandoffCodeField(site: "github.com")
         return item
     }
 
@@ -2104,8 +2000,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         return RemoteTurn(id: turnID, items: items)
     }
 
-    /// The person's request, then three turns the person did not start (§6.2 `sender`): its parent task's message with
-    /// the person's words it passed on, a background command's notice, and a check-in Claude Code's own schedule sent.
     private static func childTurns(now: Date) -> [RemoteTurn] {
         var parent = user("child-2", "Check the footer at 320 pt as well, and tell me which links wrap.")
         parent.sender = RemoteSender(kind: "task", name: "Fix the footer links", relation: "parent", taskId: ID.idle, quotes: [
@@ -2117,7 +2011,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
             + "and list the pages they are on so the next check-in can compare.")
         checkIn.scheduled = true
         checkIn.sender = RemoteSender(kind: "claudeSchedule")
-        // The person's screenshots: one the Mac made a preview of, and one it could not read (§15.24).
         var request = user("child-1", "Check the footer at 375 pt")
         request.imageCount = 2
         request.images = [RemoteFixtureFullDetail.footer(width: 375)]
@@ -2133,14 +2026,12 @@ public actor RemoteFixtureBridge: RemoteBridge {
         ]
     }
 
-    /// A finished turn that `message` opened.
     private static func finishedTurn(_ turnID: String, message: RemoteItem, answer text: String, now: Date) -> RemoteTurn {
         var turn = finishedTurn(turnID, prompt: message.text ?? "", answer: text, now: now)
         turn.items[0] = message
         return turn
     }
 
-    /// The footer task's turn, which checked the small phones with a Codex subagent run in "Check the footer on mobile".
     private static func footerTurn(now: Date) -> RemoteTurn {
         var turn = finishedTurn("footer-1", prompt: "Find the footer links that 404", answer: footerAnswer, now: now,
                                 suggestion: true)
@@ -2287,7 +2178,6 @@ public actor RemoteFixtureBridge: RemoteBridge {
         guard number == 30 else {
             return RemoteTurn(id: turnID, items: [user(turnID, "Summarize crash report \(number)"), header, command, summary])
         }
-        // The last one, after a compaction and on another model, thinks before it answers.
         let notes = RemoteFixtureFullDetail.crashNotes(turnID)
         header.workCount = 2
         return RemoteTurn(id: turnID, items: [user(turnID, "Summarize crash report \(number)")] + notes.notices

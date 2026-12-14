@@ -1,18 +1,15 @@
 import Foundation
 
-/// Carries an answerable permission request and its answer across the Yardlet Harness Protocol
-/// boundary. YHP v1 has no field for a provider question or a submitted plan, so both travel as
-/// declared `yardlet.compat` values rather than being flattened into the request's `input`. The
-/// tool call a request belongs to and the change it would make travel the same way.
 enum PermissionStructureCoding {
     static let questionsKey = "yardlet.compat.permissionQuestions"
     static let planKey = "yardlet.compat.permissionPlan"
+    static let formKey = "yardlet.compat.permissionForm"
+    static let formAnswerKey = "yardlet.compat.permissionFormAnswer"
     static let answersKey = "yardlet.compat.permissionAnswers"
     static let toolCallIDKey = "yardlet.compat.permissionToolCallID"
     static let previewKey = "yardlet.compat.permissionPreview"
     static let requiresInAppAnswerKey = "yardlet.compat.permissionRequiresInAppAnswer"
 
-    /// Every `yardlet.compat` value a request carries across the boundary.
     static func extensionValues(for request: PermissionRequest) -> [String: JSONValue] {
         var values = extensionValues(for: request.structured)
         if let toolCallID = request.toolCallID { values[toolCallIDKey] = .string(toolCallID) }
@@ -42,6 +39,7 @@ enum PermissionStructureCoding {
         switch structure {
         case .questions: .question
         case .plan: .plan
+        case .mcpForm: .question
         case nil: .tool
         }
     }
@@ -54,6 +52,10 @@ enum PermissionStructureCoding {
             return [questionsKey: .array(questions.map(encode))]
         case let .plan(plan):
             return [planKey: .string(plan)]
+        case let .mcpForm(schema, order):
+            var form: [String: JSONValue] = ["schema": schema]
+            if let order { form["order"] = .array(order.map(JSONValue.string)) }
+            return [formKey: .object(form)]
         case nil:
             return [:]
         }
@@ -69,11 +71,24 @@ enum PermissionStructureCoding {
         if let plan = extensionValues[planKey]?.stringValue, !plan.isEmpty {
             return .plan(plan)
         }
+        if let form = extensionValues[formKey], let schema = form["schema"] {
+            return .mcpForm(schema: schema, order: form["order"]?.arrayValue?.compactMap(\.stringValue))
+        }
         return nil
     }
 
-    /// The answers a host submitted, carried on the response's `updatedInput` so the wrapped
-    /// adapter receives the same domain value the card produced.
+    static func updatedInput(form action: CodexMCPElicitationAction, content: JSONValue?) -> JSONValue {
+        var answer: [String: JSONValue] = ["action": .string(action.rawValue)]
+        if let content { answer["content"] = content }
+        return .object([formAnswerKey: .object(answer)])
+    }
+
+    static func formAnswer(from updatedInput: JSONValue?) -> PermissionStructuredAnswer? {
+        guard let answer = updatedInput?[formAnswerKey],
+              let action = answer["action"]?.stringValue.flatMap(CodexMCPElicitationAction.init(rawValue:)) else { return nil }
+        return .form(action: action, content: action == .accept ? answer["content"] : nil)
+    }
+
     static func updatedInput(for answers: [PermissionQuestionAnswer]) -> JSONValue {
         .object([answersKey: .array(answers.map(encode))])
     }
@@ -83,8 +98,6 @@ enum PermissionStructureCoding {
         return entries.compactMap(decodeAnswer)
     }
 
-    /// A tool call's asked questions and recorded answers (`HarnessActivity.answeredQuestions`), as a
-    /// tool call carries them across the boundary.
     static func encode(_ answered: HarnessAnsweredQuestions) -> JSONValue {
         var value: [String: JSONValue] = [
             "questions": .array(answered.questions.map(encode)),

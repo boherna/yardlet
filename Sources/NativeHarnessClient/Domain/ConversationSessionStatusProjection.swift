@@ -76,8 +76,6 @@ enum ConversationSessionStatusProjection {
         }
     }
 
-    /// Providers do not agree on whether reasoning levels are advertised low-to-high or
-    /// high-to-low. The shared menu should always present them from lower to higher effort.
     static func orderedReasoningChoices(
         _ choices: [ProviderCapabilityChoice]
     ) -> [ProviderCapabilityChoice] {
@@ -121,6 +119,7 @@ enum ConversationSessionStatusProjection {
         case "xhigh", "extra high": 5
         case "max": 6
         case "ultra": 7
+        case "persistent": 8
         default: nil
         }
     }

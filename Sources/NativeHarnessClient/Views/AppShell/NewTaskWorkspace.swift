@@ -1,19 +1,9 @@
 import SwiftUI
 
-/// The new-task screen with the panels a task's screen has: the terminal below it and the side panel
-/// beside it (the launcher, the browser, files and other tasks' conversations), in the folder the
-/// draft starts in, or the home folder before there is one (the Claude app's New session terminal
-/// opens in the chosen folder, else in the home folder). The task the screen starts takes them over,
-/// shell and pages as they are (`AppModel.handOffDraftWorkspace`), as the Codex app's thread takes
-/// over its draft's tabs.
-///
-/// Leaving the screen leaves its terminal's shells running, as leaving a task leaves the task's; the
-/// side panel's tabs and the browser's pages stay with the draft.
 struct NewTaskWorkspace<Home: View>: View {
     let draft: NewTaskDraft
     @Bindable var workspaceState: TaskWorkspaceState
     var focusedSurface: FocusState<TaskSurface?>.Binding
-    /// Other tasks' conversations as side-panel tabs.
     var sidePanelTasks: SidePanelTaskServices? = nil
     @ViewBuilder let home: () -> Home
     @Environment(\.terminalShellLaunch) private var terminalShellLaunch
@@ -23,8 +13,6 @@ struct NewTaskWorkspace<Home: View>: View {
 
     private var panels: Navigation.PanelState { workspaceState.panels }
 
-    /// Where the terminal, the Files panel and a restart in the folder open. Read here, so a folder
-    /// chosen on the screen redraws this view and not the window around it.
     private var folder: URL {
         draft.workspaceURL ?? FileManager.default.homeDirectoryForCurrentUser
     }
@@ -37,14 +25,12 @@ struct NewTaskWorkspace<Home: View>: View {
             onReturnToChat: closeSidePanel,
             onCloseTrailing: closeSidePanel,
             onCloseTerminal: closeTerminal,
-            // The new-task screen is no conversation to keep wide: under a floating panel, all of it keeps clear.
             chat: { home().clearOfFloatingPanel() },
             rail: { EmptyView() },
             trailing: { trailing.environment(\.workSurfaceNavigation, navigation) },
             bottom: { terminal(inSidePanel: false) }
         )
         .onDisappear { workspaceState.leaveTerminal() }
-        // The terminal goes where Settings now put it.
         .onChange(of: terminalLocation, initial: true) { _, raw in
             workspaceState.setPanels(Navigation.relocatingTerminal(panels, to: TerminalLocation(rawValue: raw) ?? .bottom))
         }
@@ -66,26 +52,24 @@ struct NewTaskWorkspace<Home: View>: View {
                 onRemovePage: { workspaceState.browserTabs.removeVisited($0) },
                 onClose: { closeTab(Navigation.launcherID) })
         } else if let shown, let taskID = Navigation.taskID(inTab: shown) {
-            // A tab whose task was archived or deleted closes.
             if let sidePanelTasks, let record = sidePanelTasks.record(taskID) {
                 sidePanelTasks.tab(record) { closeTab(shown) }
             } else {
                 Color.clear.onAppear { closeTab(shown) }
             }
-        } else if shown == "files" {
-            FilesPane(workspaceURL: folder, state: workspaceState.files, onClose: { closeTab("files") })
+        } else if let tab = workspaceState.shownFileTab {
+            TaskFilesPane(workspaceURL: folder, workspace: workspaceState, tab: tab, onClose: { closeTab(tab.id) },
+                          openInBrowser: { openPage($0.absoluteString) })
                 .id(folder)
         } else if let key = Navigation.browserKey(inTab: shown) {
             browser(key)
         } else if shown == Navigation.terminalID {
             terminal(inSidePanel: true)
         } else if let shown {
-            // What needs a task (Review, a side chat) is not offered here.
             Color.clear.onAppear { closeTab(shown) }
         }
     }
 
-    /// One of the screen's browser tabs, which the task it starts takes over, pages and all.
     @ViewBuilder
     private func browser(_ key: UUID) -> some View {
         if let client = workspaceState.browserClient {
@@ -101,19 +85,16 @@ struct NewTaskWorkspace<Home: View>: View {
         }
     }
 
-    /// The launcher's and the + menu's Browser, and ⌘T on a page: a new browser tab.
     private func openNewBrowserTab() {
         guard workspaceState.openBrowserTab() != nil else { return NSSound.beep() }
         workspaceState.keyboardFocus.move(to: .browser)
     }
 
-    /// A page the launcher offers, in a new browser tab.
     private func openPage(_ address: String) {
         guard let url = URL(string: address), workspaceState.openBrowserPage(url) else { return NSSound.beep() }
         workspaceState.keyboardFocus.move(to: .browser)
     }
 
-    /// The screen's terminal, below it or as the side panel's Terminal tab (`TerminalLocation`).
     private func terminal(inSidePanel: Bool) -> some View {
         let _ = workspaceState.terminalRevision
         let session = workspaceState.terminal(in: folder, launch: terminalShellLaunch, taskID: nil)
@@ -136,13 +117,13 @@ struct NewTaskWorkspace<Home: View>: View {
 
     private var navigation: WorkSurfaceNavigation {
         let tasks = sidePanelTasks
-        let filePath = workspaceState.files.preferences.selectedPath
+        let filePaths = workspaceState.openFilePaths
         return WorkSurfaceNavigation(
             tabs: panels.trailingTabs.compactMap { id in
                 if let taskID = Navigation.taskID(inTab: id) {
                     return tasks?.record(taskID).map { TaskSidePanelTabs.taskTab($0) }
                 }
-                return TaskSidePanelTabs.tab(id, selectedFilePath: filePath, browserTabs: workspaceState.browserTabs)
+                return TaskSidePanelTabs.tab(id, filePaths: filePaths, browserTabs: workspaceState.browserTabs)
             },
             activeID: panels.trailingSurfaceID,
             choices: TaskSidePanelTabs.draftChoices,
@@ -157,7 +138,6 @@ struct NewTaskWorkspace<Home: View>: View {
         )
     }
 
-    /// A tab in the strip only shows its panel; it never starts a shell.
     private func showTab(_ id: String) {
         workspaceState.setPanels(Navigation.showing(id, in: panels))
         workspaceState.keyboardFocus.move(to: .visibleContent(in: workspaceState.panels))
@@ -166,7 +146,6 @@ struct NewTaskWorkspace<Home: View>: View {
     private func open(_ id: String) {
         if id == Navigation.browserChoiceID { return openNewBrowserTab() }
         guard id == TaskSurface.terminal.rawValue else { return showTab(id) }
-        // The terminal opens below the screen; a launcher it was chosen from has done its job.
         var next = panels
         if next.trailingSurfaceID == Navigation.launcherID {
             next = Navigation.closingTrailingTab(Navigation.launcherID, in: next)
@@ -179,7 +158,6 @@ struct NewTaskWorkspace<Home: View>: View {
         closeTabs([id])
     }
 
-    /// Closing a browser tab closes its page; the panel moves to the tab used before, as for any tab.
     private func closeTabs(_ ids: [String]) {
         workspaceState.closeSidePanelTabs(ids)
         focusedSurface.wrappedValue = nil

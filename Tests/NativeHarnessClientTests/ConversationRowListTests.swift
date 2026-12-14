@@ -7,7 +7,7 @@ import XCTest
 final class ConversationRowListTests: XCTestCase {
     @MainActor
     private final class History {
-        let turns = TranscriptConversationProjection.presentation(
+        var turns = TranscriptConversationProjection.presentation(
             from: LongConversationFixture.claude(turns: 240), harness: .claudeCode,
             status: .completed, latestTurnIsComplete: true).turns
         let renderState = ConversationRenderState()
@@ -81,6 +81,18 @@ final class ConversationRowListTests: XCTestCase {
             XCTAssertEqual(controller.scrollView.contentView.bounds, before)
         }
 
+        let last = try XCTUnwrap(turns.indices.last)
+        let originalTail = try XCTUnwrap(tracker.rowFrame?(turns[last].id))
+        XCTAssertFalse(history.turns[last].answers.isEmpty)
+        history.turns[last].answers[0].kind = .answer(
+            text: String(repeating: "A revised paragraph changes the height of this answer.\n\n", count: 24),
+            isStreaming: false
+        )
+        ViewBodyCensus.reset()
+        controller.update(history.list(), environment: environment)
+        XCTAssertGreaterThan(ViewBodyCensus[.conversationRowLaidOut], 0)
+        XCTAssertGreaterThan(try XCTUnwrap(tracker.rowFrame?(turns[last].id)).height, originalTail.height)
+
         controller.pauseFollowing()
         controller.restore(.anchor(turns[40].id))
         let row = try XCTUnwrap(tracker.rowFrame?(turns[40].id))
@@ -96,8 +108,6 @@ final class ConversationRowListTests: XCTestCase {
         let last = try XCTUnwrap(history.tracker.rowFrame?(history.turns[239].id))
         let clip = controller.scrollView.contentView
         let document = try XCTUnwrap(controller.scrollView.documentView)
-        // At the ideal bottom the overscan starts exactly at the last row. The actual clip
-        // starts a quarter point earlier and reaches into the unvisited penultimate row.
         let height = (last.height + ConversationLayout.turnSpacing + ConversationLayout.bottomPadding) / 2
         clip.postsBoundsChangedNotifications = false
         clip.bounds = CGRect(x: 0, y: document.frame.height - height - 0.25, width: clip.bounds.width, height: height)
@@ -105,7 +115,6 @@ final class ConversationRowListTests: XCTestCase {
         XCTAssertFalse(history.requested.contains(238))
         controller.update(list, environment: .init())
         XCTAssertTrue(history.requested.contains(238))
-        // Refining the estimate can move the pinned end. Cross the same seam at its measured position.
         clip.setBoundsOrigin(NSPoint(x: 0, y: document.frame.height - height - 0.25))
         controller.update(list, environment: .init())
         let cells = document.subviews.compactMap { $0 as? ConversationRowCell }
@@ -152,7 +161,6 @@ final class ConversationRowListTests: XCTestCase {
         controller.update(history.list(), environment: .init())
         let document = try XCTUnwrap(scroll.documentView)
         let beyondEnd = document.frame.height - clip.bounds.height + 12
-        // AppKit allows these origins during a trackpad gesture, but constrains synthetic scrolls.
         clip.stretching = true
         clip.scroll(to: NSPoint(x: 0, y: beyondEnd))
         NotificationCenter.default.post(name: NSView.boundsDidChangeNotification, object: clip)
@@ -173,14 +181,54 @@ final class ConversationRowListTests: XCTestCase {
         XCTAssertEqual(controller.scrollView.contentView.bounds.maxY, document.frame.height, accuracy: 1)
     }
 
+    func testDeferredHostingReleaseYieldsBetweenBatchesAndRetainsReentrantEvictions() async throws {
+        @MainActor final class Eviction {
+            let onRelease: () -> Void
+            init(_ onRelease: @escaping () -> Void) { self.onRelease = onRelease }
+            isolated deinit { onRelease() }
+        }
+
+        var now = ContinuousClock.now
+        let queue = DeferredHostingRelease(now: { now })
+        var released = 0
+        var nestedReleased = false
+        for _ in 0..<5 {
+            queue.enqueue(Eviction {
+                released += 1
+                now += .milliseconds(2)
+                if released == 1 {
+                    queue.enqueue(Eviction { nestedReleased = true })
+                }
+            })
+        }
+        XCTAssertEqual(released, 0)
+        await withCheckedContinuation { done in
+            DispatchQueue.main.async {
+                XCTAssertEqual(released, 2)
+                XCTAssertFalse(nestedReleased)
+                done.resume()
+            }
+        }
+        try await waitUntil { released == 5 && nestedReleased }
+    }
+
     func testTaskSurfaceHostAndTurnCacheDeferEvictedHostings() async throws {
         let tasks = TaskSurfaceHostings()
         let render = ConversationRenderState()
         let holder = NSObject()
+        let list = mount()
+        let history = History()
+        list.update(history.list(), environment: .init())
+        let document = try XCTUnwrap(list.scrollView.documentView)
+        let rowID = try XCTUnwrap((document.subviews.last as? ConversationRowCell)?.rowID)
+        weak var row = history.renderState.hosting(for: rowID, holder: list)
+        XCTAssertFalse(document.subviews.isEmpty)
         weak var task: NSHostingView<AnyView>?
         weak var turn: ConversationTurnHosting?
         autoreleasepool {
-            task = tasks.hosting(for: UUID()).0
+            let (hosting, presence) = tasks.hosting(for: UUID())
+            task = hosting
+            presence.register(list)
             turn = render.hosting(for: "first", holder: holder)
             turn?.holder = nil
             for _ in 0..<ConversationRenderState.recentLimit {
@@ -190,6 +238,11 @@ final class ConversationRowListTests: XCTestCase {
         }
         XCTAssertNotNil(task)
         XCTAssertNotNil(turn)
-        try await waitUntil { task == nil && turn == nil }
+        XCTAssertFalse(document.subviews.isEmpty)
+        try await waitUntil {
+            if !document.subviews.isEmpty { XCTAssertNotNil(task, "The outer hosting must outlive its rows") }
+            return task == nil && turn == nil && row == nil
+        }
+        XCTAssertTrue(document.subviews.isEmpty)
     }
 }

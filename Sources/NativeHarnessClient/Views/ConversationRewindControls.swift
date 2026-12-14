@@ -21,7 +21,6 @@ struct ConversationRewindActions {
 }
 
 struct ConversationEditBanner: View {
-    /// The provider has not taken the edit yet, so it can still be cancelled.
     let canCancel: Bool
     let onCancel: () -> Void
     var body: some View {
@@ -106,12 +105,11 @@ struct ClaudeFileRewindSheet: View {
         }
     }
 
-    /// A checkpoint's message as the conversation reads it: a shell command's summary, or what
-    /// another task sent, under its sender, as the composer's queue shows it.
     private static func summary(_ text: String) -> String {
         if let message = TaskMessage.parse(text) {
             return L10n.format("%@: %@", message.senderLabel, message.body)
         }
+        if let notice = YardletSystemNotice.parse(text) { return notice.label }
         return ClaudeBashMessage.summary(of: text) ?? text
     }
 

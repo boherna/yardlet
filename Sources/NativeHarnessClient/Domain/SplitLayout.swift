@@ -1,13 +1,10 @@
 import Foundation
 
-/// Side by side (`horizontal`) or stacked (`vertical`).
 enum SplitAxis: String, Codable, Sendable {
     case horizontal
     case vertical
 }
 
-/// Where a split places the new pane relative to the pane it splits. The menu and shortcuts
-/// split right and down; a dropped task can land on any of the four sides.
 enum SplitDirection: String, Codable, Sendable, CaseIterable {
     case right
     case down
@@ -18,7 +15,6 @@ enum SplitDirection: String, Codable, Sendable, CaseIterable {
     var placesAfter: Bool { self == .right || self == .down }
 }
 
-/// Keyboard pane navigation inside one split view.
 enum PaneFocusDirection: String, Codable, Sendable, CaseIterable {
     case left
     case right
@@ -26,27 +22,33 @@ enum PaneFocusDirection: String, Codable, Sendable, CaseIterable {
     case down
 }
 
-/// One pane is one session. A pane without a session shows the new-task composer rather than
-/// becoming an independent conversation-free surface.
+struct RemoteTaskRef: Codable, Hashable, Sendable {
+    var hostID: String
+    var taskID: UUID
+}
+
 struct SplitPane: Identifiable, Codable, Hashable, Sendable {
     var id: UUID
     var sessionID: UUID?
+    var agent: PersonalAgentIdentity?
+    var remote: RemoteTaskRef?
 
-    init(id: UUID = UUID(), sessionID: UUID? = nil) {
+    init(id: UUID = UUID(), sessionID: UUID? = nil, agent: PersonalAgentIdentity? = nil, remote: RemoteTaskRef? = nil) {
         self.id = id
         self.sessionID = sessionID
+        self.agent = sessionID == nil ? agent : nil
+        self.remote = sessionID == nil && agent == nil ? remote : nil
     }
+
+    var isEmpty: Bool { sessionID == nil && agent == nil && remote == nil }
 }
 
-/// A pane arrangement as a split tree, the model tmux, iTerm, and editor groups use. A branch
-/// lays its children along one axis and shares that axis by `fractions`; any pane can split
-/// again, so there is no fixed grid.
 indirect enum SplitNode: Codable, Hashable, Sendable {
     case pane(SplitPane)
     case branch(axis: SplitAxis, children: [SplitNode], fractions: [Double])
 
     private enum CodingKeys: String, CodingKey {
-        case kind, id, sessionID, axis, children, fractions
+        case kind, id, sessionID, agent, remote, axis, children, fractions
     }
 
     init(from decoder: Decoder) throws {
@@ -60,7 +62,9 @@ indirect enum SplitNode: Codable, Hashable, Sendable {
         } else {
             self = .pane(SplitPane(
                 id: try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID(),
-                sessionID: try container.decodeIfPresent(UUID.self, forKey: .sessionID)
+                sessionID: try container.decodeIfPresent(UUID.self, forKey: .sessionID),
+                agent: try? container.decodeIfPresent(PersonalAgentIdentity.self, forKey: .agent),
+                remote: try? container.decodeIfPresent(RemoteTaskRef.self, forKey: .remote)
             ))
         }
     }
@@ -72,6 +76,8 @@ indirect enum SplitNode: Codable, Hashable, Sendable {
             try container.encode("pane", forKey: .kind)
             try container.encode(pane.id, forKey: .id)
             try container.encodeIfPresent(pane.sessionID, forKey: .sessionID)
+            try container.encodeIfPresent(pane.agent, forKey: .agent)
+            try container.encodeIfPresent(pane.remote, forKey: .remote)
         case let .branch(axis, children, fractions):
             try container.encode("branch", forKey: .kind)
             try container.encode(axis, forKey: .axis)
@@ -80,9 +86,6 @@ indirect enum SplitNode: Codable, Hashable, Sendable {
         }
     }
 
-    // MARK: - Reading
-
-    /// Panes in reading order: left to right, then top to bottom within each branch.
     var panes: [SplitPane] {
         switch self {
         case let .pane(pane): [pane]
@@ -90,7 +93,6 @@ indirect enum SplitNode: Codable, Hashable, Sendable {
         }
     }
 
-    /// Each pane's rectangle inside `bounds`, used for directional focus movement.
     func frames(in bounds: SplitRect = .unit) -> [UUID: SplitRect] {
         switch self {
         case let .pane(pane):
@@ -111,10 +113,6 @@ indirect enum SplitNode: Codable, Hashable, Sendable {
         }
     }
 
-    // MARK: - Changes
-
-    /// Places `newPane` beside `target`. A branch already laid along the split's axis gains a
-    /// sibling that takes half of the target's share; otherwise the target becomes a new branch.
     func splitting(_ target: UUID, direction: SplitDirection, with newPane: SplitPane) -> SplitNode {
         switch self {
         case let .pane(pane):
@@ -143,8 +141,6 @@ indirect enum SplitNode: Codable, Hashable, Sendable {
         }
     }
 
-    /// Removes a pane. A branch left with one child is replaced by that child, and a child branch
-    /// that ends up on its parent's axis merges into the parent, so the tree stays minimal.
     func removing(_ target: UUID) -> SplitNode? {
         switch self {
         case let .pane(pane):
@@ -168,7 +164,6 @@ indirect enum SplitNode: Codable, Hashable, Sendable {
         }
     }
 
-    /// Replaces the fractions of the branch at `path` (child indexes from the root).
     func resizing(at path: [Int], fractions newFractions: [Double]) -> SplitNode {
         guard case let .branch(axis, children, fractions) = self else { return self }
         guard let first = path.first else {
@@ -181,8 +176,6 @@ indirect enum SplitNode: Codable, Hashable, Sendable {
         return .branch(axis: axis, children: resized, fractions: fractions)
     }
 
-    /// Repairs a decoded or edited tree: fractions match children and sum to one, empty branches
-    /// disappear, single-child branches collapse, and same-axis child branches merge upward.
     func normalized() -> SplitNode? {
         switch self {
         case .pane:
@@ -213,7 +206,6 @@ indirect enum SplitNode: Codable, Hashable, Sendable {
     }
 }
 
-/// A rectangle in the split view's unit square.
 struct SplitRect: Equatable, Sendable {
     static let unit = SplitRect(x: 0, y: 0, width: 1, height: 1)
 
@@ -228,15 +220,10 @@ struct SplitRect: Equatable, Sendable {
     var midY: Double { y + height / 2 }
 }
 
-/// A split view: several sessions arranged in one window, shown in the sidebar as one row beside
-/// ordinary task rows. The split owns which session sits in which pane and which pane has focus;
-/// the session layer inside a pane keeps its own panel state.
 struct SplitGroup: Identifiable, Codable, Hashable, Sendable {
     var id: UUID
-    /// A name the user gave the split. Without one, the row reads its sessions' titles.
     var customName: String?
     var isPinned: Bool
-    /// The first session placed. Its project is where the row appears in the sidebar.
     private(set) var anchorSessionID: UUID?
     private(set) var root: SplitNode
     private(set) var focusedPaneID: UUID
@@ -273,8 +260,6 @@ struct SplitGroup: Identifiable, Codable, Hashable, Sendable {
         normalize()
     }
 
-    // MARK: - Reading
-
     var panes: [SplitPane] { root.panes }
 
     var focusedPane: SplitPane {
@@ -285,30 +270,50 @@ struct SplitGroup: Identifiable, Codable, Hashable, Sendable {
 
     var sessionIDs: [UUID] { panes.compactMap(\.sessionID) }
 
-    /// A split exists to show more than one pane; one left means the split has ended.
-    var isComplete: Bool { panes.count > 1 && !sessionIDs.isEmpty }
+    var agent: PersonalAgentIdentity? { panes.lazy.compactMap(\.agent).first }
+
+    var remoteTasks: [RemoteTaskRef] { panes.compactMap(\.remote) }
+
+    var isComplete: Bool { panes.count > 1 && (!sessionIDs.isEmpty || agent != nil || !remoteTasks.isEmpty) }
+
+    var remainingItem: WindowItem {
+        if let agent = focusedPane.agent { return .personalAgent(agent) }
+        if let remote = focusedPane.remote { return .remoteTask(remote) }
+        return (focusedSessionID ?? sessionIDs.first).map(WindowItem.session) ?? agent.map(WindowItem.personalAgent)
+            ?? remoteTasks.first.map(WindowItem.remoteTask) ?? .home
+    }
 
     func pane(hosting sessionID: UUID) -> SplitPane? {
         panes.first { $0.sessionID == sessionID }
     }
 
-    // MARK: - Layout changes
+    func pane(hostingAgent agent: PersonalAgentIdentity) -> SplitPane? {
+        panes.first { $0.agent == agent }
+    }
+
+    func pane(hostingRemote remote: RemoteTaskRef) -> SplitPane? {
+        panes.first { $0.remote == remote }
+    }
 
     @discardableResult
     mutating func split(
         _ direction: SplitDirection,
         from paneID: UUID? = nil,
-        placing sessionID: UUID? = nil
+        placing sessionID: UUID? = nil,
+        agent: PersonalAgentIdentity? = nil,
+        remote: RemoteTaskRef? = nil
     ) -> UUID {
+        if agent != nil, sessionID == nil, panes.count > 1, let held = panes.first(where: { $0.agent != nil }) {
+            closePane(held.id)
+        }
         let target = paneID.flatMap { id in panes.contains { $0.id == id } ? id : nil } ?? focusedPaneID
-        let pane = SplitPane(sessionID: sessionID)
+        let pane = SplitPane(sessionID: sessionID, agent: agent, remote: remote)
         root = root.splitting(target, direction: direction, with: pane)
         focusedPaneID = pane.id
         normalize()
         return pane.id
     }
 
-    /// Removes a pane and returns it. Focus moves to the pane nearest the removed one.
     @discardableResult
     mutating func closePane(_ id: UUID) -> SplitPane? {
         guard let removed = panes.first(where: { $0.id == id }), panes.count > 1 else { return nil }
@@ -329,8 +334,6 @@ struct SplitGroup: Identifiable, Codable, Hashable, Sendable {
         return true
     }
 
-    /// Moves focus to the nearest pane in `direction`, preferring panes that overlap the current
-    /// pane across the movement axis.
     @discardableResult
     mutating func moveFocus(_ direction: PaneFocusDirection) -> Bool {
         let frames = root.frames()
@@ -358,36 +361,33 @@ struct SplitGroup: Identifiable, Codable, Hashable, Sendable {
         normalize()
     }
 
-    // MARK: - Session placement
-
-    /// Puts a session in a pane, replacing whatever the pane showed.
     mutating func place(_ sessionID: UUID, in paneID: UUID) {
         root = root.mapPanes { pane in
             var pane = pane
-            if pane.id == paneID { pane.sessionID = sessionID }
-            else if pane.sessionID == sessionID { pane.sessionID = nil }
+            if pane.id == paneID {
+                pane.sessionID = sessionID
+                pane.agent = nil
+                pane.remote = nil
+            } else if pane.sessionID == sessionID { pane.sessionID = nil }
             return pane
         }
         focusedPaneID = paneID
         normalize()
     }
 
-    /// Two panes change places: each shows the other's task, and the focus goes with the first's task.
     mutating func swap(_ first: UUID, _ second: UUID) {
         guard let a = panes.first(where: { $0.id == first }), let b = panes.first(where: { $0.id == second }),
               first != second else { return }
         root = root.mapPanes { pane in
             var pane = pane
-            if pane.id == first { pane.sessionID = b.sessionID }
-            else if pane.id == second { pane.sessionID = a.sessionID }
+            if pane.id == first { (pane.sessionID, pane.agent, pane.remote) = (b.sessionID, b.agent, b.remote) }
+            else if pane.id == second { (pane.sessionID, pane.agent, pane.remote) = (a.sessionID, a.agent, a.remote) }
             return pane
         }
         focusedPaneID = second
         normalize()
     }
 
-    /// Removes a session's pane. The split may end up with a single pane, which the owner treats
-    /// as the split having ended.
     mutating func removeSession(_ sessionID: UUID) {
         guard let pane = pane(hosting: sessionID) else { return }
         if panes.count > 1 {
@@ -398,14 +398,54 @@ struct SplitGroup: Identifiable, Codable, Hashable, Sendable {
         }
     }
 
-    /// Restoration drops sessions that no longer exist.
+    mutating func place(agent: PersonalAgentIdentity, in paneID: UUID) {
+        root = root.mapPanes { pane in
+            var pane = pane
+            if pane.id == paneID { pane = SplitPane(id: pane.id, agent: agent) }
+            else if pane.agent != nil { pane.agent = nil }
+            return pane
+        }
+        focusedPaneID = paneID
+        normalize()
+    }
+
+    mutating func removeAgent(_ agent: PersonalAgentIdentity) {
+        guard let pane = pane(hostingAgent: agent) else { return }
+        if panes.count > 1 {
+            closePane(pane.id)
+        } else {
+            root = .pane(SplitPane(id: pane.id))
+            normalize()
+        }
+    }
+
+    mutating func place(remote: RemoteTaskRef, in paneID: UUID) {
+        root = root.mapPanes { pane in
+            if pane.id == paneID { return SplitPane(id: pane.id, remote: remote) }
+            var pane = pane
+            if pane.remote == remote { pane.remote = nil }
+            return pane
+        }
+        focusedPaneID = paneID
+        normalize()
+    }
+
+    mutating func removeRemote(where matches: (RemoteTaskRef) -> Bool) {
+        for pane in panes where pane.remote.map(matches) == true {
+            if panes.count > 1 {
+                closePane(pane.id)
+            } else {
+                root = .pane(SplitPane(id: pane.id))
+                normalize()
+            }
+        }
+    }
+
     mutating func retainSessions(_ known: Set<UUID>) {
         for sessionID in sessionIDs where !known.contains(sessionID) {
             removeSession(sessionID)
         }
     }
-
-    // MARK: - Internals
 
     private func nearestPane(to rect: SplitRect, among frames: [UUID: SplitRect]) -> SplitPane? {
         panes.min { lhs, rhs in
@@ -435,11 +475,19 @@ struct SplitGroup: Identifiable, Codable, Hashable, Sendable {
         var root = self.root.normalized() ?? .pane(SplitPane())
         var usedPanes = Set<UUID>()
         var usedSessions = Set<UUID>()
+        var usedRemotes = Set<RemoteTaskRef>()
+        var hasAgent = false
         root = root.mapPanes { pane in
             var pane = pane
             if !usedPanes.insert(pane.id).inserted { pane.id = UUID() }
             if let sessionID = pane.sessionID, !usedSessions.insert(sessionID).inserted {
                 pane.sessionID = nil
+            }
+            if pane.agent != nil {
+                if pane.sessionID != nil || hasAgent { pane.agent = nil } else { hasAgent = true }
+            }
+            if let remote = pane.remote, pane.sessionID != nil || pane.agent != nil || !usedRemotes.insert(remote).inserted {
+                pane.remote = nil
             }
             return pane
         }
@@ -457,24 +505,37 @@ struct SplitGroup: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
-/// What the window shows: the new-task composer, one task, or a split view.
 enum WindowItem: Codable, Hashable, Sendable {
     case home
     case session(UUID)
     case split(UUID)
+    case personalAgent(PersonalAgentIdentity)
+    case remoteTask(RemoteTaskRef)
 
     private enum CodingKeys: String, CodingKey {
-        case kind, id
+        case kind, id, agent, remote
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        let id = try container.decodeIfPresent(UUID.self, forKey: .id)
+        let id = try? container.decodeIfPresent(UUID.self, forKey: .id)
         switch try container.decodeIfPresent(String.self, forKey: .kind) {
         case "session": self = id.map(WindowItem.session) ?? .home
         case "split": self = id.map(WindowItem.split) ?? .home
+        case "personalAgent":
+            self = (try? container.decodeIfPresent(PersonalAgentIdentity.self, forKey: .agent)).map(WindowItem.personalAgent) ?? .home
+        case "remoteTask":
+            self = (try? container.decodeIfPresent(RemoteTaskRef.self, forKey: .remote)).map(WindowItem.remoteTask) ?? .home
         default: self = .home
         }
+    }
+
+    var personalAgent: PersonalAgentIdentity? {
+        if case let .personalAgent(agent) = self { agent } else { nil }
+    }
+
+    var remoteTask: RemoteTaskRef? {
+        if case let .remoteTask(remote) = self { remote } else { nil }
     }
 
     func encode(to encoder: Encoder) throws {
@@ -488,6 +549,12 @@ enum WindowItem: Codable, Hashable, Sendable {
         case let .split(id):
             try container.encode("split", forKey: .kind)
             try container.encode(id, forKey: .id)
+        case let .personalAgent(agent):
+            try container.encode("personalAgent", forKey: .kind)
+            try container.encode(agent, forKey: .agent)
+        case let .remoteTask(remote):
+            try container.encode("remoteTask", forKey: .kind)
+            try container.encode(remote, forKey: .remote)
         }
     }
 }

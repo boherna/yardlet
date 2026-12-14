@@ -1,9 +1,6 @@
 #if DEBUG
 import AppKit
 
-/// QA without screen or accessibility access: with `YARDLET_QA_TAB_KEYS=<file>`, a fixture launch
-/// lists the menu bar's key equivalents (and any two items sharing one), then sends the menu bar
-/// the key events a keyboard sends for the tab and split keys and writes what each did.
 @MainActor
 enum WindowTabsKeyQA {
     static func runIfRequested(model: AppModel) {
@@ -33,6 +30,7 @@ enum WindowTabsKeyQA {
                 ("⌃Tab", "\t", "\t", 48, [.control]),
                 ("⌃⇧Tab", "\u{19}", "\u{19}", 48, [.control, .shift]),
                 ("⌘T", "t", "t", 17, [.command]),
+                ("⌃Tab", "\t", "\t", 48, [.control]),
                 ("⌘W", "w", "w", 13, [.command]),
                 ("⌘⇧T", "T", "T", 17, [.command, .shift]),
                 ("⌘W", "w", "w", 13, [.command]),
@@ -77,6 +75,8 @@ enum WindowTabsKeyQA {
         func name(_ item: WindowItem) -> String {
             switch item {
             case .home: return "home"
+            case .personalAgent: return "agent"
+            case .remoteTask: return "remote"
             case let .session(id): return model.store.sessions.first { $0.id == id }?.title ?? "?"
             case let .split(id):
                 let split = model.splits.splits.first { $0.id == id }
@@ -85,7 +85,8 @@ enum WindowTabsKeyQA {
         }
         let tabs = model.splits.tabs.map { ($0 == model.splits.selection ? "*" : "") + name($0) }
         let focused = model.store.selectedSession?.title ?? "none"
-        return "tabs=[\(tabs.joined(separator: ", "))] focused=\(focused)"
+        let home = model.splits.selection == .home ? " *home" : ""
+        return "tabs=[\(tabs.joined(separator: ", "))]\(home) focused=\(focused)"
     }
 }
 #endif

@@ -2,9 +2,6 @@ import AppKit
 import XCTest
 @testable import NativeHarnessClient
 
-/// "Unavailable" and the error card belong to the tab on screen and to the move that failed, and go
-/// once a page commits (2026-10-23, a report of "Unavailable" staying while moving between pages).
-/// The host's events are played to the panel's controller as Chromium sends them.
 @MainActor
 final class BrowserLoadErrorTests: XCTestCase {
     private final class FakeConnection: BrowserHostConnection {
@@ -17,7 +14,9 @@ final class BrowserLoadErrorTests: XCTestCase {
     private let connection = FakeConnection()
     private var window: NSWindow?
 
-    private func makePane() throws -> (BrowserHostPaneController, BrowserTab, BrowserHostClient) {
+    private func makePane(
+        before: (BrowserHostPaneController) -> Void = { _ in }
+    ) throws -> (BrowserHostPaneController, BrowserTab, BrowserHostClient) {
         let client = BrowserHostClient(idleGrace: .seconds(60)) { [unowned self] in self.connection }
         let task = UUID()
         let workspace = TaskWorkspaceStore(browserClient: { client }).state(for: task)
@@ -27,6 +26,7 @@ final class BrowserLoadErrorTests: XCTestCase {
         let window = NSWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = view
         self.window = window
+        before(controller)
         controller.attach(view)
         let tab = try XCTUnwrap(client.tab(key: key, forSession: task))
         XCTAssertTrue(controller.tab === tab)
@@ -36,7 +36,6 @@ final class BrowserLoadErrorTests: XCTestCase {
 
     private func send(_ event: BrowserHostEvent) { connection.eventHandler?(event) }
 
-    /// A page that loaded.
     private func page(_ tab: BrowserTab, _ url: String) {
         send(.loading(tab: tab.id, isLoading: true, canGoBack: true, canGoForward: false))
         send(.address(tab: tab.id, url: url))
@@ -44,28 +43,49 @@ final class BrowserLoadErrorTests: XCTestCase {
         send(.loading(tab: tab.id, isLoading: false, canGoBack: true, canGoForward: false))
     }
 
-    /// An error shows from the moment its failed address commits until a page commits elsewhere, in the
-    /// order CEF 154 reports them (seen in the QA bundle's load-errors check).
+    func testThePasswordKeyWaitsForTheLaunchReadAndFollowsTheVault() async throws {
+        let vault = VaultCenter(environment: VaultCenter.Environment(
+            secrets: InMemoryVaultSecretStore([:]), repository: InMemoryVaultRepository(items: []), hmac: MacVault.hmac,
+            isAllowedBuild: true, defaults: .vaultTests()))
+        vault.isEnabled = true
+        let (read, finishRead) = AsyncStream.makeStream(of: VaultCenter.self)
+        var askedEarly = 0
+        let (controller, tab, _) = try makePane { controller in
+            controller.vaultIfPrepared = { askedEarly += 1; return nil }
+            controller.vaultOncePrepared = {
+                var waiting = read.makeAsyncIterator()
+                return await waiting.next()!
+            }
+        }
+        XCTAssertGreaterThan(askedEarly, 0)
+        XCTAssertNil(controller.preparedVault, "nothing reaches the vault before the launch read ends")
+
+        finishRead.yield(vault)
+        try await waitUntil { controller.preparedVault === vault }
+        XCTAssertFalse(controller.showsVaultKey(for: tab.currentURL, in: vault), "no saved sign-in yet")
+
+        let item = VaultItem(name: "App", sites: ["app.test"], username: "ada", hasPassword: true, policy: .always)
+        try await vault.save(item, secret: VaultSecret(password: "not-a-real-password"))
+        XCTAssertTrue(controller.showsVaultKey(for: tab.currentURL, in: vault))
+        vault.isEnabled = false
+        XCTAssertFalse(controller.showsVaultKey(for: tab.currentURL, in: vault))
+    }
+
     func testAnErrorShowsFromItsCommitUntilAPageCommitsElsewhere() throws {
         let (controller, tab, _) = try makePane()
 
-        // An error arriving once nothing loads belongs to a move already replaced: dropped.
         page(tab, "https://app.test/second")
         send(.loadError(tab: tab.id, url: "https://app.test/first", code: -2, message: "net::ERR_FAILED"))
         send(.address(tab: tab.id, url: "https://app.test/first"))
         XCTAssertNil(controller.errorMessage)
         XCTAssertNil(controller.notice)
 
-        // A move that fails before committing (a refused scheme, a 204) leaves the page that works, with
-        // a notice and no card over it.
         send(.loading(tab: tab.id, isLoading: true, canGoBack: true, canGoForward: false))
         send(.loadError(tab: tab.id, url: "x-other://open", code: -302, message: "net::ERR_UNKNOWN_URL_SCHEME"))
         send(.loading(tab: tab.id, isLoading: false, canGoBack: true, canGoForward: false))
         XCTAssertNil(controller.errorMessage)
         XCTAssertEqual(controller.notice, L10n.format("Could not open %@.", "x-other://open"))
 
-        // A refused port: no address change, the error page's load end without a status, then the error
-        // page's own load, aborted, which before 2026-10-23 cleared the real failure.
         let failed = "http://127.0.0.1:9/"
         send(.loading(tab: tab.id, isLoading: true, canGoBack: true, canGoForward: false))
         send(.loadError(tab: tab.id, url: failed, code: -312, message: "net::ERR_UNSAFE_PORT"))
@@ -80,8 +100,6 @@ final class BrowserLoadErrorTests: XCTestCase {
         send(.loadEnd(tab: tab.id, url: failed, status: 200))
         XCTAssertNil(controller.errorMessage, "the server answers again")
 
-        // The error page commits at its address; the same page (a fragment, a trailing slash) keeps it,
-        // and a page committing elsewhere clears it, also history.pushState, which does not load.
         send(.loading(tab: tab.id, isLoading: true, canGoBack: true, canGoForward: false))
         send(.loadError(tab: tab.id, url: "http://localhost:5173/chats", code: -102, message: "net::ERR_CONNECTION_REFUSED"))
         XCTAssertNil(controller.errorMessage, "not before the failed page commits")
@@ -93,7 +111,6 @@ final class BrowserLoadErrorTests: XCTestCase {
         send(.address(tab: tab.id, url: "http://localhost:5173/chats/2"))
         XCTAssertNil(controller.errorMessage, "pushState to another address")
 
-        // The address first, then its error.
         send(.loading(tab: tab.id, isLoading: true, canGoBack: true, canGoForward: false))
         send(.address(tab: tab.id, url: "http://localhost:5173/fail"))
         send(.loadError(tab: tab.id, url: "http://localhost:5173/fail", code: -102, message: "net::ERR_CONNECTION_REFUSED"))

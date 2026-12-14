@@ -1,24 +1,34 @@
 import Foundation
 import YardletAgentTools
 
-/// A `show_widget` call Yardlet answered (docs/CONVERSATION_MEDIA.md, "Views from other harnesses"): the view its
-/// arguments hold, which the call's row draws as its detail. Claude Code and an ACP agent record the call in their own
-/// shapes; what they share is the arguments and Yardlet's answer, which has words only it has
-/// (`WidgetToolCatalog.resultSignature`), so a call the Claude app's own `show_widget` answered stays a tool line.
 struct ConversationWidget: Equatable, Sendable {
     var title: String
     var code: String
 
-    /// The view of a completed call, read when its answer is Yardlet's (short, and with its words) or when an
-    /// ACP harness omitted the tool output on a call whose name is Yardlet's own `show_widget` tool.
     static func of(_ activity: HarnessActivity) -> ConversationWidget? {
         if let result = activity.output {
             guard result.utf8.prefix(longestAnswer + 1).count <= longestAnswer,
-                  result.contains(WidgetToolCatalog.resultSignature) else { return nil }
-        } else {
-            guard activity.outcome != .failed, isYardletShowWidget(activity) else { return nil }
+                  holds(result, WidgetToolCatalog.resultSignature) else { return nil }
+        } else if activity.outcome == .failed {
+            return nil
         }
-        guard case let .object(arguments)? = ConversationAgentRunProjection.arguments(in: activity.input),
+        let mayBeLazy = AgentToolHarnessApproval.mayBeAntigravityLazyCall(kind: activity.kind)
+            && activity.input.map { holds($0, #""ServerName""#) } == true
+        let isNamed = activity.output == nil && isYardletShowWidget(activity)
+        guard mayBeLazy || activity.output != nil || isNamed else { return nil }
+        var input = ConversationAgentRunProjection.arguments(in: activity.input)
+        var lazilyCalled = false
+        if mayBeLazy,
+           let call = AgentToolHarnessApproval.antigravityLazyCall(kind: activity.kind, title: activity.title,
+                                                                   input: input) {
+            guard call.tool == WidgetToolCatalog.showWidget else { return nil }
+            input = call.arguments
+            lazilyCalled = true
+        }
+        if activity.output == nil {
+            guard lazilyCalled || isNamed else { return nil }
+        }
+        guard case let .object(arguments)? = input,
               case let .string(code)? = arguments[WidgetToolCatalog.widgetCode],
               !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               code.utf8.count <= WidgetToolCatalog.maximumCodeLength else { return nil }
@@ -27,6 +37,25 @@ struct ConversationWidget: Equatable, Sendable {
         return ConversationWidget(
             title: String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(WidgetToolCatalog.maximumTitleLength)),
             code: code)
+    }
+
+    private static func holds(_ text: String, _ part: String) -> Bool {
+        var text = text, part = part
+        return part.withUTF8 { part in
+            text.withUTF8 { text in
+                guard let first = part.first, part.count <= text.count else { return part.isEmpty }
+                var start = 0
+                while start <= text.count - part.count {
+                    if text[start] == first {
+                        var offset = 1
+                        while offset < part.count, text[start + offset] == part[offset] { offset += 1 }
+                        if offset == part.count { return true }
+                    }
+                    start += 1
+                }
+                return false
+            }
+        }
     }
 
     private static func isYardletShowWidget(_ activity: HarnessActivity) -> Bool {
@@ -38,10 +67,6 @@ struct ConversationWidget: Equatable, Sendable {
         return false
     }
 
-    /// Recognizes Yardlet's namespaced `show_widget` tool names across MCP/ACP naming conventions
-    /// (`mcp__yardlet__show_widget`, `mcp_yardlet_<hex>_show_widget`, `yardlet/show_widget`,
-    /// `yardlet:show_widget`, `yardlet__show_widget`, `yardlet.show_widget`, `yardlet_show_widget`)
-    /// without matching bare or non-Yardlet `show_widget` tools.
     private static func isYardletShowWidgetToken(_ raw: Substring) -> Bool {
         let lower = raw.trimmingCharacters(in: CharacterSet(charactersIn: "`\"'()[]")).lowercased()
         guard lower.hasSuffix("show_widget"), lower.count > "show_widget".count else { return false }
@@ -64,6 +89,5 @@ struct ConversationWidget: Equatable, Sendable {
         return false
     }
 
-    /// Longer than Yardlet's answer, however a harness wraps it.
-    private static let longestAnswer = 4_096
+    static let longestAnswer = 4 * WidgetToolCatalog.longestResult
 }

@@ -1,11 +1,7 @@
 import Foundation
 import XCTest
 
-/// Rules the views' source keeps, checked by reading it, so `scripts/test-fast.sh` (which skips the
-/// rendering tests) still runs them.
 final class ViewSourceLintTests: XCTestCase {
-    /// A prominent button left with the shell's `Color.primary` tint draws its title in the color
-    /// of its fill in light mode; each one takes the accent through `parityProminentButton()`.
     func testEveryProminentButtonTakesTheAccent() throws {
         let sources = WindowlessRender.repositoryRoot.appending(path: "Sources/NativeHarnessClient")
         let files = try XCTUnwrap(FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil))
@@ -18,10 +14,6 @@ final class ViewSourceLintTests: XCTestCase {
         }
     }
 
-    /// Escape and Return in a sheet go through `MacShortcut`'s commands (`.dismiss`, `.confirmDialog`), which
-    /// follow a recorded shortcut, best through the shared modal keys (`modalKeyboardScope`, `modalConfirm`),
-    /// whose scope also gives an input method's composition its keys first. SwiftUI's own cancel and default
-    /// actions follow no recorded shortcut.
     func testSheetsTakeEscapeAndReturnFromTheSharedShortcuts() throws {
         let sources = WindowlessRender.repositoryRoot.appending(path: "Sources/NativeHarnessClient")
         let files = try XCTUnwrap(FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil))
@@ -31,6 +23,26 @@ final class ViewSourceLintTests: XCTestCase {
             let text = try String(contentsOf: file, encoding: .utf8)
             for action in [".keyboardShortcut(.cancelAction)", ".keyboardShortcut(.defaultAction)"] {
                 XCTAssertFalse(text.contains(action), "\(file.lastPathComponent) uses \(action)")
+            }
+        }
+    }
+
+    func testViewsDoNotMakeTheAgentToolServiceBeforeItsLaunchReadEnds() throws {
+        let sources = WindowlessRender.repositoryRoot.appending(path: "Sources/NativeHarnessClient")
+        let files = try XCTUnwrap(FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil))
+            .compactMap { $0 as? URL }.filter { $0.pathExtension == "swift" }
+        XCTAssertFalse(files.isEmpty)
+        let storedProperty = try NSRegularExpression(pattern: #"^\s*(@\w+\s+)*(private\s+)?var\s+\w+\s*=\s*MacAgentToolService\.shared"#)
+        for file in files {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            for line in text.split(separator: "\n").map(String.init) {
+                let range = NSRange(line.startIndex..., in: line)
+                XCTAssertNil(storedProperty.firstMatch(in: line, range: range),
+                             "\(file.lastPathComponent) makes the agent tool service when a view is made: \(line)")
+                XCTAssertFalse(line.contains(".modifier(") && line.contains("MacAgentToolService.shared"),
+                               "\(file.lastPathComponent) makes the agent tool service in a view body: \(line)")
+                XCTAssertNil(line.range(of: #"controller\.vault\b"#, options: .regularExpression),
+                               "\(file.lastPathComponent) reaches the vault before the launch read ends: \(line)")
             }
         }
     }

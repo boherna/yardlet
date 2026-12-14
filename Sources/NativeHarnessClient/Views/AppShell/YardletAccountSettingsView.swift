@@ -2,11 +2,6 @@ import AppKit
 import SwiftUI
 import YardletRemote
 
-/// Settings › Yardlet Account: the account on the Yardlet server that lets a new phone find this Mac without
-/// the QR code (docs/REMOTE_PROTOCOL.md §14.4). Signed in, the account and Sign out; signed out, a button per
-/// provider the server offers. Signing in works whether or not remote connections are on; while they are
-/// off, a line says the account finds this Mac only once they are. Opening the page reads the providers
-/// (`RemoteControlService.refreshAccountPage`); nothing reads them on a schedule. Rows follow Settings › Remote.
 struct YardletAccountSettingsView: View {
     let service: RemoteControlService
     @State private var copiedLink: URL?
@@ -34,7 +29,7 @@ struct YardletAccountSettingsView: View {
                 }
                 if let error = service.accountError {
                     SendProblemReportLink(surface: .settings, failure: .init(
-                        kind: "yardletSignIn", code: service.accountErrorCode ?? PrivateFeedbackContext.errorCode(in: error)))
+                        kind: "yardletSignIn", code: service.accountErrorCode), message: error)
                 }
                 if service.account != nil, service.isEnabled {
                     Text(L10n.string("Macs signed in to this account can connect to this Mac."))
@@ -101,7 +96,6 @@ struct YardletAccountSettingsView: View {
         }
     }
 
-    /// The line under the section's name in the Settings list: the account, or that nobody is signed in.
     static func summary(_ service: RemoteControlService) -> String {
         service.account.map(name(of:)) ?? L10n.string("Not signed in")
     }

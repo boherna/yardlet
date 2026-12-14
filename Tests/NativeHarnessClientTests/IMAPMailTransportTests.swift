@@ -1,20 +1,14 @@
+import AppKit
 import Foundation
+import PDFKit
 import XCTest
 @testable import NativeHarnessClient
 import YardletAgentTools
 
-/// An IMAP mail account behind the mailbox's contract, against a fake IMAP server that answers as Korean
-/// webmail does (no special-use attributes, folder names in Korean) and a fake SMTP server: folders by
-/// role, a list page and a message read without marking it, flags and an archive made on first use, a
-/// draft saved and saved over, a send without its Bcc line and its copy in Sent unless the server filed
-/// one, new mail from the inbox's STATUS and its newest messages' flags, a search where the server's TEXT
-/// finds less than it should and which an agent can keep to one folder, and adding an account through
-/// Settings › Connectors with its password in the secure store only, whose tools draft with the task's
-/// files and whose card before a send names them.
 final class IMAPMailTransportTests: XCTestCase {
-    private static let now = Date(timeIntervalSince1970: 1_793_620_800) // 2026-11-02 12:00 UTC
-    private static let drafts = "&x4TC3Lz0rQDVaA-"   // 임시보관함
-    private static let sent = "&vPSwuNO4ycDVaA-"     // 보낸편지함
+    private static let now = Date(timeIntervalSince1970: 1_793_620_800)
+    private static let drafts = "&x4TC3Lz0rQDVaA-"
+    private static let sent = "&vPSwuNO4ycDVaA-"
     private static let settings = MailServerSettings(
         preset: nil, imapHost: "imap.example.com", imapPort: 993, imapSecurity: .tls, imapUsername: "dana@example.com",
         smtpHost: "smtp.example.com", smtpPort: 465, smtpSecurity: .tls, smtpUsername: "dana@example.com")
@@ -73,6 +67,84 @@ final class IMAPMailTransportTests: XCTestCase {
             #"LIST "" "*""#,
             #"UID MOVE 10 "Archive""#,
         ], "Reading peeks, so only the mailbox's own change marks a message read")
+    }
+
+    @MainActor
+    func testMessageAttachmentIDsSaveTheSelectedPDFAndBoundTheServerResponse() async throws {
+        let pdf = try mailAttachmentPDF("December statement")
+        let encoded = pdf.base64EncodedString()
+        let filename = "../../evil.pdf"
+        let part = #"("APPLICATION" "PDF" NIL NIL NIL "BASE64" \#(encoded.utf8.count - 1) NIL ("ATTACHMENT" ("FILENAME" "\#(filename)")))"#
+        let oversized = #"("APPLICATION" "ZIP" NIL NIL NIL "BINARY" 1000000000 NIL ("ATTACHMENT" ("FILENAME" "large.zip")))"#
+        let raw = "Content-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"\(filename)\"\r\n"
+            + "Content-Transfer-Encoding: base64\r\n\r\n\(encoded)"
+        let state = FakeMailState()
+        let opener = FakeMailOpener(imap: {
+            FakeIMAPServer { command, literal in
+                switch command {
+                case "UID FETCH 11 (UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE)":
+                    return ("* 1 FETCH (UID 11 RFC822.SIZE \(raw.utf8.count) BODYSTRUCTURE \(part))\r\n", "OK")
+                case "UID FETCH 11 (BODY.PEEK[])":
+                    return ("* 1 FETCH (UID 11 BODY[] {\(raw.utf8.count)}\r\n\(raw))\r\n", "OK")
+                case "UID FETCH 12 (UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE)",
+                     "UID FETCH 13 (UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE)":
+                    let uid = command.split(separator: " ")[2]
+                    return ("* 2 FETCH (UID \(uid) RFC822.SIZE 1000010000 BODYSTRUCTURE (\(oversized)\(part) \"MIXED\"))\r\n", "OK")
+                case "UID FETCH 12 (BODY.PEEK[HEADER])":
+                    return ("* 2 FETCH (UID 12 BODY[HEADER] {0}\r\n)\r\n", "OK")
+                case "UID FETCH 12 (BODY.PEEK[2])":
+                    return ("* 2 FETCH (UID 12 BODY[2] {\(encoded.utf8.count)}\r\n\(encoded))\r\n", "OK")
+                case "UID FETCH 13 (BODY.PEEK[2])":
+                    return ("* 3 FETCH (UID 13 BODY[2] {1000000000}\r\n", "OK")
+                default:
+                    return state.answer(command, literal)
+                }
+            }
+        })
+        let center = ConnectorCenter(environment: .init(repository: InMemoryConnectorRepository(),
+            credentials: InMemoryConnectorCredentialStore(), http: FakeAppStoreConnect(), userAgent: nil,
+            sha256: MacOAuthUserAgent.sha256, clientVersion: "9.9", mailSockets: opener))
+        let account = "dana@example.com"
+        let record = try await center.addMailAccount(address: account, password: "correct horse",
+                                                     settings: Self.settings, name: "Example Mail")
+        await center.waitForConnection(record.id)
+        let taskID = UUID()
+        func read(_ messageID: String, attachmentID: ToolJSON? = nil) async throws -> AgentToolResult {
+            var args: [String: ToolJSON] = ["account": .string(account), "messageId": .string(messageID)]
+            args["attachmentId"] = attachmentID ?? .null
+            let answer = await center.callConnectorTool(named: "mail_get_message", arguments: .object(args),
+                                                        for: .init(taskID: taskID))
+            return try XCTUnwrap(answer)
+        }
+        for (uid, attachmentID, size) in [(11, "0", pdf.count), (12, "2", encoded.utf8.count - 1)] {
+            let id = "7:\(uid):INBOX"
+            let listed = try await read(id)
+            let message = try JSONDecoder().decode(ToolJSON.self, from: Data(listed.text.utf8))["messages"]?.arrayValue?.first
+            let file = try XCTUnwrap(message?["attachments"]?.arrayValue?.last)
+            let listedID = try XCTUnwrap(file["attachmentId"])
+            XCTAssertEqual(listedID, .string(attachmentID))
+            XCTAssertEqual(file["filename"], .string(filename))
+            XCTAssertEqual(file["size"], .integer(Int64(size)))
+            XCTAssertEqual(file["mimeType"], .string("application/pdf"))
+
+            let saved = try await read(id, attachmentID: listedID)
+            let answer = try JSONDecoder().decode(ToolJSON.self, from: Data(saved.text.utf8))
+            let url = try checkedMailDownload(answer, taskID: taskID)
+            XCTAssertEqual(url.lastPathComponent, "evil.pdf")
+            XCTAssertEqual(answer["size"], .integer(Int64(pdf.count)))
+            XCTAssertEqual(answer["mimeType"], .string("application/pdf"))
+            XCTAssertEqual(try Data(contentsOf: url), pdf)
+            XCTAssertTrue(PDFDocument(url: url)?.string?.contains("December statement") == true)
+        }
+
+        for (message, attachment, detail) in [("7:12:INBOX", "1", "size limit"), ("7:12:INBOX", "../2", "No attachment"),
+                                              ("7:13:INBOX", "2", "size limit")] {
+            let result = try await read(message, attachmentID: .string(attachment))
+            XCTAssertTrue(result.isError && result.text.contains(detail), result.text)
+        }
+        let commands = opener.imapServers.flatMap(\.commands)
+        XCTAssertFalse(commands.contains("UID FETCH 12 (BODY.PEEK[1])"))
+        XCTAssertFalse(commands.contains { $0.contains("../2") || $0.contains("STORE") })
     }
 
     func testGmailThreadReferenceUsesTheAPIIdentifier() async throws {
@@ -145,8 +217,6 @@ final class IMAPMailTransportTests: XCTestCase {
             "UID EXPUNGE 2",
         ], "Sent was empty, so there was no copy to look for")
 
-        // A server that files its own copy of what it sends, as webmail services do, gets no second one;
-        // the copy is found among Sent's newest messages, not by the server's search.
         state.filesSentCopies = true
         composition.draftID = nil
         let third = try await transport.saveDraft(composition)
@@ -163,8 +233,6 @@ final class IMAPMailTransportTests: XCTestCase {
         ])
     }
 
-    /// New mail is read from the inbox's newest messages and their flags, the FETCH its list makes, not
-    /// from UID SEARCH, which some servers answer without the messages.
     func testNewMailIsTheInboxStatusAndTheUnreadMessagesAfterTheLastUID() async throws {
         let state = FakeMailState()
         let opener = FakeMailOpener(imap: { FakeIMAPServer(answer: state.answer) })
@@ -188,10 +256,6 @@ final class IMAPMailTransportTests: XCTestCase {
         XCTAssertFalse(server.commands.contains { $0.contains("SEARCH") })
     }
 
-    /// The server's search in the inbox and Sent, numbers read as sequence numbers by the list's FETCH:
-    /// what TEXT misses is found by subject and sender; nothing found is no results when the server finds
-    /// its last message by number, and a failure when it cannot. An agent's `folderId` keeps the search to
-    /// that folder, as it keeps a list and Outlook's search.
     func testSearchFallsBackToSubjectAndSenderAndSaysWhenTheServerCannotSearch() async throws {
         let state = FakeMailState()
         let opener = FakeMailOpener(imap: { FakeIMAPServer(answer: state.answer) })
@@ -239,8 +303,6 @@ final class IMAPMailTransportTests: XCTestCase {
         }
     }
 
-    /// A Google account signed in for Gmail's agent tools only is missing from the mailbox until its row's app
-    /// password adds it, over Gmail's servers at any domain; the address is matched without regard to case.
     @MainActor
     func testGoogleAccountsMissingFromTheMailboxConnectWithAnAppPasswordOverGmailServers() async throws {
         func gmail(_ address: String, status: ConnectorRecord.Status = .connected, mailbox: Bool = false) -> ConnectorRecord {
@@ -278,8 +340,6 @@ final class IMAPMailTransportTests: XCTestCase {
         XCTAssertEqual(center.googleAccountsMissingFromMailbox.compactMap(\.address), ["solo@example.test"])
     }
 
-    /// The setup's check signs in to both servers before anything is stored; the password then lives in
-    /// the secure store only, and the account is a connector and a mailbox account under one connection.
     @MainActor
     func testAddingAnAccountChecksBothServersAndKeepsThePasswordInTheSecureStoreOnly() async throws {
         let state = FakeMailState()
@@ -316,7 +376,6 @@ final class IMAPMailTransportTests: XCTestCase {
         let file = String(decoding: try JSONEncoder().encode(repository.records), as: UTF8.self)
         XCTAssertFalse(file.contains("correct horse"), "No password in connectors.json")
 
-        // The password is bound to these servers: the account's record naming another server finds none to send there.
         var moved = connected
         moved.mailServer?.imapHost = "imap.elsewhere.test"
         var elsewhere = environment
@@ -337,8 +396,6 @@ final class IMAPMailTransportTests: XCTestCase {
         XCTAssertEqual(accounts.map(\.0.provider), [.imap])
         XCTAssertEqual(accounts.map(\.0.serviceName), ["Example Mail"])
 
-        // An agent's draft carries files from the task's folders as Gmail's does, and the card before it is
-        // sent reads the draft back and names them.
         let folder = FileManager.default.temporaryDirectory.appending(path: "yardlet-imap-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }

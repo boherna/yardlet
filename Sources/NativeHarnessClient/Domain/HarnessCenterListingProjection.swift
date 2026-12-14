@@ -13,6 +13,10 @@ enum HarnessCenterFilter: String, CaseIterable, Identifiable {
 }
 
 enum HarnessCenterListingProjection {
+    static func isListed(_ descriptor: HarnessDescriptor, installed: Bool, hasAccounts: Bool, hasTasks: Bool) -> Bool {
+        (!descriptor.isLegacy && descriptor.isPrimaryCodingHarness) || installed || hasAccounts || hasTasks
+    }
+
     static func matches(
         _ descriptor: HarnessDescriptor,
         snapshot: HarnessAccountSnapshot?,
@@ -26,7 +30,6 @@ enum HarnessCenterListingProjection {
         case .all: return true
         case .connected: return snapshot?.state == .signedIn
         case .attention:
-            // Missing evidence is not proof of either a connection or a setup problem.
             return snapshot.map { [.signedOut, .actionRequired, .unavailable].contains($0.state) } ?? false
         }
     }

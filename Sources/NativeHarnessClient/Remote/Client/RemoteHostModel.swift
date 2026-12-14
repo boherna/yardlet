@@ -5,87 +5,64 @@ import FoundationNetworking
 import Observation
 import YardletRemote
 
-/// Another Mac's Yardlet as this one follows it in a window of its own (docs/REMOTE_PROTOCOL.md, as a phone
-/// follows it): its projects and tasks, the conversations open in the window, and every command, each sent
-/// through the host's own paths. Nothing of the host's is stored here but its entry in `RemoteHostStore` and
-/// what the window last showed (`RemoteHostCache`), shown again at once when the window opens until the
-/// host's own arrives: provider sign-ins, sessions and histories stay on the host.
-///
-/// Responses and events are applied in the order they arrive (`RemoteHostConnection.inbound`): a
-/// subscription's page before the changes to it. After every new connection the list and the open
-/// conversations are read again, as a phone does after reconnecting.
 @MainActor
 @Observable
 final class RemoteHostModel: Identifiable {
     enum Connection: Equatable {
         case connecting
         case connected(RemoteClientPath)
-        /// Not reachable now; trying again (at `retryAt`).
         case unreachable(retryAt: Date?)
-        /// The host removed this computer, or no longer knows it.
         case removed
         case stopped
     }
 
-    /// What the window shows in its detail.
     enum Selection: Equatable {
         case none
         case task(String)
         case newTask
-        /// One of the host's scheduled tasks (§15.21).
         case schedule(String)
+
+        var taskID: String? {
+            if case let .task(id) = self { id } else { nil }
+        }
     }
 
     nonisolated let id: String
     private(set) var host: RemoteSavedHost
     @ObservationIgnored private var sidebarMemo: (projects: [RemoteProject], tasks: [RemoteTask], mirror: RemoteSidebarMirror)?
     private(set) var connection: Connection = .stopped
-    /// Why the host closed the last connection on purpose: its remote turned off, or Yardlet quit there.
     private(set) var closingReason: String?
     private(set) var hasSnapshot = false
-    /// How many times the list was asked for on this connection, and the host's last refusal of it: what the window
-    /// waits on when the list has not come.
     @ObservationIgnored private(set) var snapshotRequests = 0
     @ObservationIgnored private(set) var snapshotRefusal: RemoteError?
-    /// Why the last attempt to connect failed, until one succeeds.
     @ObservationIgnored private(set) var connectionFailure: String?
     private(set) var projects: [RemoteProject] = []
-    /// The host's listed tasks, most recently active first.
     private(set) var tasks: [RemoteTask] = []
     private(set) var newTask: RemoteNewTask?
     private(set) var followUp: RemoteFollowUpMode?
-    /// The host lists its scheduled tasks (§15.21) and serves what its tasks made (§15.22).
     private(set) var offersSubtasks = false
     private(set) var offersFileRewind = false
     private(set) var offersSchedules = false
     private(set) var offersWorkspaceFiles = false
-    /// The Files panel saves to the host (`writeFile`, §15.27).
     private(set) var offersWorkspaceFileWrites = false
     private(set) var offersTaskFiles = false
     private(set) var offersReview = false
-    /// The host's Review stages, unstages and discards for this window (§15.26).
     private(set) var offersReviewChanges = false
     private(set) var offersTaskRail = false
     var taskRailFacts: [String: RemoteRailFacts] = [:]
     var runningRailActions: Set<String> = []
     @ObservationIgnored var readingTaskRails: Set<String> = []
     @ObservationIgnored var dirtyTaskRails: Set<String> = []
-    /// The sidebar lists the host's scheduled tasks in place of its tasks, as the Mac's sidebar does.
     var showsSchedules = false
-    /// The host's scheduled tasks, and its tasks' outputs and files, read when shown.
     let schedules = RemoteHostSchedules()
     let terminals = RemoteTerminalModel()
     private(set) var offersTerminals = false
-    /// The host keeps this window's shells when it closes or loses the connection (§15.29).
     private(set) var offersTerminalReattach = false
     let files: RemoteHostFiles
-    /// The host sends a conversation as its own timeline draws it (§15.24), which this Mac asks for.
     @ObservationIgnored private(set) var sendsFullConversation = false
     private(set) var selection: Selection = .none
     private(set) var conversations: [String: RemoteConversationModel] = [:]
-    /// The last command the host refused, in a line for the window.
     var commandError: String?
-    /// The host answers a task's settings, slash commands, edit and fork (§15.23).
     private(set) var nextSteps = false
     private(set) var bankedResets = false
     var archivedTasks: [ArchivedSessionRecord]?
@@ -106,19 +83,17 @@ final class RemoteHostModel: Identifiable {
     @ObservationIgnored var readingHostSettings = false
     @ObservationIgnored var dirtyHostSettings = false
     @ObservationIgnored var instructionsSaveTask: Task<Void, Never>?
+    @ObservationIgnored var hostSummaryFollowers = 0
+    @ObservationIgnored var hostSummaryRead: Task<Void, Never>?
+    @ObservationIgnored var hostSummaryFollowTask: Task<Void, Never>?
     private(set) var taskActions = false
     private(set) var composerExtensions = false
     private(set) var taskControls = false
-    /// A suggested task's Options read and start with the host's choices (§15.9).
     private(set) var offersSuggestionOptions = false
-    /// Each open task's composer settings as the host last answered them (§15.23).
     var taskSettings: [String: [RemoteSetting]] = [:]
     var composerStates: [String: RemoteComposerState] = [:]
-    /// The host shows a task's browser tabs (§15.25).
     private(set) var offersBrowser = false
-    /// The browser panel's task, tabs and picture.
     let browser = RemoteBrowserModel()
-    /// The host's Account Center, harness runtimes and connectors (§15.37).
     private(set) var offersHostAccounts = false
     var hostAccountsState: RemoteAccountsState?
     @ObservationIgnored var watchingHostAccountsCount = 0
@@ -126,29 +101,19 @@ final class RemoteHostModel: Identifiable {
     @ObservationIgnored lazy var remoteRuntimeSelections: RuntimeSelectionStore = makeRemoteRuntimeSelectionsStore()
     @ObservationIgnored lazy var remoteConnectorCenter: ConnectorCenter = makeRemoteConnectorCenter()
     @ObservationIgnored lazy var remoteAccountCenterModel: AccountCenterModel = AccountCenterModel(connections: remoteConnections)
-    /// The host answers `mailCalendarState` and `calendar` (§15.38): whether its calendar is on and this device may read
-    /// it, and the host's calendar as this window reads it, kept in memory only, its choices too.
     private(set) var offersHostCalendar = false
     var mailCalendarState: RemoteMailCalendarState?
     let calendar = CalendarCenter(defaults: nil)
-    /// The host answers `mail` (§15.38): its mailbox as this window reads it, in memory only, telling no new mail here.
     private(set) var offersHostMail = false
     let mailbox = MailboxCenter(defaults: nil)
 
-    /// Called for each `attention` event, for a notification of the host's task.
     @ObservationIgnored var onAttention: ((RemoteEvent) -> Void)?
-    /// Called when a task's notification should be withdrawn (answered, read, or no longer waiting).
     @ObservationIgnored var onWithdrawTaskNotification: ((String) -> Void)?
-    /// The tasks in the window's mirror that need the person (`TaskAttentionProjection`), updated for the tasks a
-    /// snapshot or `tasksChanged` event touches so conversation and terminal events never recount the list.
     private(set) var attentionBadgeCount = 0
     @ObservationIgnored private(set) var attentionTaskIDs = Set<String>()
-    /// Whether this host's window is the key window.
     @ObservationIgnored var isWindowInFront = false
     @ObservationIgnored private let connector: RemoteHostConnection
-    /// The connection's pace, which asking for a refused list again follows too.
     @ObservationIgnored private let timing: RemoteHostConnection.Timing
-    /// The list asked for again after the host refused it on a connection that stays.
     @ObservationIgnored private var snapshotRetry: Task<Void, Never>?
     @ObservationIgnored private let store: RemoteHostStore?
     @ObservationIgnored private let cache: RemoteHostCache?
@@ -157,14 +122,18 @@ final class RemoteHostModel: Identifiable {
     @ObservationIgnored private var reader: Task<Void, Never>?
     @ObservationIgnored private var pending: [String: (RemoteResponse) -> Void] = [:]
     @ObservationIgnored private var nextRequest = 0
-    /// The person is using this host's window now (`setPresence`), and what the host was last told.
     @ObservationIgnored private var isPresent = false
     @ObservationIgnored private var toldPresence: Bool?
     @ObservationIgnored private var hostTakesPresence = false
-    /// The last request sent in order (`requestInOrder`), which the next waits for.
     @ObservationIgnored private var outbox: Task<Void, Never>?
-    /// Subscriptions, the least recently shown first; a host takes 8 per connection (§7).
     @ObservationIgnored private var subscribed: [String] = []
+    @ObservationIgnored private var viewers: [UUID: String] = [:]
+    @ObservationIgnored private var presentViewers: Set<UUID> = []
+    @ObservationIgnored private var frontViewers: Set<UUID> = []
+    @ObservationIgnored private(set) var isReconnectPaused = false
+    @ObservationIgnored private(set) var listedAt: Date?
+    @ObservationIgnored private var lifecycle: Task<Void, Never>?
+    @ObservationIgnored private static let snapshotBackoff = RemoteHostConnection.Timing().backoff
     @ObservationIgnored static let keptSubscriptions = 6
 
     init(host: RemoteSavedHost, clientKey: RemoteKeyPair, hello: RemoteHandshakeHello, store: RemoteHostStore?,
@@ -188,11 +157,8 @@ final class RemoteHostModel: Identifiable {
 
     var name: String { host.name }
 
-    /// The host's folder in this Mac's caches, which goes with the host (`RemoteHostCache`); nil in tests.
     var cacheFolder: URL? { cache?.folder }
 
-    /// The host's projects and tasks as this Mac's own sidebar reads them (`RemoteSidebarMirror`), made again only when
-    /// either changed.
     var sidebar: RemoteSidebarMirror {
         if let memo = sidebarMemo, memo.projects == projects, memo.tasks == tasks { return memo.mirror }
         let mirror = RemoteSidebarMirror(hostID: id, projects: projects, tasks: tasks)
@@ -207,7 +173,6 @@ final class RemoteHostModel: Identifiable {
 
     func start() {
         guard reader == nil else { return }
-        // Copies an earlier window left when Yardlet did not close it.
         files.removeAll()
         connection = .connecting
         cache?.open(for: self)
@@ -218,13 +183,29 @@ final class RemoteHostModel: Identifiable {
                 self.handle(inbound)
             }
         }
-        // The host on this network, found by its key (§11.3): its addresses go first in the race.
         if let discovery, let key = host.target?.hostKey {
-            stopDiscovery = discovery.watch(RemoteIdentity.discoveryID(for: key)) { [connector] addresses in
-                Task { await connector.discovered(addresses) }
+            stopDiscovery = discovery.watch(RemoteIdentity.discoveryID(for: key)) { [weak self] addresses in
+                self?.toConnector { await $0.discovered(addresses) }
             }
         }
-        Task { await connector.start() }
+        let retries = !isReconnectPaused
+        toConnector { connector in
+            await connector.start()
+            if !retries { await connector.reconnectNow() }
+        }
+    }
+
+    func start(retrying: Bool) {
+        if !retrying { pauseReconnecting() }
+        start()
+    }
+
+    private func toConnector(_ step: @escaping @Sendable (RemoteHostConnection) async -> Void) {
+        let previous = lifecycle
+        lifecycle = Task { [connector] in
+            await previous?.value
+            await step(connector)
+        }
     }
 
     func stop() {
@@ -233,10 +214,11 @@ final class RemoteHostModel: Identifiable {
         reader = nil
         snapshotRetry?.cancel()
         snapshotRetry = nil
+        cancelHostSummaryReads()
         stopDiscovery?()
         stopDiscovery = nil
         cache?.close()
-        Task { await connector.stop() }
+        toConnector { await $0.stop() }
         failPending()
         clearAttentionTasks()
         connection = .stopped
@@ -247,12 +229,22 @@ final class RemoteHostModel: Identifiable {
         mailbox.setEnabled(false)
     }
 
-    /// The person asked to try now, or the network changed.
     func reconnectNow() {
-        Task { await connector.reconnectNow() }
+        toConnector { await $0.reconnectNow() }
     }
 
-    // MARK: - Reading what arrives
+    func pauseReconnecting() {
+        guard !isReconnectPaused else { return }
+        isReconnectPaused = true
+        if case .unreachable = connection { connection = .unreachable(retryAt: nil) }
+        toConnector { await $0.pause() }
+    }
+
+    func resumeReconnecting() {
+        guard isReconnectPaused else { return }
+        isReconnectPaused = false
+        toConnector { await $0.resume() }
+    }
 
     private func handle(_ inbound: RemoteHostConnection.Inbound) {
         switch inbound {
@@ -274,14 +266,14 @@ final class RemoteHostModel: Identifiable {
                 connection = .connecting
             }
         case let .connected(path, reply):
-            // A new connection, also when a relay path moves to a direct one: the earlier one's shells left with it.
             terminals.disconnected(final: false)
             failPending()
             closingReason = nil
             connectionFailure = nil
             host.update(from: reply)
+            if let saved = store?.host(id) { host.autoConnect = saved.autoConnect }
             store?.save(host)
-            if let target = host.target { Task { await connector.update(target: target) } }
+            if let target = host.target { toConnector { await $0.update(target: target) } }
             for conversation in conversations.values { conversation.renameHost(host.name) }
             browser.hostName = host.name
             connection = .connected(path)
@@ -291,7 +283,7 @@ final class RemoteHostModel: Identifiable {
             terminals.disconnected(final: false)
             failPending()
             clearAttentionTasks()
-            connection = .unreachable(retryAt: retryAt)
+            connection = .unreachable(retryAt: isReconnectPaused ? nil : retryAt)
         case .revoked:
             terminals.disconnected(final: true)
             failPending()
@@ -310,6 +302,7 @@ final class RemoteHostModel: Identifiable {
         case .tasksChanged:
             if let projects = event.projects { self.projects = projects }
             applyTasks(changed: event.tasks ?? [], removed: event.removedTaskIds ?? [])
+            listedAt = Date()
         case .attention:
             onAttention?(event)
         case .conversation:
@@ -327,7 +320,7 @@ final class RemoteHostModel: Identifiable {
             subscribed.removeAll { $0 == taskID }
             applyTasks(changed: [], removed: [taskID])
         case .taskRailChanged:
-            guard let taskID = event.taskId, selection == .task(taskID) else { return }
+            guard let taskID = event.taskId, isShowingTask(taskID) else { return }
             Task { await readTaskRail(taskID) }
         case .taskSettingsChanged:
             guard let taskID = event.taskId, conversations[taskID] != nil else { return }
@@ -351,13 +344,16 @@ final class RemoteHostModel: Identifiable {
         case .terminalOutput, .terminalClosed:
             terminals.receive(event)
         case .hostSettingsChanged:
-            if showsSettings { Task { await readHostSettings(watching: true) } }
+            if showsSettings {
+                Task { await readHostSettings(watching: true) }
+            } else if hostSummaryFollowers > 0 {
+                readHostSummaryLater()
+            }
         case .revoked, .linked, .linkRefused, .linkRequest, .linkResolved:
             break
         }
     }
 
-    /// The list again, then each open conversation's latest page: what changed while away.
     private func resync() {
         snapshotRetry?.cancel()
         snapshotRetry = nil
@@ -367,15 +363,13 @@ final class RemoteHostModel: Identifiable {
         for taskID in subscribed { subscribe(taskID) }
     }
 
-    /// Asks for the list. Any request may be refused (§7), and a refusal on a connection that stays would leave the
-    /// window empty until the next connection: the list is asked for again after the connection's next backoff delay.
     private func requestSnapshot() {
         snapshotRequests += 1
         request(.snapshot) { [weak self] response in
             guard let self, isConnected else { return }
             guard response.ok else {
                 snapshotRefusal = response.error
-                let delay = timing.backoff[min(snapshotRequests - 1, timing.backoff.count - 1)]
+                let delay = Self.snapshotBackoff[min(snapshotRequests - 1, Self.snapshotBackoff.count - 1)]
                 snapshotRetry = Task { [weak self] in
                     try? await Task.sleep(for: .seconds(delay))
                     guard !Task.isCancelled, let self, isConnected else { return }
@@ -385,6 +379,7 @@ final class RemoteHostModel: Identifiable {
             }
             projects = response.projects ?? []
             tasks = (response.tasks ?? []).sorted { $0.lastActivityAt > $1.lastActivityAt }
+            listedAt = Date()
             resetAttentionTasks(from: tasks)
             newTask = response.newTask
             followUp = response.followUp
@@ -396,7 +391,11 @@ final class RemoteHostModel: Identifiable {
             offersReviewChanges = response.reviewWriting == true
             offersTaskRail = response.taskRail == true
             if !offersTaskRail { taskRailFacts.removeAll() }
-            if case let .task(taskID) = selection { Task { await readTaskRail(taskID) } }
+            let listed = Set(tasks.map(\.id))
+            viewers = viewers.filter { listed.contains($0.value) }
+            for taskID in Set(viewers.values).union(selection.taskID.map { [$0] } ?? []) {
+                Task { await readTaskRail(taskID) }
+            }
             offersWorkspaceFiles = response.workspaceFiles == true
             offersWorkspaceFileWrites = response.workspaceFileWrites == true
             offersTerminals = response.terminals == true
@@ -412,13 +411,12 @@ final class RemoteHostModel: Identifiable {
             if !offersHostSettings {
                 hostSettings = nil
                 showsSettings = false
-            } else if showsSettings {
+            } else if showsSettings || hostSummaryFollowers > 0 {
                 Task { await readHostSettings(watching: true) }
             }
             let full = response.fullConversation == true
             if full != sendsFullConversation {
                 sendsFullConversation = full
-                // Pages read before this answer came in the other detail.
                 for taskID in subscribed { subscribe(taskID) }
             }
             offersBrowser = response.browserTabs == true
@@ -437,17 +435,40 @@ final class RemoteHostModel: Identifiable {
             tellPresence()
             if offersBrowser { browser.rewatch() } else { browser.hide() }
             if case let .task(id) = selection, !tasks.contains(where: { $0.id == id }) { selection = .none }
-            // The host sends `schedulesChanged` to a connection that asked since it connected.
             if offersSchedules, schedules.isFollowing { schedules.load() }
             if offersHostAccounts, watchingHostAccountsCount > 0 { Task { await loadHostAccounts() } }
         }
     }
 
-    /// Whether the person is using this host's window now: its phone pushes wait meanwhile (§18). The host is
-    /// told only of a change, and again after each new connection.
-    func setPresence(_ present: Bool) {
-        isPresent = present
+    func setPresence(_ present: Bool, front: Bool, for viewer: UUID) {
+        if present { presentViewers.insert(viewer) } else { presentViewers.remove(viewer) }
+        if front { frontViewers.insert(viewer) } else { frontViewers.remove(viewer) }
+        isWindowInFront = !frontViewers.isEmpty
+        isPresent = !presentViewers.isEmpty
         tellPresence()
+    }
+
+    func isShowingTask(_ taskID: String) -> Bool {
+        selection == .task(taskID) || viewers.values.contains(taskID)
+    }
+
+    func showTask(_ taskID: String, in viewer: UUID) {
+        let previous = viewers[viewer]
+        guard previous != taskID else { return }
+        viewers[viewer] = taskID
+        if let previous { stopWatchingRail(previous) }
+        openConversation(taskID)
+        Task { await readTaskRail(taskID) }
+    }
+
+    func hideTasks(in viewer: UUID) {
+        guard let previous = viewers.removeValue(forKey: viewer) else { return }
+        stopWatchingRail(previous)
+    }
+
+    private func stopWatchingRail(_ taskID: String) {
+        guard offersTaskRail, isConnected, !isShowingTask(taskID) else { return }
+        requestInOrder(.taskRail(taskID: taskID, watching: false))
     }
 
     private func tellPresence() {
@@ -465,7 +486,10 @@ final class RemoteHostModel: Identifiable {
             browser.forgetTask(id)
             if attentionTaskIDs.remove(id) != nil { onWithdrawTaskNotification?(id) }
         }
-        if !gone.isEmpty { next.removeAll { gone.contains($0.id) } }
+        if !gone.isEmpty {
+            next.removeAll { gone.contains($0.id) }
+            viewers = viewers.filter { !gone.contains($0.value) }
+        }
         for task in changed {
             if let index = next.firstIndex(where: { $0.id == task.id }) { next[index] = task } else { next.append(task) }
             if isConnected, RemoteSidebarMirror.needsAttention(task) {
@@ -510,7 +534,6 @@ final class RemoteHostModel: Identifiable {
         tasks.first { $0.id == id }
     }
 
-    /// The list as the window last showed it (`RemoteHostCache`), until the host's own arrives.
     func showCached(_ list: RemoteHostCache.List) {
         guard !hasSnapshot else { return }
         projects = list.projects
@@ -519,17 +542,12 @@ final class RemoteHostModel: Identifiable {
         followUp = list.followUp
     }
 
-    // MARK: - Showing tasks
-
     func select(_ selection: Selection) {
         guard selection != self.selection else { return }
-        if offersTaskRail, isConnected, case let .task(previous) = self.selection {
-            requestInOrder(.taskRail(taskID: previous, watching: false))
-        }
+        let previous = self.selection
         self.selection = selection
+        if case let .task(previous) = previous { stopWatchingRail(previous) }
         commandError = nil
-        // The panel follows the task shown, as each task's side panel is its own, and the task's tabs are listed from
-        // the start, as the host's panel lists them.
         let shownTask: String? = if case let .task(taskID) = selection { taskID } else { nil }
         browser.follow(shownTask)
         if browser.taskID != nil {
@@ -537,9 +555,12 @@ final class RemoteHostModel: Identifiable {
         }
         guard case let .task(taskID) = selection else { return }
         Task { await readTaskRail(taskID) }
-        // A task opened from a schedule, a chip or a notification shows among the tasks.
         showsSchedules = false
         showsArchive = false
+        openConversation(taskID)
+    }
+
+    func openConversation(_ taskID: String) {
         if conversations[taskID] == nil {
             let harness = HarnessKind(rawValue: task(taskID)?.harness ?? HarnessKind.claudeCode.rawValue)
             let conversation = RemoteConversationModel(taskID: taskID, harness: harness, hostName: host.name)
@@ -550,7 +571,6 @@ final class RemoteHostModel: Identifiable {
             subscribed.removeAll { $0 == taskID }
             subscribed.append(taskID)
         }
-        // A task shown before the host is reached (from the cache, or while it is away) stays unread there.
         if isConnected, task(taskID)?.unread == true {
             send(.markRead(taskID: taskID))
             onWithdrawTaskNotification?(taskID)
@@ -560,9 +580,9 @@ final class RemoteHostModel: Identifiable {
     private func subscribe(_ taskID: String) {
         subscribed.removeAll { $0 == taskID }
         subscribed.append(taskID)
-        // The conversations shown longest ago are let go, the one shown kept.
-        while subscribed.count > Self.keptSubscriptions {
-            let dropped = subscribed.removeFirst()
+        while subscribed.count > Self.keptSubscriptions,
+              let index = subscribed.firstIndex(where: { !isShowingTask($0) }) {
+            let dropped = subscribed.remove(at: index)
             conversations[dropped] = nil
             taskSettings[dropped] = nil
             taskRailFacts[dropped] = nil
@@ -574,7 +594,6 @@ final class RemoteHostModel: Identifiable {
             guard let conversation = self?.conversations[taskID] else { return }
             if response.ok {
                 conversation.load(response.items ?? [], cursor: response.cursor, hasOlder: response.hasOlder == true)
-                // Read once subscribed, so the host tells of their changes from now on.
                 Task { await self?.readTaskSettings(taskID) }
             } else if response.error?.code == .notFound {
                 self?.conversations[taskID] = nil
@@ -582,7 +601,6 @@ final class RemoteHostModel: Identifiable {
         }
     }
 
-    /// Earlier turns of a shown conversation (§4.2 `loadOlder`).
     func loadOlder(_ taskID: String) {
         guard let conversation = conversations[taskID], conversation.hasOlder, !conversation.isLoadingOlder,
               let cursor = conversation.cursor else { return }
@@ -598,11 +616,9 @@ final class RemoteHostModel: Identifiable {
         }
     }
 
-    /// What a line holds beyond its words (§15.8), read once.
     func loadDetail(_ taskID: String, itemID: String) {
         guard let conversation = conversations[taskID], conversation.beginLoadingDetail(itemID) else { return }
         request(.itemDetail(taskID: taskID, itemID: itemID)) { [weak self] response in
-            // Not reached: asked again when the line opens next, rather than kept as a line with nothing more.
             if response.error?.code == .unavailable {
                 self?.conversations[taskID]?.cancelLoadingDetail(itemID)
                 return
@@ -614,10 +630,6 @@ final class RemoteHostModel: Identifiable {
         }
     }
 
-    // MARK: - Commands
-
-    /// Sends a request; `onResponse` runs in the order responses and events arrive. A request sent while
-    /// no connection is open, or cut off by a dropped one, is answered `unavailable` here.
     func request(_ request: RemoteRequest, onResponse: ((RemoteResponse) -> Void)? = nil) {
         nextRequest += 1
         let id = "c\(nextRequest)"
@@ -628,8 +640,6 @@ final class RemoteHostModel: Identifiable {
         }
     }
 
-    /// Sends a request after the ones sent this way before it have gone out, so a page gets a person's clicks, keys
-    /// and text in the order they made them.
     func requestInOrder(_ request: RemoteRequest, onResponse: ((RemoteResponse) -> Void)? = nil) {
         nextRequest += 1
         let id = "c\(nextRequest)"
@@ -642,14 +652,11 @@ final class RemoteHostModel: Identifiable {
         }
     }
 
-    /// Shows the task's browser in the window's panel, on `tabID` or the tab its host's panel shows.
     func showBrowser(taskID: String, tabID: String? = nil) {
         guard offersBrowser else { return }
         browser.show(taskID: taskID, tabID: tabID)
     }
 
-    /// Returns true for host-local web links, including when an older host cannot open them yet.
-    /// The window uses this before handing a link to this Mac's default browser.
     @discardableResult
     func openHostBrowserLink(_ url: URL, taskID: String) -> Bool {
         guard ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
@@ -663,21 +670,24 @@ final class RemoteHostModel: Identifiable {
         return true
     }
 
-    /// A request whose answer the caller waits for.
+    func openInHostBrowser(_ url: URL, taskID: String) {
+        guard ["http", "https"].contains(url.scheme?.lowercased() ?? ""), offersBrowser, browser.canControlTabs else { return }
+        browser.show(taskID: taskID)
+        browser.openAddress(url.absoluteString, inNewTab: true)
+    }
+
     func response(to request: RemoteRequest) async -> RemoteResponse {
         await withCheckedContinuation { continuation in
             self.request(request) { continuation.resume(returning: $0) }
         }
     }
 
-    /// A command whose refusal the window shows.
     func send(_ request: RemoteRequest) {
         self.request(request) { [weak self] response in
             if !response.ok { self?.commandError = Self.message(for: response.error, host: self?.name ?? "") }
         }
     }
 
-    /// Sends a command and says whether the host took it, the refusal shown as `send` shows it.
     func perform(_ request: RemoteRequest) async -> Bool {
         let response = await response(to: request)
         if !response.ok { commandError = Self.message(for: response.error, host: name) }
@@ -694,8 +704,6 @@ final class RemoteHostModel: Identifiable {
         for (id, handler) in waiting { handler(.failure(id, RemoteError(.unavailable, "Not connected"))) }
     }
 
-    /// A refusal in the person's words: what it is about when the host said (`reason`), else what its code means. The
-    /// host's `message` is shown only where the reason says it holds the host's own words (§2).
     static func message(for error: RemoteError?, host: String) -> String {
         if let error, let reason = error.reason, let words = words(for: reason, message: error.message, host: host) {
             return words
@@ -729,19 +737,16 @@ final class RemoteHostModel: Identifiable {
         case .signIn: L10n.format("Sign in to this harness on %@ first.", host)
         case .harness: L10n.format("%@ doesn't offer this harness now.", host)
         case .setting, .confirmation: L10n.format("That choice isn't offered on %@ now.", host)
-        case .terminal: L10n.format("To use this from here, allow Terminal for this device in Settings › Remote › Paired devices on %@.", host)
-        case .fileWrites: L10n.format("To change files from here, allow Write files for this device in Settings › Remote › Paired devices on %@.", host)
+        case .terminal: L10n.format("To use this from here, allow full access for this device in Settings › Remote › Paired devices on %@.", host)
+        case .fileWrites: L10n.format("To change files from here, allow full access for this device in Settings › Remote › Paired devices on %@.", host)
         case .fileChanged: L10n.string("This file changed on disk. Your edits are preserved.")
-        case .mailCalendar: L10n.format("To read mail and calendar from here, allow Mail and Calendar for this device in Settings › Remote › Paired devices on %@.", host)
+        case .mailCalendar: L10n.format("To read mail and calendar from here, allow full access for this device in Settings › Remote › Paired devices on %@.", host)
         case .account: L10n.format("That account can't be used on %@ now.", host)
         case .worktree: L10n.string("The folder isn't in a Git repository, so it can't have a worktree.")
         case .attachments: L10n.string("This harness doesn't take these pictures or files.")
         }
     }
 
-    // MARK: - Files
-
-    /// Sends a file up in parts (§15.20); its upload ID once the host holds it all (`RemoteFileUpload`).
     func upload(_ url: URL, mediaType: String) async -> String? {
         let result = await RemoteFileUpload.send(url, mediaType: mediaType) { [weak self] part in
             await self?.response(to: .uploadFile(part)) ?? .failure("", RemoteError(.unavailable))

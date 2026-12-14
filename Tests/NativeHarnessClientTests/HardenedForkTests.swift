@@ -3,17 +3,13 @@ import XCTest
 @testable import NativeHarnessClient
 @testable import YardletRemote
 
-/// The hardened fork's changes to upstream Yardlet: each risky default is off, and each check holds.
 @MainActor
 final class HardenedForkTests: XCTestCase {
-    // MARK: Remote
 
     func testAnAccountGrantNeverEnrollsADeviceWithoutApprovalOnThisMac() {
         XCTAssertFalse(RemoteServer.acceptsAccountGrants)
         XCTAssertFalse(RemoteControlService.requestsAccountGrants)
     }
-
-    // MARK: Claude Code bypass
 
     func testOnlyALaunchInTheBypassMayEnterIt() {
         for mode in ClaudePermissionMode.selectable {
@@ -37,12 +33,9 @@ final class HardenedForkTests: XCTestCase {
         let requests = await transport.requestedValues
         XCTAssertFalse(requests.contains { $0["request"]?["subtype"]?.stringValue == "set_permission_mode" },
                        "Nothing reached the CLI")
-        // Other modes still switch.
         _ = try await adapter.setProviderOption(id: "permissionMode", value: "acceptEdits", in: handle)
         await adapter.close(handle)
     }
-
-    // MARK: Browser, connectors, reports
 
     func testAddressFieldSuggestionsStartOff() throws {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: "HardenedForkTests-\(UUID().uuidString)"))
@@ -76,8 +69,6 @@ final class HardenedForkTests: XCTestCase {
         }
         XCTAssertNil(CrossOriginRedirectGuard.redirect(request, from: nil).value(forHTTPHeaderField: "Authorization"))
     }
-
-    // MARK: Claude app sessions by repository
 
     func testARepositoryIsFoundAboveItsSubfolderButNotAtHome() {
         let home = URL(filePath: "/Users/someone")
@@ -119,8 +110,6 @@ final class HardenedForkTests: XCTestCase {
                        .project(root: URL(filePath: "/Users/someone/w/Other/app", directoryHint: .isDirectory)),
                        "Outside a repository, the folder itself")
     }
-
-    // MARK: Claude app scheduled runs
 
     func testTheCatalogReadsAScheduledRun() throws {
         let data = Data(#"""
@@ -171,8 +160,6 @@ final class HardenedForkTests: XCTestCase {
         XCTAssertNil(moves[other.id], "A run under another schedule's run is not this rule's")
     }
 
-    // MARK: Claude SendMessage to an idle Yardlet task
-
     func testTheCLIsNotReachableResultIsRecognized() {
         XCTAssertTrue(AppModel.isUnreachablePeerResult(
             #"{"success":false,"message":"No agent named 'Globex CTO' is reachable.\nUse ListAgents to see everyone you can message."}"#))
@@ -222,8 +209,6 @@ final class HardenedForkTests: XCTestCase {
         XCTAssertNil(model.peerMessageTarget(named: "Nobody", from: coo))
     }
 
-    /// The live stream's own path: the call's frame, then its result's, through the session projection (which merges the
-    /// result into the call), keep whom the call named and the CLI's refusal, as CDO's call of 2026-12-05 had them.
     func testAnUnreachableSendMessageKeepsItsTargetThroughTheLiveStream() throws {
         func frame(_ json: String) throws -> JSONValue { try JSONDecoder().decode(JSONValue.self, from: Data(json.utf8)) }
         var projection = ClaudeSessionProjection()
@@ -244,8 +229,6 @@ final class HardenedForkTests: XCTestCase {
         XCTAssertTrue(AppModel.isUnreachablePeerResult(activity.output), activity.output ?? "nil")
     }
 
-    /// The address a session's message came from names its CLI's process; once that process has ended, the CLI answers
-    /// ENOENT, as the CTO's message to the CQO's old address had it on 2026-12-05.
     func testAMessageToAnEndedSessionsAddressGoesToTheTaskThatProcessWasFor() throws {
         XCTAssertTrue(AppModel.isUnreachablePeerResult(#"{"success":false,"message":"Failed to send to uds:/tmp/cc-socks/58688.sock: ENOENT: no such file or directory, lstat '/tmp/cc-socks/58688.sock'"}"#))
         XCTAssertFalse(AppModel.isUnreachablePeerResult(#"{"success":true,"message":"“Hi” → uds:/tmp/cc-socks/58733.sock; in that session's inbox"}"#))
@@ -275,7 +258,6 @@ final class HardenedForkTests: XCTestCase {
         XCTAssertNil(model.peerMessageTarget(named: "uds:/tmp/cc-socks/999.sock", from: cto, processOwner: { owners[$0] }),
                      "Nor a process Yardlet did not start")
 
-        // The registry still names a process's task after it ended.
         let registry = TaskProcessRegistry()
         registry.register(4242, owner: .task(cqo.id))
         registry.unregister(4242, owner: .task(cqo.id))
@@ -283,8 +265,6 @@ final class HardenedForkTests: XCTestCase {
         XCTAssertEqual(registry.owner(ofProcess: 4242), .task(cqo.id))
     }
 
-    /// An address from before Yardlet restarted names no process it knows of; the sender's own conversation still pairs
-    /// it with a name, as a line of the CTO's file of 2026-12-05 does.
     func testAnAddressIsNamedByTheLatestMessageThatCameFromIt() {
         let file = #"""
             {"type":"user","message":{"role":"user","content":"Another Claude session sent a message:\n<cross-session-message from=\"uds:/tmp/cc-socks/58733.sock\" from-name=\"Globex Designer\" from-mode=\"bypass\">\nOld name"}}
@@ -299,8 +279,6 @@ final class HardenedForkTests: XCTestCase {
                                          inTranscript: #"<cross-session-message from="uds:/tmp/cc-socks/1.sock" from-name="A B">"#),
                        "A B", "Unescaped too")
     }
-
-    // MARK: The Claude app's marks on its sessions' rows
 
     func testTheCatalogReadsWhenATurnEndedAndWhetherItAsks() throws {
         let data = Data(#"""
@@ -335,9 +313,6 @@ final class HardenedForkTests: XCTestCase {
         XCTAssertFalse(detail.leavesOnlyAResult)
     }
 
-    /// A session going onto the Claude app's unread list makes its task unread once, not while the person has it in
-    /// front of them; reading the task in Yardlet keeps it read; leaving the list reads it; and a list that could not
-    /// be read changes nothing.
     func testTheClaudeAppsUnreadListFollowsTheTaskOnce() {
         func change(_ isUnread: Bool?, mirrored: Bool, isShown: Bool = false,
                     hasUnread: Bool = false) -> ClaudeAppActivity.ReadingChange? {
@@ -357,8 +332,6 @@ final class HardenedForkTests: XCTestCase {
         XCTAssertFalse(activity.describes(taskActivity: seen.addingTimeInterval(60)), "A task Yardlet went on with is its own")
     }
 
-    /// The Claude app's list in its web storage: a write in a log and in a table, the later sequence winning, a
-    /// deletion meaning an empty list, and Snappy's literals and copies.
     func testTheClaudeAppsUnreadListIsReadFromItsStorage() throws {
         let key = [UInt8](ClaudeAppUnreadList.key)
         let value = [UInt8]([1]) + Array(#"{"state":{"unreadIds":["local_a","local_b","other"]},"version":0}"#.utf8)
@@ -369,13 +342,11 @@ final class HardenedForkTests: XCTestCase {
             return bytes + [UInt8(rest)]
         }
         func little(_ number: UInt64, _ width: Int) -> [UInt8] { (0..<width).map { UInt8((number >> (8 * UInt64($0))) & 0xff) } }
-        // A log record holding one write batch: sequence 7, an unrelated write, then the list.
         let batch = little(7, 8) + little(2, 4) + [1] + varint(3) + Array("abc".utf8) + varint(1) + [0]
             + [1] + varint(key.count) + key + varint(value.count) + value
         let log = Data([0, 0, 0, 0] + little(UInt64(batch.count), 2) + [1] + batch)
         XCTAssertEqual(LevelDBFile.logWrite(of: ClaudeAppUnreadList.key, in: log),
                        ClaudeAppUnreadList.Write(sequence: 8, value: Data(value)))
-        // A table of one data block and its index, both uncompressed, with the list deleted at sequence 9.
         let internalKey = key + little(9 << 8, 8)
         let data = varint(0) + varint(internalKey.count) + varint(0) + internalKey + little(0, 4) + little(1, 4)
         let handle = varint(0) + varint(data.count)
@@ -386,7 +357,6 @@ final class HardenedForkTests: XCTestCase {
         let table = Data(data + [0, 0, 0, 0, 0] + index + [0, 0, 0, 0, 0] + footer)
         XCTAssertEqual(LevelDBFile.tableWrite(of: ClaudeAppUnreadList.key, in: table),
                        ClaudeAppUnreadList.Write(sequence: 9, value: nil))
-        // "abcabcabcd": a three-byte literal, a copy of six at distance three, then a one-byte literal.
         XCTAssertEqual(LevelDBFile.snappy([10, 2 << 2, 97, 98, 99, 1 | (2 << 2), 3, 0, 100]), Array("abcabcabcd".utf8))
         XCTAssertNil(LevelDBFile.snappy([10, 2 << 2, 97]), "A cut-off block is no block")
     }

@@ -5,9 +5,6 @@ import XCTest
 @testable import YardletRemote
 
 extension RemoteHostWindowRenderingTests {
-    /// The host's calendar in its window (§15.38): refused, and the window saying where to allow it, until the device has
-    /// its Mail and Calendar permission; then the local calendar's sidebar and week over the host's accounts, read through
-    /// the host. Drawn as `remote-calendar-permission-*.png`, `remote-calendar-*.png` and `local-calendar-*.png`.
     func testHostCalendarDrawsAsTheLocalOneOnceTheDeviceMayReadIt() async throws {
         let calendar = Calendar.autoupdatingCurrent
         let week = try XCTUnwrap(calendar.dateInterval(of: .weekOfYear, for: Date()))
@@ -42,7 +39,6 @@ extension RemoteHostWindowRenderingTests {
         defer { hosts.close(paired.id) }
         let model = try XCTUnwrap(hosts.model(for: paired.id))
 
-        // Without the permission the host says its calendar is on and nothing of it: a call is refused for the reason.
         try await waitUntil { model.mailCalendarState?.calendar == true }
         XCTAssertTrue(model.needsMailCalendarPermission)
         XCTAssertTrue(model.calendar.isEnabled)
@@ -60,10 +56,11 @@ extension RemoteHostWindowRenderingTests {
         try await render("remote-calendar-permission", size: size, titled: true, title: model.name) {
             RemoteHostView(model: model, directory: hosts, shell: shell)
         } check: { elements in
-            XCTAssertTrue(elements.description.contains(L10n.string("Mail and Calendar")), elements.description)
+            XCTAssertTrue(elements.description.contains(L10n.format(
+                "To read mail and calendar from here, allow full access for this device in Settings › Remote › Paired devices on %@.",
+                model.name)), elements.description)
         }
 
-        // Allowed on the host, the window reads the host's accounts and the week through it, the host's choices with them.
         try await stack.server.setPermission(.mailCalendar, allowed: true, for: try XCTUnwrap(model.host.deviceID))
         try await waitUntil { model.calendar.accounts == [work.account] }
         try await render("remote-calendar", size: size, titled: true, title: model.name,
@@ -75,7 +72,6 @@ extension RemoteHostWindowRenderingTests {
             XCTAssertFalse(elements.contains { $0.label == L10n.string("Personal agents") }, elements.description)
         }
 
-        // The same week in the host's own window, for comparison.
         let local = CalendarWindowState()
         try await render("local-calendar", size: NSSize(width: size.width - 240, height: size.height), titled: false,
                          ready: { elements in elements.contains { $0.label.hasPrefix("Ops meeting") } }) {
@@ -84,12 +80,10 @@ extension RemoteHostWindowRenderingTests {
                 .background(ParityTheme.canvas)
         }
 
-        // An answer goes through the host to the account's service.
         let invitation = try XCTUnwrap(model.calendar.events(in: week).first { $0.title == "Investor call" })
         try await model.calendar.respond(to: invitation, .accepted)
         XCTAssertEqual(work.answers.count, 1)
 
-        // Opening Archived tasks from Calendar resets the section back to tasks, and selecting Calendar clears archive.
         let remoteView = RemoteHostView(model: model, directory: hosts, shell: shell)
         shell.section = .calendar
         shell.isSidebarVisible = false

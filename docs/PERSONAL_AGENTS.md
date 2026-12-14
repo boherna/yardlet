@@ -1,30 +1,142 @@
 # Personal agents
 
-Below **Scheduled tasks** in the sidebar, the words **Tasks** and **Personal
-agents** switch the list under them between your projects and tasks and your
-existing cloud agents. Home, Scheduled tasks and the account button stay where they
-are; task search is shown only with the tasks. Switching retains each
-conversation's reading position, and the task list comes back scrolled and folded
-as it was left, with the selected coding task, draft and panels unchanged.
+Personal agents are the person's existing cloud agents, listed in the sidebar's **Personal agents** section
+under Home and Scheduled tasks, apart from the projects and chats. The heading folds the section; a window
+opens it at first only when this Mac has read the account's agents before, and keeps the choice after that
+(`Yardlet.sidebar.personalAgentsShown`). Each row shows the agent's picture, name, **Offline**, **Paused** or **Working**
+and its unread mark; a folded heading carries the mark for them all. While the list cannot be read the section
+says why, with **Open Accounts** for a missing sign-in or runtime and **Try again** or **Reconnect** otherwise.
 
-The first provider is ChatGPT dots. The account the dots are read from heads the
-agent list, as Projects heads the tasks; with several Codex accounts it is a menu
-of them. Its runtime-owned ChatGPT login is used for Dots;
+Choosing an agent opens its conversation in the window's tab bar as choosing a task does: in the current tab,
+in a new tab with Command-click or **Open in New Tab**, and beside the shown task with **Open in Split View**.
+An agent tab has the agent's picture and name, keeps its place among tasks for tab shortcuts, history, pinning
+and reopening, and is saved in `splits.json` as `{"kind": "personalAgent", "agent": {...}}`. A split view holds
+at most one agent pane beside its tasks, saved as the pane's `agent`; opening another agent into it takes that
+pane. An earlier Yardlet reads an agent tab as Home and an agent pane as an empty pane. A tab whose agent is not in
+the chosen account says so and offers **Open Accounts**.
+
+The first provider is ChatGPT dots. With several Codex accounts the section's heading
+has a menu of the account the dots are read from; a window starts on the account the
+app's watch follows (below). Its runtime-owned ChatGPT login is used for Dots;
 Yardlet does not create a dot or a coding session to represent it. An agent's
 account, user, profile, messaging room and root coding thread are separate identities.
 
+## Providers
+
+The section lists the agents of every registered provider together, in the order the providers are registered.
+Each provider is a `PersonalAgentClient` registered as a `PersonalAgentProvider` under its own
+`PersonalAgentProviderID`; `PersonalAgentRouter` reads every provider's list at once and sends each later call
+(messages, sending, uploads, details, the room observation) to the provider named in the agent's identity
+(`PersonalAgentIdentity.provider`). A provider's list must hold only its own agents, or the router takes it as an
+answer it cannot read. Dots and Hermes Agent are registered today (`AppModel.personalAgentProviders`); Hermes
+only when the Hermes CLI selected in Settings offers `hermes gateway attach`, checked once per CLI binary
+(below, "Hermes Agent").
+
+What a provider supports is on each agent as `PersonalAgentProviderCapabilities`: attachments, replies, input
+requests, Activity, spawned threads, schedules, computers, pets, opening the original app, memory files and
+stopping a turn. The details panel, the composer and the header show only what the agent's provider supports, and
+the router answers an unsupported read with nothing instead of asking the provider. Dots supports everything but
+memory files and stopping a turn; Hermes supports input requests, schedules, memory files and stopping a turn.
+
+When one provider cannot be read and another can, the section keeps the readable provider's agents, keeps the
+agents last shown for the other provider marked **Offline**, and shows no section-wide failure
+(`PersonalAgentCenter.providerFailures`). A sign-in that ended or changed at one provider removes only that
+provider's agents and kept readings, whether the list read or a later read of that provider's agent found it, and
+the app's watch for new messages stops following only that provider. When every provider fails, the section shows
+the first provider's failure, keeps the agents of providers that could not be reached as **Offline**, and removes
+those whose sign-in ended. This holds also when the last provider still reachable fails later, while the section
+is open: the section shows a failure with **Try again** rather than saying the account has no agents. A
+conversation or split pane shows its own provider's failure before the section's, so two providers failing for
+different reasons each show their own.
+
+Dots keeps every saved form it had: its identities are written without a provider, and anything written
+without one is read as Dots, so `splits.json`, drafts, kept readings, notification identifiers and the agent tools'
+references are unchanged for Dots. Another provider's identity is written with its provider, and every key derived
+from it carries the provider too (`PersonalAgentProviderID.scoped`, `PersonalAgentIdentity.roomKey` and
+`reference`), so two providers that use the same account, agent or room IDs never share a draft, a kept reading,
+an unread mark or a notification.
+
+## Hermes Agent
+
+Hermes Agent's profiles are personal agents through Hermes's own shared gateway (`hermes-gateway-v1`), the
+protocol its desktop app and terminal UI use; coding tasks keep using `hermes acp`, and new coding tasks do not
+offer Hermes. Yardlet runs the selected Hermes CLI's `hermes [-p <profile>] gateway attach --json`, with `--start`
+on the first attach and `--recover` on a reconnect, at most three recoveries a minute per profile. The reply's
+WebSocket address must be `/api/ws` on the loopback address over `ws`, or any host over `wss`; anything else is not
+dialed. Yardlet dials it with the reply's two subprotocols and no `Origin` header, checks that the gateway chose
+`hermes-gateway-v1`, waits for `gateway.ready`, and declares itself with `client.capabilities`
+(`server_requests: true`, `client: {name: "yardlet", version}`). The single-use ticket is used once and never
+logged, stored, put in a URL or shown in an error. A Hermes without `gateway attach` adds nothing to the section;
+one whose gateway cannot be reached reads as that provider's failure, its agents **Offline**, and Dots stays as it
+was. Hermes needs no Codex account: without one, or without a Codex CLI, the section lists the Hermes agents alone
+and the app's watch for new messages follows them under the account choice `hermes`. The watch treats an
+unreachable gateway as a pause and tries again rather than stopping. A dropped connection reconnects with a growing pause (1 to 30 seconds), resumes the same session and shows
+**Reconnecting** meanwhile; closing the section or the app closes every connection.
+
+`profiles.list` names the agents. Only named profiles, folders directly under `~/.hermes/profiles/` (or the root
+`HERMES_HOME` names), are personal agents; the default profile is not, because Yardlet's Hermes coding tasks use
+it and Hermes asks that two agent processes never share one profile's memory. A profile shares the root
+`auth.json` sign-in as Hermes arranges. A row whose folder resolves elsewhere is left out. The agent's name is the
+profile's display name, else its name; its identity is the machine's `install_id` with the profile name, under the
+`hermes` provider.
+
+Each profile is one room. Its conversation is the profile's **Bot Chat** session (`canonical_session`), else its
+newest one; a profile without either starts one at the first message with `session.create` (source `gui` when the
+gateway lists it, else `tui`, and the `client` label when accepted). Opening the room attaches with
+`session.resume`, which also restores a turn still running (`inflight`) and the questions still open (`prompts`,
+`open_requests`); later reads come from what the connection keeps and `session.history` after each turn. Streamed
+text shows as the agent's bubble while it arrives. A message is `prompt.submit` with the draft's request ID as
+`submission_id`, so a retry is never admitted twice; while a turn runs it is `session.steer` into that turn, and
+the composer's Stop button sends `session.interrupt` (`prompt.cancel` when no generation is known). Files and
+replies are not offered. The app's watch for new messages holds one connection per profile and reads a room after
+each finished turn or new question.
+
+Approvals and clarify questions use the same request cards as Dots. An approval offers Allow, Deny and Cancel and
+answers `approval.respond` with `once` or `deny`; **Always allow** and **Allow this conversation** are never
+offered and an answer that asks for one is refused before it is sent. A clarify question is a form with its choices
+and answers `clarify.respond`. Approvals and clarify questions Hermes sends as server requests (one to five
+questions, `{answers}` keyed by question, `{}` to cancel) are answered on that request; a request for another session,
+with several answers per question, from a plugin command, for a password, a secret or anything else Yardlet does not
+show is refused at once (`-32601`), so the agent does not wait for it. An answer the connection could not send
+keeps the card open and says so.
+
+**Scheduled** lists the room's session heartbeat (`session.control.read`, when Hermes offers it) above the profile's
+cron jobs (`cron.manage` `list`), disabled ones marked **Off**. The two are kept apart because they run differently: a
+heartbeat (`/heartbeat`) re-enters this conversation only while it is idle and merges missed ticks into one, so its row
+says so and shows its interval or **Paused**; a cron job runs in its own session, so its row shows its schedule and,
+when Hermes recorded one, the provider and model it was pinned to when it was made. A job whose last run stopped at
+Hermes's preflight check (`last_status` `blocked_config`, which spends no tokens) shows **Setup needed** with Hermes's
+reason. A Hermes that cannot read the heartbeat lists the jobs alone. The adapter also
+reads, admits and cancels one cron firing (`cron.status`, `cron.submit`, `cron.cancel`); the details panel only
+lists jobs and changes none.
+
+**Memory** in the details panel shows the profile's `SOUL.md`, `memories/USER.md` and `memories/MEMORY.md`. Each
+opens in an editor with **Revert**, which reads that file again and drops its edit, and **Save**; edits belong to
+the agent they were typed for and are dropped when another agent opens. A file that cannot be read shows why in its
+own row, with **Try again**, and leaves the other files editable; `USER.md` and
+`MEMORY.md` show their size against Hermes's limits (1,375 and 2,200 characters) and say when an edit goes over.
+Only these three names in the profile's own folder are read or written: a profile name outside Hermes's naming,
+a folder or file that is a symbolic link or not a plain file, a file over 256 KB or not UTF-8 text, or a path that
+leads out of the profile is refused, and a file that changed since it was read is not overwritten. Every folder on
+the way is opened without following links; a write goes to a new private file in the same folder, checks that the
+original is still the file it read, and renames over it. A file Yardlet creates is readable only by the person. Only the person's Save writes
+them; nothing the agent says reaches this path. Hermes reads memory at the start of a session, so a saved change
+applies to the next one.
+
 ## Reading
 
-The native conversation shows text and attachments, with the dot's picture, in the
-look of a task's conversation. The first message of an author's run carries the
-author's picture and name; the ones after it follow closely without them. Under every
-message, as under a task's, its actions show on hover or keyboard focus: **Copy
-message**, **Reply** where the room takes replies, and its sent time (the time alone
-for today's, the date too for an earlier day). A divider names each new day
+The native conversation reads as a messenger. The person's words sit at the right in
+an accent bubble with the accent's readable text color; the agent's sit at the left in
+a bubble of the elevated surface with a hairline edge, each bubble as wide as its words
+up to 520 points. The first message of an author's run carries the author's picture
+and name; the ones after it follow closely without them. Beside each bubble's bottom
+its sent time shows on hover or keyboard focus (the time alone for today's, the date
+too for an earlier day), and under it the actions: **Copy message** and **Reply**
+where the room takes replies. A divider names each new day
 (**Today**, **Yesterday** or the date). Missing times stay absent. Files and links show
 as chips, and failures above the history or the composer as notices with their action.
 In the
-agent list, the conversation's header and the dot's details, the picture is the
+sidebar row, the conversation's header and the dot's details, the picture is the
 dot's pet moving as it does in the provider's app: the pet its profile names, read
 from the account's pets, plays its idle motion, and its working motion while the
 dot is at work (see "What the dot is doing" below). Beside each message and with
@@ -69,7 +181,10 @@ approvals, forms and option questions are answered where the message asks them
 
 ## Opening the dot where the provider shows it
 
-**Open in Dots**, in the conversation's header, offers **Open This Dot on the Web**,
+The conversation's header, the window's title row or a split pane's header, shows the
+agent's picture, name and what it is doing, **Open in Dots**, **Refresh** and the
+details button. Its generic words name a personal agent rather than the provider;
+only the external menu names Dots. **Open in Dots** offers **Open This Dot on the Web**,
 the dot's own page on the provider's website, and, where the provider's app is
 installed, **Open Dots Home in ChatGPT**. The app takes only its Dots home, not a
 particular dot, so the two are named for where they go. A message or attachment
@@ -83,11 +198,13 @@ handed on; a failure says so under the conversation.
 
 ## Dot details
 
-Beside the conversation, where the window has room, the dot's details show its
+The details button in the conversation's header shows the dot's details; they start
+hidden and the choice holds for the window while it moves between agents. Beside the
+conversation, where the window has room, the details show its
 picture, name, account and whether it is paused; its **Activity**; its **Codex
 tasks** (below); its **Scheduled** tasks; the **Computers** its root thread can use; and its **Outputs**
 (below). In a narrower window
-the conversation keeps its width and the details button in its header raises them
+the conversation keeps its width and the details button raises them
 over it, below the header, as a floating card the way a task's rail is raised; their
 close button, the same header button, a click outside or Escape hides them again. Each
 part is a card in the look of a task's rail cards. Each part loads and fails on its own, so a part that cannot be read never
@@ -97,9 +214,7 @@ These parts only read. Activity is the dot's own task list, empty until it has
 tasks; it is not the list of its execution threads.
 
 **Codex tasks** lists the tasks the dot's conversations started, newest first, five
-with **Show more**. The same tasks list in the task list's **Cloud** section, read through
-the app's watch on the dots, and open in this reader from there
-([NATIVE_SESSION_STORAGE.md](NATIVE_SESSION_STORAGE.md), "Cloud tasks"). They are the threads its profile binds (`GET /tbo/{dot}/threads`)
+with **Show more**. They are the threads its profile binds (`GET /tbo/{dot}/threads`)
 whose binding names one of the dot's conversation roots as parent; the history host's
 own metadata names no parent for them, so only that listing ties them to the dot. The
 list is read when the details first show, with each thread's metadata from the
@@ -210,10 +325,10 @@ The record is read when the task opens and when the person refreshes it; a task
 that is still running does not update by itself. Its subagent threads are not
 followed.
 
-While the personal-agent section is open, a native WebSocket subscription
+While the sidebar section is open or a tab or pane holds an agent, a native WebSocket subscription
 invalidates the displayed conversation when its room changes. Reconnection reads
 the displayed range again, including edits, deletions and any missing pages.
-Switching back to the tasks or closing the window stops the window's connection;
+Folding the section with no agent tab or pane left, or closing the window, stops the window's connection;
 existing cloud work continues independently. The app's own watch for new messages
 (below) is separate and keeps running.
 
@@ -228,8 +343,8 @@ read. A message from the dot that is newer than any read before counts as new; t
 person's own messages, edits and older messages coming into the page do not. When
 the watch starts, and after it reconnects, each room's newest page is read once.
 
-A dot with something new is marked on the sidebar's **Personal agents** word and on
-its row, orange when the message asks for input or an answer to an option question.
+A dot with something new is marked on its sidebar row and, while the section is folded,
+on the **Personal agents** heading, orange when the message asks for input or an answer to an option question.
 Opening the dot's conversation clears the mark and withdraws its notifications. The
 mark is Yardlet's own and kept in memory only; nothing is marked read at the provider.
 
@@ -238,8 +353,8 @@ notifications: the dot's name and its words on one line, cut short. A request ge
 notification of its own. Messages that arrive close together are gathered for two
 seconds into one notification per dot, which a later one replaces. A dot whose
 conversation is shown in a window while Yardlet is the active app is neither marked
-nor announced. Clicking a notification brings Yardlet forward and shows Personal
-agents with that dot chosen, under the account it came from.
+nor announced. Clicking a notification brings Yardlet forward and opens that dot's tab in the window,
+or focuses its pane in a split, under the account it came from.
 
 A dropped connection, sleep and a lost network reconnect after a wait that doubles up
 to 30 seconds, as the window's subscription does; when the dots cannot be read to
@@ -265,7 +380,8 @@ The dots' list is read beside the account's primary selection, and a room's newe
 page beside the room, each still checked against the login it began under.
 
 Between launches the readings live in `~/Library/Caches/Yardlet/personal-agents/`,
-one folder per account and user named by a digest, never by an ID; folders are
+one folder per provider, account and user named by a digest, never by an ID (a Dots folder's digest has no
+provider in it, as before); folders are
 private to the user (0700) and files too (0600), written whole off the main thread.
 A folder holds only the dots of its latest list: a room or picture the list no
 longer names is deleted. They are kept per account choice and home, and shown only
@@ -308,7 +424,7 @@ one (docs/AGENT_BROWSER_TOOLS.md, "Approvals").
 
 ## What the dot is doing
 
-While a window shows the personal agents, on screen and not covered, minimized or
+While a window shows an agent's conversation, on screen and not covered, minimized or
 hidden (another app being in front does not count), Yardlet observes the selected
 dot's room as the provider's app does: it subscribes to the room's live topic on the
 same WebSocket, and once that subscription is answered, registers an observer with
@@ -317,7 +433,7 @@ in increasing revision order. A malformed state, or one for another room, ends t
 observation until the window asks again; a dropped connection, a temporary
 unavailability, a timeout or a server error registers again after a wait that
 doubles up to 30 seconds. Covering the window, choosing another dot, another
-account and leaving the section end the observation, leave the topic and clear
+account and leaving the agent's tab or pane end the observation, leave the topic and clear
 what was shown. Reading and sending messages do not depend on it.
 
 The pet plays its working motion only while the room's attached thread is working,
@@ -356,19 +472,15 @@ to the editor. This action sends nothing. An unreadable draft can be replaced
 only after **Start a new draft** preserves its original bytes in a private backup
 beside the draft file. Those backups remain until the person removes them.
 
-Background changes to the coding-task index do not switch this section. Explicit
-task navigation from a notification, the menu bar, the resource window or an
-import sheet reveals Tasks, as does a link another app opens with Yardlet when it
-shows in a task's browser panel; so does importing one conversation from the import
-sheet, while a batch import from other apps leaves the window where it is. Back and
-forward move through the task history only while Tasks is shown.
+Background changes to the coding-task index do not move an agent's tab or pane. Explicit
+task navigation from a notification, the menu bar, the resource window or an import
+sheet shows the task as it would from any tab. Back and forward move through a tab's
+history, agents and tasks alike.
 
-A coding task counts as seen only while at least one window shows Tasks. Each
-window reports for itself, since all windows share one model: while every window
-shows personal agents or is closed, the selected task's completion, failure or
-approval request marks it unread and posts its notification as for any task in
-the background. Coming back to Tasks marks the selected task read, and a side chat
-on screen is marked read when it shows again.
+A coding task counts as seen only while a window shows it. An agent tab shows no coding
+task, so while every window shows an agent or is closed, the selected task's completion,
+failure or approval request marks it unread and posts its notification as for any task
+in the background.
 
 ## Files and photos
 
@@ -473,7 +585,7 @@ own order of checks:
   them and the full parameters on request. Denying it sends `cancel` with
   `_meta.codex_approval_cancellation_reason` `user`, as the provider's own client does.
   **Always allow** and **Allow this conversation** appear only for the scopes
-  (`persist`) the request offers. A browser approval with an origin and offered scopes
+  (`persist`) the request offers, and never for a sensitive write (below). A browser approval with an origin and offered scopes
   is shown the same way.
 - **One database change.** A sites database delete, insert or update is allowed only
   when its confirmation summary is the provider's canonical form of a valid change
@@ -491,7 +603,8 @@ own order of checks:
 - **Not answered here.** Tool setup suggestions, sign-in and other links, sign-ins in the
   dot's browser, email codes, location, payment setup, device verification, approval
   kinds Yardlet does not know and tool metadata the schema does not take are shown
-  with the provider's words, a reason and **Open This Dot on the Web**. Yardlet sends
+  with the provider's words, a reason and **Open This Dot on the Web**; a link request with
+  a safe `https` address also offers **Open in Browser** (below). Yardlet sends
   no answer for them, and never answers an unknown approval as an empty form.
 
 Before an answer is sent, Yardlet reads the request again
@@ -545,11 +658,58 @@ until the person keeps it as a backup: its bytes are copied to a private file be
 it, and then the waiting record itself is removed. Each confirmation to stop waiting
 names the answer it was asked for and lets no later answer go.
 
+### Safety rules every provider's cards share
+
+These rules sit in `PersonalAgentApprovalPolicy` and `PersonalAgentInputRequest`, above the adapters, so Dots,
+Hermes and any later provider get them alike. Each is enforced both on the card and again before an answer is
+sent.
+
+- **Sensitive writes are allowed once.** An approval is a sensitive write when the provider marks it high risk, it
+  is bound to one execution, its tool name (the provider's raw name and its display title both count) says it
+  sends, posts, pays, buys, transfers, books, deletes, shares, invites, grants, revokes or deploys, or its
+  parameters name an amount or a recipient (by the words in the parameter's raw name or display name, such as
+  `amount`, `price`, `to`, `recipient` or `email`; names are split at underscores and at case changes, so
+  `APISecret` reads as `api` and `secret`). The raw parameters are read even when the provider's display list
+  shows fewer. Such a card never offers **Always
+  allow** or **Allow this conversation**, even when the provider offers a scope, and says why; an answer asking
+  for a scope is refused before it is sent.
+- **A changed amount, recipient or target asks again.** A card compares its amount, recipient and target terms
+  with the latest earlier request in the same conversation for the same connector and raw tool name (or site)
+  that this Mac saw allowed; that answer is kept when the provider later marks the earlier request resolved.
+  A list parameter is compared entry by entry, so a dropped recipient is a change. When any differ, the card
+  lists each change, struck-through old value to new value, with the difference for an
+  amount when both values use the same currency marks, offers no remembered scope and needs a new **Allow once**. An earlier request whose answer this Mac did
+  not record (answered elsewhere) is not a baseline. Nothing about earlier allowances is written to disk.
+- **Requests lapse after 30 minutes.** An approval or form stops taking answers 30 minutes after its message was
+  sent (or after this window first saw it, for a provider that gives no time), or at the provider's own
+  `expires_at` when that is sooner. The card shows the time left; when it passes, the card reads **Expired**, says
+  that nothing was sent (naming the 30-minute rule only when that was the limit), and its input is cleared. The
+  deadline is also checked when the window shows again, after each read of the request and after each answer
+  attempt, so a Mac that slept does not leave an old card open. Yardlet sends no answer for a lapsed request, so the provider
+  keeps its own timeout. The deadline is checked when the answer is chosen and again just before the request is
+  claimed, so a click that outlives it sends nothing.
+- **Secure forms keep nothing.** A text field marked `writeOnly`, or named like a password, passcode, secret,
+  token, one-time code, PIN, card code or API key (by its key or its title), is a secure field: it is typed into a password field, shown as
+  dots once answered, and its card says the input stays in memory. A secure form's input is cleared when it is
+  sent, declined or cancelled, when its answer ends unconfirmed or the provider closes the request, when it
+  lapses, when another agent is opened, when the window hides, and when the section disconnects or drops a
+  provider or account. Form values are never written to drafts, the response journal, kept readings or logs.
+- **Web steps hand off to the browser.** A URL request (`mode` `url`) offers **Open in Browser** with the
+  address's host only for an `https` address with no spaces or control characters, no user name or password, a
+  host without percent escapes, slashes or `@`, and a host that is not this computer (`localhost`, loopback);
+  any other address is not opened and the card says so. If the browser cannot be opened, the card says so. Yardlet sends no answer for it; the provider sees the step finish on its
+  own side.
+
 These answers act on the provider account. Their behavior here was checked with
 synthetic responses, not against the provider, and the response statuses other than
 `applied` are not known in full.
 
 ## Provider boundary
+
+Hermes Agent runs on this Mac under its own control: Yardlet starts only its CLI's `gateway attach`, reaches the
+gateway at the address that command returns (the loopback address over `ws`, any other host only over `wss`) with
+its ticket, refuses HTTP redirects and cookies on that connection, and reads or writes no Hermes file except the
+three memory files above.
 
 Dots currently uses private ChatGPT service routes and a legacy authentication
 broker method of the installed Codex runtime. They may change independently of

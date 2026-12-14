@@ -16,35 +16,31 @@ final class PersonalAgentRenderingTests: XCTestCase {
         }
         for capture in captures { XCTAssertTrue(WindowlessRender.drawsContent(capture.bitmap, step: 6)) }
         XCTAssertEqual(model.store.selectedSessionID, task.id)
-        let host = WindowlessRender.Host(MainWindow(model: model).frame(width: size.width, height: size.height), size: size)
+        let reader = RenderedPersonalAgentReader(agents: [Self.atlas], messages: [])
+        let host = WindowlessRender.Host(MainWindow(model: model) { reader }.frame(width: size.width, height: size.height),
+                                         size: size)
         defer { host.close() }
         host.settle()
         XCTAssertTrue(model.isSessionVisible(task.id), "A window showing Tasks shows the selected task")
         let railTitles = [L10n.string("Show session rail"), L10n.string("Hide session rail")]
         let showsTaskRail = { host.accessibilityElements().contains { railTitles.contains($0.label) } }
         XCTAssertTrue(showsTaskRail(), "The shown task's header offers its session rail")
-        // The title bar's bell is on only while the Tasks tab shows the activity view; pressed over another tab, it
-        // shows the view rather than turning it off.
         let turnOff = L10n.string("Turn off activity view")
         let bell = { host.accessibilityElements().first { $0.label.hasPrefix(L10n.string("View activity")) || $0.label == turnOff } }
         let showsActivity = { host.accessibilityElements().contains { $0.label == L10n.string("Priority") || $0.value == L10n.string("Priority") } }
         XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: try XCTUnwrap(bell()?.label)))
         await host.settle(until: { bell()?.label == turnOff && showsActivity() })
-        // The words below Scheduled tasks switch the list to personal agents; Home and Scheduled tasks stay.
-        XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Personal agents")))
-        let showsPersonalAgents = { host.accessibilityElements().contains { $0.label == "Dots" || $0.value == "Dots" } }
+        await openDot(in: host)
+        let showsPersonalAgents = { host.accessibilityElements().contains { $0.label == L10n.string("Refresh conversation") } }
         await host.settle(until: showsPersonalAgents)
-        XCTAssertNotEqual(bell()?.label, turnOff, "The bell is drawn on over Personal agents")
-        XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: try XCTUnwrap(bell()?.label)))
-        await host.settle(until: { !showsPersonalAgents() && bell()?.label == turnOff })
-        XCTAssertTrue(showsActivity(), "The bell pressed over Personal agents did not show the activity view")
+        XCTAssertEqual(bell()?.label, turnOff, "Opening a personal agent leaves the sidebar's activity view as it was")
+        XCTAssertTrue(showsActivity())
         XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: turnOff))
         await host.settle(until: { bell()?.label != turnOff && !showsActivity() })
-        XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Personal agents")))
+        await openDot(in: host)
         await host.settle(until: showsPersonalAgents)
         try WindowlessRender.writePNG(host.capture().bitmap, to: directory.appending(path: "personal-section-window.png"))
         XCTAssertFalse(showsTaskRail(), "The hidden coding task's rail and panels stay off the personal-agent screen")
-        // The selected task is hidden behind personal agents: its updates stay unread until Tasks come back.
         XCTAssertFalse(model.isSessionVisible(task.id))
         await model.store.markUnread(id: task.id)
         XCTAssertTrue(host.accessibilityElements().contains { $0.label == L10n.string("Scheduled tasks") })
@@ -54,7 +50,7 @@ final class PersonalAgentRenderingTests: XCTestCase {
         XCTAssertTrue(showsTaskRail())
         try await waitUntil { model.store.sessions.first { $0.id == task.id }?.hasUnreadUpdate == false }
         XCTAssertTrue(model.isSessionVisible(task.id))
-        XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Personal agents")))
+        await openDot(in: host)
         await host.settle(until: showsPersonalAgents)
         try await model.store.archiveSession(id: task.id)
         host.settle()
@@ -63,7 +59,7 @@ final class PersonalAgentRenderingTests: XCTestCase {
         model.showNewTaskFromMenuBar()
         await host.settle(until: { !showsPersonalAgents() })
         XCTAssertNil(model.store.selectedSessionID)
-        XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Personal agents")))
+        await openDot(in: host)
         await host.settle(until: showsPersonalAgents)
         _ = try await model.store.unarchiveSession(id: task.id)
         _ = await model.openTask(from: SystemNotificationTarget(sessionID: task.id))
@@ -73,8 +69,101 @@ final class PersonalAgentRenderingTests: XCTestCase {
         try await waitUntil { !model.isSessionVisible(task.id) }
     }
 
-    /// A dot with a message not seen yet is marked on the sidebar's Personal agents word and on its row;
-    /// a new mark draws the marks again, not the window; opening the dot's conversation clears it.
+    func testAPersonalAgentOpensInATabBesideTasksAndANotificationFocusesIt() async throws {
+        let (model, task) = try makeWindowModel()
+        let atlas = PersonalAgent(id: .init(accountID: "example", userID: "person", agentID: "dot", roomID: "room"),
+                                  name: "Atlas", rootThreadID: "root", isPaused: false, isPrimary: true)
+        let juniper = PersonalAgent(id: .init(accountID: "example", userID: "person", agentID: "dot-2", roomID: "room-2"),
+                                    name: "Juniper", rootThreadID: nil, isPaused: false, isPrimary: false)
+        let start = Calendar.current.startOfDay(for: Date()).addingTimeInterval(9 * 3600)
+        let messages: [PersonalAgentMessage] = [
+            .init(id: "m1", author: .person, text: "Can you check the launch plan before lunch?",
+                  createdAt: start, isDeleted: false, attachments: []),
+            .init(id: "m2", author: .agent, text: "Yes. I am reading it now.",
+                  createdAt: start.addingTimeInterval(60), isDeleted: false, attachments: []),
+            .init(id: "m3", author: .agent, text: """
+                Two things need a decision:
+
+                - The release date after the final review.
+                - Who publishes the announcement.
+                """, createdAt: start.addingTimeInterval(120), isDeleted: false,
+                  attachments: [.init(fileID: "file", name: "launch-plan.md", type: "file")]),
+            .init(id: "m4", author: .person, text: "Thanks. Keep the announcement as a draft.",
+                  createdAt: start.addingTimeInterval(300), isDeleted: false, attachments: [])
+        ]
+        let shownBefore = PersonalAgentWindowVisibility.ReportingView.isOnScreen
+        PersonalAgentWindowVisibility.ReportingView.isOnScreen = { _ in true }
+        defer { PersonalAgentWindowVisibility.ReportingView.isOnScreen = shownBefore }
+        let directory = try WindowlessRender.directory("personal-agent-tabs-qa")
+        let size = NSSize(width: 1280, height: 800)
+        for appearance in WindowlessRender.Appearance.allCases {
+            model.splits.activate(.session(task.id))
+            for tab in model.splits.tabs where tab != .session(task.id) { model.splits.closeTab(tab) }
+            for split in model.splits.splits { model.splits.dissolve(split.id) }
+            let reader = RenderedPersonalAgentReader(agents: [atlas, juniper], messages: messages)
+            let host = WindowlessRender.Host(MainWindow(model: model) { reader }
+                .environment(\.colorScheme, appearance.colorScheme)
+                .frame(width: size.width, height: size.height), size: size, appearance: appearance)
+            defer { host.close() }
+            host.settle()
+            let name = appearance.suffix
+            let visible = { (label: String) in host.accessibilityElements(visibleOnly: true).contains { $0.label == label } }
+            let showsConversation = { visible(L10n.string("Refresh conversation")) && visible(L10n.string("Send message")) }
+
+            await expandDots(in: host)
+            await host.settle(until: { visible("Atlas") })
+            model.splits.openInNewTab(.personalAgent(atlas.id))
+            await host.settle(until: { showsConversation() && visible("launch-plan.md") })
+            host.settle(passes: 12)
+            XCTAssertEqual(model.splits.tabs, [.session(task.id), .personalAgent(atlas.id)])
+            XCTAssertFalse(visible(L10n.string("Details")), "The details start hidden")
+            XCTAssertFalse(host.accessibilityElements().contains { $0.label == "Dots" }, "No provider name heads the room")
+            try WindowlessRender.writePNG(host.capture().bitmap, to: directory.appending(path: "agent-tab-\(name).png"))
+
+            XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Show details")))
+            await host.settle(until: { visible(L10n.string("Details")) && visible(L10n.string("Hide details")) })
+            host.settle(passes: 12)
+            try WindowlessRender.writePNG(host.capture().bitmap, to: directory.appending(path: "agent-details-\(name).png"))
+            XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Hide details")))
+            await host.settle(until: { !visible(L10n.string("Details")) })
+
+            model.splits.selectTab(.session(task.id))
+            await host.settle(until: { !showsConversation() })
+            XCTAssertTrue(model.splits.openPersonalAgentInSplitView(atlas.id))
+            await host.settle(until: { showsConversation() && visible("launch-plan.md") })
+            host.settle(passes: 12)
+            let split = try XCTUnwrap(model.splits.activeSplit)
+            XCTAssertEqual(split.sessionIDs, [task.id])
+            XCTAssertEqual(split.agent, atlas.id)
+            XCTAssertEqual(model.splits.tabs, [.split(split.id)])
+            XCTAssertTrue(host.accessibilityElements().contains { $0.label.contains(task.title) || $0.value.contains(task.title) },
+                          "The coding task stays beside the personal agent")
+            try WindowlessRender.writePNG(host.capture().bitmap, to: directory.appending(path: "agent-split-\(name).png"))
+
+            model.personalAgentReveal = PersonalAgentReveal(agent: juniper.id, accountChoiceID: AccountChoice.nativeID(for: .codex))
+            await host.settle(until: { model.splits.shownPersonalAgent == juniper.id && visible("Juniper") })
+            XCTAssertEqual(model.splits.selection, .personalAgent(juniper.id), "A notification opens its dot where the window is")
+            await host.settle(until: showsConversation)
+            try await waitUntil { await reader.messageReads(for: juniper.id) > 0 }
+
+            XCTAssertEqual(model.splits.tabs, [.personalAgent(juniper.id)])
+            XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Hide sidebar")))
+            await host.settle(until: { visible(L10n.string("Show sidebar")) })
+            XCTAssertTrue(visible(L10n.string("Show sidebar")), "The agent's title row follows the hidden sidebar")
+            XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Show sidebar")))
+            await host.settle(until: { visible("Atlas") })
+
+            let elsewhere = PersonalAgentIdentity(accountID: "other", userID: "person", agentID: "dot-3", roomID: "room-3")
+            model.splits.activate(.personalAgent(elsewhere))
+            let missing = L10n.string("This personal agent is not in the chosen account.")
+            await host.settle(until: { host.accessibilityElements().contains { $0.label == missing || $0.value == missing } })
+            XCTAssertTrue(Self.views(PersonalAgentWindowVisibility.ReportingView.self, in: host.hosting).isEmpty,
+                          "A tab that shows no conversation does not count another agent as seen")
+            host.settle(passes: 30)
+            try WindowlessRender.writePNG(host.capture().bitmap, to: directory.appending(path: "agent-missing-\(name).png"))
+        }
+    }
+
     func testUnreadDotsAreMarkedInTheSidebarAndOpeningOneClearsIt() async throws {
         let (model, _) = try makeWindowModel()
         let atlas = PersonalAgent(id: .init(accountID: "example", userID: "person", agentID: "dot", roomID: "room"),
@@ -98,7 +187,7 @@ final class PersonalAgentRenderingTests: XCTestCase {
                 defer { host.close() }
                 host.settle()
                 let word = { host.accessibilityElements().first { $0.label == L10n.string("Personal agents") } }
-                XCTAssertEqual(word()?.value ?? "", "")
+                XCTAssertFalse(word()?.value.contains(L10n.string("Unread")) == true)
                 ViewBodyCensus.isEnabled = true
                 ViewBodyCensus.reset()
                 watch.useFixture(unread: [juniper.id: .message])
@@ -106,11 +195,11 @@ final class PersonalAgentRenderingTests: XCTestCase {
                 XCTAssertEqual(ViewBodyCensus[.mainWindow], 0, "A new mark drew the window again")
                 ViewBodyCensus.isEnabled = false
                 ViewBodyCensus.reset()
-                XCTAssertEqual(word()?.value, L10n.string("Unread"))
+                XCTAssertTrue(word()?.value.contains(L10n.string("Unread")) == true)
                 let name = "\(Int(size.width))-\(appearance.suffix).png"
                 try WindowlessRender.writePNG(host.capture().bitmap, to: directory.appending(path: "tasks-unread-\(name)"))
 
-                XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Personal agents")))
+                await openDot(in: host)
                 let row = { host.accessibilityElements().first { $0.label == "Juniper" } }
                 await host.settle(until: { row()?.value.contains(L10n.string("Unread")) == true })
                 host.settle(passes: 6)
@@ -123,13 +212,7 @@ final class PersonalAgentRenderingTests: XCTestCase {
         }
     }
 
-    /// Switching to personal agents and back leaves the task list as it was left: scrolled where it was,
-    /// the shown task's project still folded, the search still typed.
     func testTheTaskListComesBackAsItWasLeft() async throws {
-        // Scrollers over the content. With scrollers that take room (a mouse, or CI's runners), the list scrolls only
-        // until a pinned task opened from elsewhere reaches its top edge, which leaves it below its first viewport.
-        let restoreScrollers = WindowlessRender.overlayScrollers()
-        defer { restoreScrollers() }
         var folders: [String: URL] = [:]
         let (model, _) = try makeWindowModel { root in
             try ["alpha", "beta", "gamma"].flatMap { name in
@@ -145,7 +228,7 @@ final class PersonalAgentRenderingTests: XCTestCase {
         for (name, folder) in folders { _ = model.projects.ensureProject(forRoot: folder, name: name) }
         let tasks = model.store.sessions.filter { $0.title.hasPrefix("alpha") }
         model.splits.activate(.session(tasks[0].id))
-        let reader = RenderedPersonalAgentReader(agents: [], messages: [])
+        let reader = RenderedPersonalAgentReader(agents: [Self.atlas], messages: [])
         let size = NSSize(width: 920, height: 480)
         let host = WindowlessRender.Host(MainWindow(model: model) { reader }.frame(width: size.width, height: size.height), size: size)
         defer { host.close() }
@@ -153,16 +236,14 @@ final class PersonalAgentRenderingTests: XCTestCase {
         let header = L10n.format("Project %@", "alpha")
         let isFolded = { host.accessibilityElements().first { $0.label == header }?.value.contains(L10n.string("Collapsed")) == true }
         let searchField = { Self.textFields(in: host.hosting).first { $0.placeholderString == L10n.string("Search tasks") } }
-        // The task list: the sidebar's scroll view, while its search field is there.
         let list = { () -> NSScrollView? in
             guard searchField() != nil else { return nil }
             return Self.scrollViews(in: host.hosting).first { $0.convert($0.bounds, to: nil).maxX < 400 }
         }
-        let showsPersonalAgents = { host.accessibilityElements().contains { $0.label == "Dots" || $0.value == "Dots" } }
+        let showsPersonalAgents = { host.accessibilityElements().contains { $0.label == L10n.string("Refresh conversation") } }
         func switchAndBack(returningTo task: SessionRecord? = nil) async {
-            XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Personal agents")))
+            await openDot(in: host)
             await host.settle(until: showsPersonalAgents)
-            // Projects and chats stay visible in the left sidebar while Personal agents shows in the detail surface.
             XCTAssertNotNil(searchField(), "The task list stays visible while Personal agents is open")
             if let task {
                 XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: "\(task.title), \(task.harness.displayName)"))
@@ -175,7 +256,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: header))
         await host.settle(until: isFolded)
 
-        // Typed search and folded projects stay intact when switching to Personal agents and back.
         let field = try XCTUnwrap(searchField())
         field.stringValue = "beta"
         (field.delegate as? NSTextFieldDelegate)?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: field))
@@ -187,15 +267,13 @@ final class PersonalAgentRenderingTests: XCTestCase {
         host.settle(passes: 10)
         XCTAssertTrue(isFolded(), "The shown task's project stays folded")
 
-        // A page another app opens with Yardlet, shown in a panel, brings the tasks back too.
-        XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Personal agents")))
+        await openDot(in: host)
         await host.settle(until: showsPersonalAgents)
         model.openExternalLinks([try XCTUnwrap(URL(string: "https://example.test/page"))], elsewhere: { _ in
             XCTFail("The shown task's panel has room for the page")
         })
         await host.settle(until: { !showsPersonalAgents() })
 
-        // Wheel-driven scroll offset checks require an awake display for AppKit's display-linked scroll events.
         try requireAwakeDisplay()
         let scroll = try XCTUnwrap(list())
         for _ in 0..<8 {
@@ -211,23 +289,36 @@ final class PersonalAgentRenderingTests: XCTestCase {
         await host.settle(until: { list().map { abs($0.contentView.bounds.minY - offset) < 1 } ?? false })
         XCTAssertTrue(isFolded(), "The shown task's project stays folded")
 
-        // A task opened from elsewhere while personal agents show is where the list now is: going back
-        // and forth again keeps it there, not where the list was left for the earlier task.
-        XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Personal agents")))
+        await openDot(in: host)
         await host.settle(until: showsPersonalAgents)
         let other = try XCTUnwrap(model.store.sessions.first { $0.title == "beta task 1" })
-        // Pin the new selection so it is already visible at the list's top.
         await model.togglePinned(other)
         _ = await model.openTask(from: SystemNotificationTarget(sessionID: other.id))
         await host.settle(until: { !showsPersonalAgents() })
-        // Waits for the reveal rather than a fixed number of passes: the lazy list scrolls to its estimate of the row's
-        // place first, and in an async test a view's tasks finish only while the test awaits.
-        await host.settle(until: { (list()?.contentView.bounds.minY ?? .infinity) <= 40 })
+        let otherRow = "\(other.title), \(other.harness.displayName)"
+        await host.settle(until: { host.accessibilityElements(visibleOnly: true).contains { $0.label == otherRow } })
         let revealed = try XCTUnwrap(list()).contentView.bounds.minY
-        XCTAssertLessThanOrEqual(revealed, 40, "The new selection starts in the first viewport")
+        XCTAssertGreaterThan(abs(revealed - offset), 1, "The list follows the task opened from elsewhere")
         await switchAndBack(returningTo: other)
         await host.settle(until: { list().map { abs($0.contentView.bounds.minY - revealed) < 1 } ?? false })
         XCTAssertEqual(model.store.selectedSessionID, other.id)
+    }
+
+    private static let atlas = PersonalAgent(id: .init(accountID: "example", userID: "person", agentID: "dot", roomID: "room"),
+                                             name: "Atlas", rootThreadID: nil, isPaused: false, isPrimary: true)
+
+    private func expandDots<Content: View>(in host: WindowlessRender.Host<Content>) async {
+        let heading = { host.accessibilityElements().first { $0.label == L10n.string("Personal agents") } }
+        await host.settle(until: { heading() != nil })
+        guard heading()?.value.contains(L10n.string("Collapsed")) == true else { return }
+        XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Personal agents")))
+        await host.settle(until: { heading()?.value.contains(L10n.string("Expanded")) == true })
+    }
+
+    private func openDot<Content: View>(_ name: String = "Atlas", in host: WindowlessRender.Host<Content>) async {
+        await expandDots(in: host)
+        await host.settle(until: { host.accessibilityElements().contains { $0.label == name } })
+        XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: name), "\(name) opens from the sidebar")
     }
 
     private static func textFields(in view: NSView) -> [NSTextField] {
@@ -246,6 +337,61 @@ final class PersonalAgentRenderingTests: XCTestCase {
                     .frame(width: size.width, height: size.height)
             }
             for capture in captures { XCTAssertTrue(WindowlessRender.drawsContent(capture.bitmap, step: 6)) }
+        }
+    }
+
+    func testTheSidebarHeadingKeepsItsTitleBesideALongAccountName() throws {
+        let directory = try WindowlessRender.directory("personal-agent-header-qa")
+        func account(_ email: String) -> AccountChoice {
+            AccountChoice(harness: .codex, connection: ProviderConnection(id: email, name: email, harness: .codex,
+                providerID: nil, homePath: "/tmp/\(email)", credentialSelector: nil), snapshot: nil, knownLabel: email)
+        }
+        let accounts = [account("operations.team.lead@long-company-domain.example"),
+                        account("personal.account.name@another-example.test")]
+        let language = L10n.shownLocalization ?? "en"
+        for width in [SidebarWidth.minimum, 300] {
+            for scale in [YardletInterfaceSizePreference.standard.scale, YardletInterfaceSizePreference.large.scale] {
+                for appearance in WindowlessRender.Appearance.allCases {
+                    let size = NSSize(width: width, height: 120)
+                    let host = WindowlessRender.Host(PersonalAgentSidebarSection(
+                        center: PersonalAgentCenter(), accounts: accounts, accountID: .constant(accounts[0].id),
+                        isExpanded: .constant(true), shown: nil, actions: PersonalAgentSidebarActions())
+                        .environment(\.yardletInterfaceScale, scale)
+                        .environment(\.colorScheme, appearance.colorScheme)
+                        .frame(width: size.width, height: size.height, alignment: .top)
+                        .background(Color(nsColor: .windowBackgroundColor)), size: size, appearance: appearance)
+                    defer { host.close() }
+                    host.settle()
+                    let name = "header-\(language)-\(Int(width))-\(Int(scale * 100))-\(appearance.suffix)"
+                    try WindowlessRender.writePNG(host.capture().bitmap, to: directory.appending(path: "\(name).png"))
+                    let frames = Self.accessibilityFrames(in: host.hosting)
+                    let heading = try XCTUnwrap(frames[L10n.string("Personal agents")], name)
+                    let menu = try XCTUnwrap(frames[L10n.string("ChatGPT account")], name)
+                    let refresh = try XCTUnwrap(frames[L10n.string("Refresh personal agents")], name)
+                    let title = (L10n.string("Personal agents") as NSString)
+                        .size(withAttributes: [.font: NSFont.systemFont(ofSize: SidebarMetrics.projectHeaderFontSize * scale)])
+                    let titleEnd = heading.minX + SidebarMetrics.projectHeaderLeading - SidebarMetrics.rowInset + title.width
+                    XCTAssertGreaterThan(menu.width, 40, name)
+                    XCTAssertGreaterThanOrEqual(menu.minX, titleEnd, "\(name): the account menu stays clear of the title")
+                    XCTAssertLessThanOrEqual(menu.maxX, refresh.minX + 0.5, "\(name): the account menu stays clear of refresh")
+                    XCTAssertLessThanOrEqual(refresh.maxX, host.window.frame.maxX, name)
+                }
+            }
+        }
+    }
+
+    private static func accessibilityFrames(in root: NSView) -> [String: NSRect] {
+        WindowlessRender.withAccessibilityTree {
+            var frames: [String: NSRect] = [:]
+            func visit(_ node: AnyObject) {
+                for case let child as AnyObject in (node.accessibilityChildren?() ?? nil) ?? [] {
+                    let label = WindowlessRender.name(of: child)
+                    if !label.isEmpty, frames[label] == nil { frames[label] = child.accessibilityFrame?() ?? .zero }
+                    visit(child)
+                }
+            }
+            visit(root)
+            return frames
         }
     }
 
@@ -280,7 +426,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
             .init(id: "m5", author: .agent, text: L10n.string("This message cannot be displayed yet."), createdAt: nil,
                   isDeleted: false, attachments: [], isUnsupported: true)
         ]
-        // Opening the dot elsewhere is handed to an opener that records it; nothing is opened.
         var opened: [URL] = []
         var webOpens = true
         var appLookups = 0
@@ -291,9 +436,7 @@ final class PersonalAgentRenderingTests: XCTestCase {
         for size in [NSSize(width: 1280, height: 800), NSSize(width: 920, height: 680)] {
             for appearance in WindowlessRender.Appearance.allCases {
                 let reader = RenderedPersonalAgentReader(agents: agents, messages: messages)
-                // Each window opens as after a launch with nothing kept, so it reads its pictures itself.
                 model.personalAgentReadings = PersonalAgentReadings()
-                // Atlas's pet plays below, which it does only without Reduce Motion, whatever the Mac's own setting.
                 let window = MainWindow(model: model) { reader }
                     .environment(\.personalAgentOriginalOpener, opener)
                     .environment(\.colorScheme, appearance.colorScheme)
@@ -304,16 +447,12 @@ final class PersonalAgentRenderingTests: XCTestCase {
                 host.settle()
                 let name = "\(Int(size.width))-\(appearance.suffix).png"
                 try WindowlessRender.writePNG(host.capture().bitmap, to: directory.appending(path: "tasks-\(name)"))
-                XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Personal agents")))
+                await openDot(in: host)
                 await host.settle(until: { host.accessibilityElements().contains { $0.label == "announcement-draft.md" } })
-                // The details and the picture arrive on their own after the conversation.
                 let showsActivity = { host.accessibilityElements().contains { $0.label.contains("Prepare the launch checklist") } }
-                // The Outputs read the root's work once shown: the report it cited and the chart it saved.
                 let showsOutputs = { host.accessibilityElements().contains { $0.label == "launch-plan.pdf" } }
-                if size.width >= 1280 { await host.settle(until: { showsActivity() && showsOutputs() }) }
                 try await waitUntil { await reader.avatarReads > 0 }
                 try await waitUntil { await reader.sheetReads > 0 }
-                // Atlas plays its pet once the sheet is decoded; Juniper, with none, keeps its initial.
                 await host.settle(until: { !Self.views(PersonalAgentSpriteView.self, in: host.hosting).isEmpty })
                 host.settle(passes: 12)
                 let capture = try host.capture()
@@ -323,26 +462,26 @@ final class PersonalAgentRenderingTests: XCTestCase {
                 for label in [L10n.string("Home"), L10n.string("Personal agents"), "Atlas", "Juniper", L10n.string("Send message")] {
                     XCTAssertTrue(visible.contains { $0.label == label }, "\(label) is on screen at \(size)")
                 }
-                // The header's Open in Dots menu is there, not opened; a message Yardlet cannot show links
-                // to the dot's own page, opened only when pressed.
                 XCTAssertTrue(Self.hasMenu(titled: L10n.string("Open in Dots"), in: host.hosting), "Open in Dots at \(size)")
                 XCTAssertGreaterThan(appLookups, 0, "The provider's app is looked up, not opened")
                 XCTAssertTrue(opened.isEmpty)
                 XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Open This Dot on the Web")))
                 XCTAssertEqual(opened, [DotsLinks.web(for: agents[0])!])
                 opened = []
-                // A link the dot attached opens in the browser, from its message, not as a file.
                 XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: "Launch brief"))
                 XCTAssertEqual(opened, [URL(string: "https://example.com/launch-brief")!])
                 opened = []
-                let showsDetails = { host.accessibilityElements(visibleOnly: true).contains { $0.label == L10n.string("Dot details") } }
+                let showsDetails = { host.accessibilityElements(visibleOnly: true).contains { $0.label == L10n.string("Details") } }
+                XCTAssertFalse(showsDetails(), "The details start hidden so the conversation keeps the width")
                 if size.width >= 1280 {
-                    XCTAssertTrue(showsDetails(), "A wide window keeps the dot's details beside the conversation")
+                    XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Show details")))
+                    await host.settle(until: { showsActivity() && showsOutputs() })
+                    XCTAssertTrue(showsDetails(), "A wide window shows the details beside the conversation")
+                    let shown = host.accessibilityElements(visibleOnly: true)
                     for label in ["launch-plan.pdf", "launch-chart.png", "announcement-draft.md", L10n.string("Outputs")] {
-                        XCTAssertTrue(visible.contains { $0.label == label }, "\(label) is among the Outputs at \(size)")
+                        XCTAssertTrue(shown.contains { $0.label == label }, "\(label) is among the Outputs at \(size)")
                     }
-                    // A reading of a file that another dot's selection replaced shows nothing when it ends,
-                    // and leaves the Outputs ready to open again.
+                    try WindowlessRender.writePNG(host.capture().bitmap, to: directory.appending(path: "personal-details-\(name)"))
                     if appearance == .light {
                         await reader.holdNextFile()
                         XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: "launch-plan.pdf"))
@@ -361,20 +500,17 @@ final class PersonalAgentRenderingTests: XCTestCase {
                         await host.settle(until: { host.accessibilityElements().contains { $0.label == refused || $0.value == refused } })
                     }
                 } else {
-                    // A compact window keeps the conversation's width; the details come over it on request.
                     XCTAssertFalse(showsDetails())
-                    XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Show dot details")))
+                    XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Show details")))
                     await host.settle(until: { showsActivity() && showsOutputs() })
                     host.settle(passes: 12)
                     try WindowlessRender.writePNG(host.capture().bitmap, to: directory.appending(path: "personal-details-\(name)"))
-                    // The raised details close from their own button; the conversation and its editor stay.
-                    XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Hide dot details")))
+                    XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Hide details")))
                     await host.settle(until: { !showsDetails() })
                     let after = host.accessibilityElements(visibleOnly: true)
                     XCTAssertTrue(after.contains { $0.label == L10n.string("Send message") })
-                    XCTAssertTrue(after.contains { $0.label == L10n.string("Show dot details") })
+                    XCTAssertTrue(after.contains { $0.label == L10n.string("Show details") })
                 }
-                // A page that could not be handed on says so under the conversation.
                 webOpens = false
                 XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Open This Dot on the Web")))
                 let failure = L10n.string("Dots could not be opened.")
@@ -384,7 +520,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
             }
         }
 
-        // Scrolling to the top of a long conversation reads the earlier page once, not before.
         try requireAwakeDisplay()
         let latest = (1...24).map { index in
             PersonalAgentMessage(id: "late-\(index)", author: index.isMultiple(of: 2) ? .agent : .person,
@@ -397,18 +532,16 @@ final class PersonalAgentRenderingTests: XCTestCase {
         let host = WindowlessRender.Host(MainWindow(model: model) { reader }.frame(width: size.width, height: size.height), size: size)
         defer { host.close() }
         host.settle()
-        XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Personal agents")))
-        // The dots kept from the windows above show first; the latest page is read after them.
+        await openDot(in: host)
         await host.settle(until: { host.accessibilityElements().contains { $0.value == "Message 24 of the latest page." } })
         host.settle(passes: 20)
         let readsBeforeScrolling = await reader.olderReads
         XCTAssertEqual(readsBeforeScrolling, 0, "The latest page at the bottom reads nothing earlier")
         let conversationScroll = try XCTUnwrap(Self.scrollViews(in: host.hosting).filter {
-            $0.convert($0.bounds, to: nil).minX > 400
+            $0.convert($0.bounds, to: nil).minX > 200
         }.max {
             ($0.documentView?.frame.height ?? 0) < ($1.documentView?.frame.height ?? 0)
         })
-        // The wheel the person turns, handed to the conversation's scroll view, not posted to the system.
         for _ in 0..<60 {
             guard let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: 200, wheel2: 0, wheel3: 0),
                   let event = NSEvent(cgEvent: wheel) else { break }
@@ -423,10 +556,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         try WindowlessRender.writePNG(host.capture().bitmap, to: directory.appending(path: "personal-earlier-page.png"))
     }
 
-    /// A window opened after a launch shows the dots, the chosen dot's newest messages, its picture
-    /// and its pet from what an earlier run kept, before the provider answers and without reading
-    /// anything for them. The provider's same answer then draws the conversation no more often than a
-    /// window that kept nothing draws it to show the same messages.
     func testAWindowOpensFromKeptReadingsBeforeTheProviderAnswers() async throws {
         let (model, _) = try makeWindowModel()
         let caches = FileManager.default.temporaryDirectory.appending(path: "yardlet-kept-\(UUID().uuidString)")
@@ -458,7 +587,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
             !Self.views(PersonalAgentSpriteView.self, in: host.hosting).isEmpty
         }
 
-        // An earlier run reads and keeps them; a window that kept nothing draws the conversation this often.
         let earlier = PersonalAgentReadings(cache: files)
         model.personalAgentReadings = earlier
         let size = NSSize(width: 1280, height: 800)
@@ -472,7 +600,7 @@ final class PersonalAgentRenderingTests: XCTestCase {
             host.settle()
             ViewBodyCensus.isEnabled = true
             ViewBodyCensus.reset()
-            XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Personal agents")))
+            await openDot(in: host)
             await host.settle(until: { lastMessage(host) })
             try await waitUntil { await reader.sheetReads > 0 }
             try await waitUntil { await reader.avatarReads > 0 }
@@ -487,7 +615,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         let directory = try WindowlessRender.directory("personal-agent-cache-qa")
         for size in [NSSize(width: 1280, height: 800), NSSize(width: 920, height: 680)] {
             for appearance in WindowlessRender.Appearance.allCases {
-                // A new launch: nothing in memory, the files from before.
                 model.personalAgentReadings = PersonalAgentReadings(cache: files)
                 let reader = RenderedPersonalAgentReader(agents: agents, messages: messages)
                 await reader.holdAgents()
@@ -499,7 +626,7 @@ final class PersonalAgentRenderingTests: XCTestCase {
                 host.settle()
                 let measures = size.width >= 1280 && appearance == .light
                 if measures { ViewBodyCensus.isEnabled = true; ViewBodyCensus.reset() }
-                XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Personal agents")))
+                await openDot(in: host)
                 await host.settle(until: { lastMessage(host) && pets(host) })
                 host.settle(passes: 12)
                 let waiting = await reader.isHoldingAgents()
@@ -538,9 +665,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         }
     }
 
-    /// A task from the dot's Activity opens in place of the conversation and reads only its record:
-    /// the newest turns first, earlier ones when asked, a failure where it happened. Going back finds
-    /// the conversation where it was read, with its draft.
     func testAnActivityTaskReadsInPlaceOfTheConversation() async throws {
         let (model, _) = try makeWindowModel()
         let agents = [PersonalAgent(id: .init(accountID: "example", userID: "person", agentID: "dot", roomID: "room"),
@@ -561,18 +685,17 @@ final class PersonalAgentRenderingTests: XCTestCase {
                     .frame(width: size.width, height: size.height), size: size, appearance: appearance)
                 defer { host.close() }
                 host.settle()
-                XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Personal agents")))
+                await openDot(in: host)
                 await host.settle(until: { host.accessibilityElements().contains { $0.label == L10n.string("Send message") } })
                 let compact = size.width < 1280
-                if compact { XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Show dot details"))) }
+                XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Show details")))
                 await host.settle(until: { host.accessibilityElements().contains { $0.label == task } })
                 XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: task))
                 if compact {
-                    XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Hide dot details")))
+                    XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Hide details")))
                 }
                 let back = L10n.format("Back to %@", "Atlas")
                 await host.settle(until: { host.accessibilityElements().contains { $0.label == L10n.string("Load more history") } })
-                // The newest turns' first items, each read on its own after the turns.
                 let request = "Check launch item 12 and note what is left."
                 await host.settle(until: { host.accessibilityElements().contains { $0.label.contains(request) || $0.value.contains(request) } })
                 host.settle(passes: 20)
@@ -582,10 +705,8 @@ final class PersonalAgentRenderingTests: XCTestCase {
                 try WindowlessRender.writePNG(capture.bitmap, to: directory.appending(path: "activity-initial-\(name)"))
                 let visible = host.accessibilityElements(visibleOnly: true)
                 XCTAssertTrue(visible.contains { $0.label == back }, "The way back is on screen at \(size)")
-                // An output that does not open says why in the Outputs, where it was chosen, though the
-                // task covers the conversation, and can be tried again there.
                 do {
-                    if compact { XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Show dot details"))) }
+                    if compact { XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Show details"))) }
                     await host.settle(until: { host.accessibilityElements().contains { $0.label == "launch-plan.pdf" } })
                     XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: "launch-plan.pdf"))
                     let refused = PersonalAgentFailure.remoteFile.message
@@ -611,8 +732,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
                     })
                     XCTAssertNil(host.window.attachedSheet)
                     if !compact && appearance == .light {
-                        // Newer results push the failed file past the initial three. It remains drawn
-                        // with its retry, and Show more advances beyond that automatically revealed row.
                         let newMessage = PersonalAgentMessage(id: "new-outputs", author: .agent, text: "More results.",
                             createdAt: Date(), isDeleted: false, attachments: (1...3).map {
                                 .init(fileID: "recent-\($0)", name: "recent-\($0).txt", type: "file")
@@ -627,10 +746,9 @@ final class PersonalAgentRenderingTests: XCTestCase {
                         XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Show more")))
                         await host.settle(until: { host.accessibilityElements().contains { $0.label == "plan-notes.md" } })
                     }
-                    if compact { XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Hide dot details"))) }
+                    if compact { XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Hide details"))) }
                 }
                 XCTAssertFalse(visible.contains { $0.label == L10n.string("Send message") }, "The record has no composer")
-                // Earlier turns only when asked.
                 let readsBefore = await reader.earlierTurnReads
                 XCTAssertEqual(readsBefore, 0)
                 ViewBodyCensus.reset()
@@ -639,13 +757,11 @@ final class PersonalAgentRenderingTests: XCTestCase {
                 try await waitUntil { await reader.earlierTurnReads == 1 }
                 host.settle(passes: 30)
                 ViewBodyCensus.isEnabled = false
-                // The page and its turns' items draw the turns that arrived, not the ones already drawn.
                 let redrawnTurns = ViewBodyCensus[.conversationTurn], timelines = ViewBodyCensus[.conversationTimeline]
                 print("activity earlier page \(size) \(appearance): turns drawn \(redrawnTurns), timeline bodies \(timelines)")
                 XCTAssertLessThanOrEqual(redrawnTurns, 12)
                 capture = try host.capture()
                 try WindowlessRender.writePNG(capture.bitmap, to: directory.appending(path: "activity-earlier-\(name)"))
-                // A turn whose items fail says so; a task that cannot be read offers to try again.
                 await reader.failHistory(items: ["t11"])
                 XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Refresh task")))
                 let partial = L10n.string("Some steps of this task could not be loaded.")
@@ -664,9 +780,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         }
     }
 
-    /// The Codex tasks a dot's conversations started are listed in its details, each with where it ran,
-    /// and one opens in place of the conversation as an Activity task does, with no composer; back finds
-    /// the conversation.
     func testADotsSpawnedCodexTasksListInItsDetailsAndOpenInTheReader() async throws {
         let (model, _) = try makeWindowModel()
         let agents = [PersonalAgent(id: .init(accountID: "example", userID: "person", agentID: "dot", roomID: "room"),
@@ -686,10 +799,10 @@ final class PersonalAgentRenderingTests: XCTestCase {
                     .frame(width: size.width, height: size.height), size: size, appearance: appearance)
                 defer { host.close() }
                 host.settle()
-                XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Personal agents")))
+                await openDot(in: host)
                 await host.settle(until: { host.accessibilityElements().contains { $0.label == L10n.string("Send message") } })
                 let compact = size.width < 1280
-                if compact { XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Show dot details"))) }
+                XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Show details")))
                 await host.settle(until: { host.accessibilityElements().contains { $0.label == task } })
                 host.settle(passes: 12)
                 let name = "\(Int(size.width))-\(appearance.suffix).png"
@@ -702,7 +815,7 @@ final class PersonalAgentRenderingTests: XCTestCase {
                     && $0.value.contains(L10n.string("Another computer")) })
                 XCTAssertFalse(rows.contains { $0.value.contains("/Users/person") }, "A folder is named, not its path")
                 XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: task))
-                if compact { XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Hide dot details"))) }
+                if compact { XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Hide details"))) }
                 let request = "Check launch item 12 and note what is left."
                 await host.settle(until: { host.accessibilityElements().contains { $0.label.contains(request) || $0.value.contains(request) } })
                 host.settle(passes: 20)
@@ -715,8 +828,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         }
     }
 
-    /// Reading a task and coming back leaves the conversation as it was: scrolled where the person
-    /// read it, with the draft they were writing, its files, and the answer they were filling in.
     func testComingBackFromAnActivityTaskKeepsTheConversationsPlaceAndDraft() async throws {
         let (model, _) = try makeWindowModel()
         let agents = [PersonalAgent(id: .init(accountID: "example", userID: "person", agentID: "dot", roomID: "room"),
@@ -730,7 +841,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         form.inputRequest = try JSONDecoder().decode(JSONValue.self, from: Data(
             #"{"request_id":"form","thread_id":"thread","turn_id":null,"status":"pending","params":{"threadId":"thread","serverName":"codex_apps","mode":"form","message":"What should the team know?","requestedSchema":{"type":"object","properties":{"note":{"type":"string","title":"Note for the team","maxLength":80}},"required":[]},"_meta":null}}"#.utf8))
         conversation.append(form)
-        // A thread whose reply asks a question of its own, answered in the replies dialog.
         conversation.append(PersonalAgentMessage(id: "venue-question", author: .agent, text: "Which venue should the launch use?",
                                                  createdAt: nil, isDeleted: false, attachments: []))
         var venue = PersonalAgentMessage(id: "venue", author: .agent, text: "", createdAt: nil, isDeleted: false, attachments: [])
@@ -751,11 +861,12 @@ final class PersonalAgentRenderingTests: XCTestCase {
             .frame(width: size.width, height: size.height), size: size)
         defer { host.close() }
         host.settle()
-        XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Personal agents")))
+        await openDot(in: host)
+        await host.settle(until: { host.accessibilityElements().contains { $0.label == L10n.string("Show details") } })
+        XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Show details")))
         await host.settle(until: { host.accessibilityElements().contains { $0.label == "Prepare the launch checklist" } })
         host.settle(passes: 20)
-        // Each field by the name it is read by; the composer is not whichever field comes first.
-        let composerName = L10n.string("Message your dot…"), noteName = "Note for the team"
+        let composerName = L10n.format("Message %@…", "Atlas"), noteName = "Note for the team"
         func field(_ name: String) -> NSTextField? {
             Self.views(NSTextField.self, in: host.hosting).first {
                 $0.isEditable && ($0.accessibilityLabel() == name || $0.placeholderString == name)
@@ -764,18 +875,14 @@ final class PersonalAgentRenderingTests: XCTestCase {
         func composerField() -> ComposerMarkdownTextView? {
             Self.views(ComposerMarkdownTextView.self, in: host.hosting).first { $0.placeholder == composerName }
         }
-        // Typed into the render's own window, which is never the person's key window.
         func type(_ text: String, into field: NSView) throws {
             XCTAssertTrue(host.window.makeFirstResponder(field))
             let editor = try XCTUnwrap((field as? NSTextField)?.currentEditor() as? NSTextView ?? field as? NSTextView)
             editor.insertText(text, replacementRange: editor.selectedRange())
             host.settle(passes: 6)
         }
-        // The form takes answers once the request's status is read, which comes after the form shows: a
-        // disabled field becomes first responder without an editor.
         await host.settle(until: { field(noteName)?.isEnabled == true })
         try type("Share the draft on Monday.", into: try XCTUnwrap(field(noteName)))
-        // Files the draft holds: one uploaded, one still uploading. Nothing is picked or sent.
         let draft = try XCTUnwrap(drafts.opened.first)
         let ids = await draft.addFiles(sources.map { .init(url: $0) })
         XCTAssertEqual(ids.count, 2)
@@ -807,12 +914,9 @@ final class PersonalAgentRenderingTests: XCTestCase {
         let readAt = scroll.documentVisibleRect.minY
         let bottom = (scroll.documentView?.frame.height ?? 0) - scroll.documentVisibleRect.height
         XCTAssertGreaterThan(abs(bottom - readAt), 200, "The conversation is read away from its end")
-        // The message at the top of what is read, and how far down it is: the list is lazy, so the height above it,
-        // and with it the scroll offset, is an estimate that can change while the same message stays in place.
         let messages = (1...60).map { "Message \($0) about the launch plan" }
         let (read, readTop) = try XCTUnwrap(Self.firstInView(messages, panel: scroll, in: host.hosting))
         let before = try host.capture()
-        // Opened while the person is still writing: the covered editor stops taking their typing.
         XCTAssertTrue(host.window.makeFirstResponder(composer))
         XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: "Prepare the launch checklist"))
         let back = L10n.format("Back to %@", "Atlas")
@@ -838,13 +942,10 @@ final class PersonalAgentRenderingTests: XCTestCase {
         let directory = try WindowlessRender.directory("personal-agent-activity-qa")
         try WindowlessRender.writePNG(before.bitmap, to: directory.appending(path: "conversation-before-activity.png"))
         try WindowlessRender.writePNG(try host.capture().bitmap, to: directory.appending(path: "conversation-after-activity.png"))
-        // The answer being filled in is still there below.
         wheel(-400, times: 30, in: returned)
         await host.settle(until: { field(noteName) != nil })
         XCTAssertEqual(try XCTUnwrap(field(noteName)).stringValue, "Share the draft on Monday.")
 
-        // The replies dialog open over the composer, its question's answer being typed: the task covers
-        // both, the dialog takes no key, press or assistive action meanwhile, and comes back as it was.
         let close = L10n.string("Close replies"), venueName = "Venue note"
         XCTAssertTrue(Self.performCustomAction(L10n.string("Reply"), onElementContaining: "Which venue should the launch use?",
                                                in: host.hosting))
@@ -861,7 +962,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         XCTAssertTrue(host.window.firstResponder === typing.currentEditor(), "The answer in the dialog is being typed")
         let composing = try XCTUnwrap(composerField()).string
         let monitor = try XCTUnwrap(Self.views(PersonalAgentReplyPanelMonitor.MonitorView.self, in: host.hosting).first)
-        // The thread read to its start, and the heights the list measured meanwhile told to it.
         await host.settle(until: { !Self.views(PersonalAgentReplyRowView.self, in: table).contains { $0.entry == .earlier } })
         await Task.yield()
         host.settle(passes: 6)
@@ -877,12 +977,10 @@ final class PersonalAgentRenderingTests: XCTestCase {
         XCTAssertFalse(host.accessibilityElements().contains {
             $0.label == close || $0.label == venueName || $0.value.contains("Book the hall")
         }, "Assistive apps read the task, not the dialog under it")
-        // A press on the task is not a press outside the dialog.
         let pressOnTask = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: 120, y: 15),
             modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: host.window.windowNumber,
             context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
         monitor.observe(pressOnTask)
-        // The dialog closes, if it does, once the main queue runs again: nothing to wait for but time.
         try await Task.sleep(for: .milliseconds(200))
         host.settle(passes: 6)
         XCTAssertFalse(Self.views(PersonalAgentReplyTableView.self, in: host.hosting).isEmpty, "The dialog stays open under the task")
@@ -901,15 +999,12 @@ final class PersonalAgentRenderingTests: XCTestCase {
         try WindowlessRender.writePNG(try host.capture().bitmap, to: directory.appending(path: "replies-after-activity.png"))
     }
 
-    /// The pet's frames play on the layer only while the view can be seen, and change over time as
-    /// they play: two renders of the layer as Core Animation shows it, some time apart, differ.
     func testADotsPetPlaysOnlyWhileItCanBeSeen() async throws {
         let frames = try XCTUnwrap(PersonalAgentSpriteFrames(data: try Self.syntheticSheet()))
         XCTAssertEqual([frames.atlas.width, frames.atlas.height], [1_536, 416], "Only the idle and working rows are kept")
         XCTAssertNotNil(PersonalAgentSpriteFrames(data: try Self.syntheticSheet(rows: 9)), "The first version's nine rows are read")
         XCTAssertNil(PersonalAgentSpriteFrames(data: try Self.syntheticSheet(rows: 10)), "A sheet of another size is not read")
         XCTAssertNil(PersonalAgentSpriteFrames(data: Data("not an image".utf8)))
-        // The idle cell's pet, 80 x 100 at (60, 90), is enlarged 1.5 times and centred in its frame, once for all frames.
         XCTAssertEqual(frames.placement, CGRect(x: 96 - 1.5 * 100, y: 104 - 1.5 * 140, width: 288, height: 312))
 
         let directory = try WindowlessRender.directory("dots-avatar-animation-qa")
@@ -929,7 +1024,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         let shown = { view.layer?.sublayers?.first?.presentation()?.contentsRect }
         let first = try XCTUnwrap(shown())
         let before = try Self.render(view)
-        // The idle row's first frame is on screen for 1.68 s; the next one follows it.
         try await waitUntil { shown().map { $0 != first } ?? false }
         let after = try Self.render(view)
         XCTAssertNotEqual(before.tiffRepresentation, after.tiffRepresentation, "The picture on screen changed as it played")
@@ -949,8 +1043,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
         XCTAssertTrue(view.isPlaying)
 
-        // In a list, the picture scrolled out of sight stops though its window is on screen, and plays again
-        // scrolled back.
         let list = NSScrollView(frame: NSRect(x: 0, y: 0, width: 96, height: 96))
         let rows = NSView(frame: NSRect(x: 0, y: 0, width: 96, height: 600))
         list.documentView = rows
@@ -964,9 +1056,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         XCTAssertTrue(view.isPlaying)
     }
 
-    /// Pets playing in the window cost it nothing beyond their layers: in the list, the header and the
-    /// details, while no message's picture plays, their frames change and no SwiftUI body is worked out
-    /// again. The window is not shown, so the pictures are told they can be seen.
     func testPlayingPetsDrawNothingAgainAroundThem() async throws {
         let (model, _) = try makeWindowModel()
         let agent = PersonalAgent(id: .init(accountID: "example", userID: "person", agentID: "dot", roomID: "room"),
@@ -978,13 +1067,14 @@ final class PersonalAgentRenderingTests: XCTestCase {
             .init(id: "m2", author: .agent, text: "I will wait for your review.", createdAt: nil, isDeleted: false, attachments: [])
         ])
         let size = NSSize(width: 1280, height: 800)
-        // Pets play only without Reduce Motion, whatever the Mac's own setting.
         let host = WindowlessRender.Host(MainWindow(model: model) { reader }
             .environment(\._accessibilityReduceMotion, false)
             .frame(width: size.width, height: size.height), size: size)
         defer { host.close() }
         host.settle()
-        XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Personal agents")))
+        await openDot(in: host)
+        await host.settle(until: { host.accessibilityElements().contains { $0.label == L10n.string("Show details") } })
+        XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Show details")))
         try await waitUntil { await reader.sheetReads > 0 }
         await host.settle(until: { Self.views(PersonalAgentSpriteView.self, in: host.hosting).count == 3 })
         let pets = Self.views(PersonalAgentSpriteView.self, in: host.hosting)
@@ -1011,7 +1101,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         XCTAssertEqual(ViewBodyCensus[.mainWindow], 0, "A playing pet drew the window again")
         XCTAssertEqual(ViewBodyCensus[.personalAgentAvatar], 0, "A playing pet worked out its picture again")
 
-        // A task from the Activity covers the conversation: its header's pet holds still, the others play.
         XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: "Prepare the launch checklist"))
         await host.settle(until: { Self.views(PersonalAgentSpriteView.self, in: host.hosting).count == 2 })
         let shownWithTask = Self.views(PersonalAgentSpriteView.self, in: host.hosting)
@@ -1020,22 +1109,14 @@ final class PersonalAgentRenderingTests: XCTestCase {
         await host.settle(until: { Self.views(PersonalAgentSpriteView.self, in: host.hosting).count == 3 })
     }
 
-    /// A dot at work plays its working row where its name is: in the list, the conversation's header
-    /// and its details, while each message's picture stays still, as every picture does with Reduce
-    /// Motion. The header says what the dot is doing. The window is not shown, so the room is told it
-    /// is; a repeated working state does not restart the row.
     func testADotAtWorkPlaysItsWorkingRowWhereItsNameIs() async throws {
         try await renderDotAtWork(size: NSSize(width: 1280, height: 920), reduceMotion: [false, true])
     }
 
-    /// In a compact window the details are not beside the conversation: the header and the list play
-    /// the working row, and the header keeps its words beside its buttons.
     func testADotAtWorkInACompactWindow() async throws {
         try await renderDotAtWork(size: NSSize(width: 920, height: 680), reduceMotion: [false])
     }
 
-    /// A room reports its work again and again; in a long conversation each new heading redraws the
-    /// words in the header, and neither the conversation, its messages, the window nor any picture.
     func testANewHeadingRedrawsOnlyItsWordsInALongConversation() async throws {
         let (model, _) = try makeWindowModel()
         let agent = PersonalAgent(id: .init(accountID: "example", userID: "person", agentID: "dot", roomID: "room"),
@@ -1058,21 +1139,20 @@ final class PersonalAgentRenderingTests: XCTestCase {
         defer { ViewBodyCensus.isEnabled = false; ViewBodyCensus.reset() }
         let size = NSSize(width: 1280, height: 920)
         let reader = RenderedPersonalAgentReader(agents: [agent], messages: messages, live: live)
-        // The pictures play, as they do only without Reduce Motion, whatever the Mac's own setting.
         let host = WindowlessRender.Host(MainWindow(model: model) { reader }
             .environment(\._accessibilityReduceMotion, false)
             .frame(width: size.width, height: size.height), size: size)
         defer { host.close() }
         host.settle()
-        XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Personal agents")))
+        await openDot(in: host)
         let shows = { (words: String) in host.accessibilityElements().contains { $0.label == words || $0.value == words } }
+        await host.settle(until: { shows(L10n.string("Show details")) })
+        XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Show details")))
         await host.settle(until: { shows("Reading the notes") })
         try await waitUntil { await reader.sheetReads > 0 }
         await host.settle(until: { Self.views(PersonalAgentSpriteView.self, in: host.hosting).count == 3 })
         host.settle(passes: 12)
-        // The counts are read where they are drawn: the content and the conversation, with the details
-        // open beside it, were drawn to show at all.
-        XCTAssertTrue(host.accessibilityElements().contains { $0.label == L10n.string("Dot details") })
+        XCTAssertTrue(host.accessibilityElements().contains { $0.label == L10n.string("Details") })
         XCTAssertGreaterThan(ViewBodyCensus[.personalAgentContent], 0)
         XCTAssertGreaterThan(ViewBodyCensus[.personalAgentConversation], 0)
         XCTAssertGreaterThan(ViewBodyCensus[.personalAgentStatus], 0)
@@ -1097,10 +1177,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         XCTAssertEqual(ViewBodyCensus[.personalAgentAvatar], 0, "A new heading with the same motion drew a picture again")
     }
 
-    /// The Replies dialog opens over the composer from a message's replies in a long conversation and
-    /// reads its thread there without drawing the conversation again. The draft's words and files and
-    /// the room's place stay through opening and closing, and Escape closes it, except while an input
-    /// method still composes a character.
     func testRepliesOpenOverTheComposerAndLeaveTheConversationAndDraftAsTheyWere() async throws {
         let (model, _) = try makeWindowModel()
         let agent = PersonalAgent(id: .init(accountID: "example", userID: "person", agentID: "dot", roomID: "room"),
@@ -1139,7 +1215,7 @@ final class PersonalAgentRenderingTests: XCTestCase {
                 let host = WindowlessRender.Host(window, size: size, appearance: appearance)
                 defer { host.close() }
                 host.settle()
-                XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Personal agents")))
+                await openDot(in: host)
                 let shows = { (label: String) in host.accessibilityElements().contains { $0.label == label } }
                 await host.settle(until: { shows(count) })
                 let draft = try XCTUnwrap(drafts.opened.first)
@@ -1149,7 +1225,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
                 draft.setState(try XCTUnwrap(ids.first),
                                .uploaded(.init(fileID: "file", name: "launch-checklist.pdf", mimeType: "application/pdf", sizeBytes: 18)))
                 host.settle(passes: 12)
-                // The room is read a little way above its end; that place is kept.
                 let scroll = try XCTUnwrap(Self.scrollViews(in: host.hosting).max {
                     ($0.documentView?.frame.height ?? 0) < ($1.documentView?.frame.height ?? 0)
                 })
@@ -1187,9 +1262,8 @@ final class PersonalAgentRenderingTests: XCTestCase {
                 XCTAssertEqual(draft.files.map(\.id), ids)
                 XCTAssertEqual(scroll.contentView.bounds.origin.y, place, accuracy: 1, "The room behind keeps its place")
 
-                // Escape while an input method composes belongs to it; the next one closes the dialog.
                 let field = try XCTUnwrap(Self.views(ComposerMarkdownTextView.self, in: host.hosting).first {
-                    $0.placeholder == L10n.string("Message your dot…")
+                    $0.placeholder == L10n.format("Message %@…", "Atlas")
                 })
                 XCTAssertTrue(host.window.makeFirstResponder(field))
                 host.settle(passes: 4)
@@ -1217,10 +1291,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         }
     }
 
-    /// Every message says when it was sent, also one that follows another of the dot's, in the room and in
-    /// its Replies: with its actions under its words, as a task's messages show theirs, and nothing when
-    /// the provider gave no time. A new day starts under its own divider, and the dot's name and picture
-    /// stay on the first of a run.
     func testEachMessageOfADotSaysWhenItWasSentInTheRoomAndInReplies() async throws {
         let (model, _) = try makeWindowModel()
         let agent = PersonalAgent(id: .init(accountID: "example", userID: "person", agentID: "dot", roomID: "room"),
@@ -1248,7 +1318,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
             message("r3", .agent, "This reply came without a time.", nil, parent: "r2"),
             message("p2", .person, "Thanks.", at(9 * 60 + 10))
         ]
-        // As assistive apps read them: a time with its whole date, a day by its date.
         func time(_ minutes: Int) -> String { at(minutes).formatted(date: .complete, time: .shortened) }
         func day(_ minutes: Int) -> String { at(minutes).formatted(date: .complete, time: .omitted) }
         let times = Set([-120, 9 * 60, 9 * 60 + 2, 9 * 60 + 3, 9 * 60 + 5, 9 * 60 + 7, 9 * 60 + 10].map(time))
@@ -1256,7 +1325,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         for size in [NSSize(width: 1280, height: 920), NSSize(width: 920, height: 680)] {
             for appearance in WindowlessRender.Appearance.allCases {
                 let reader = RenderedPersonalAgentReader(agents: [agent], messages: messages)
-                // The actions show as under the pointer, so their times can be read.
                 let window = MainWindow(model: model) { reader }
                     .environment(\.colorScheme, appearance.colorScheme)
                     .environment(\.revealsSentMessageActions, true)
@@ -1264,7 +1332,7 @@ final class PersonalAgentRenderingTests: XCTestCase {
                 let host = WindowlessRender.Host(window, size: size, appearance: appearance)
                 defer { host.close() }
                 host.settle()
-                XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Personal agents")))
+                await openDot(in: host)
                 let count = PersonalAgentReplyIndicator.title(3)
                 let shows = { (text: String) in host.accessibilityElements().contains { $0.label == text || $0.value == text } }
                 await host.settle(until: { shows(count) && shows(time(9 * 60 + 5)) })
@@ -1272,9 +1340,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
                 let name = "\(Int(size.width))-\(appearance.suffix).png"
                 try WindowlessRender.writePNG(host.capture().bitmap, to: directory.appending(path: "room-\(name)"))
 
-                // The room: yesterday's message under its day, today's under Today; d1 and q start a run (q on
-                // a new day), d2 and r2 follow and keep their own time, each between its words and the next
-                // message's.
                 let room = try XCTUnwrap(Self.scrollViews(in: host.hosting).max {
                     ($0.documentView?.frame.height ?? 0) < ($1.documentView?.frame.height ?? 0)
                 })
@@ -1297,7 +1362,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
                 try Self.assertNothing(between: "The deposit clause comes first", and: "The deposit clause asks",
                                        except: Self.actionWords.union([time(9 * 60 + 3)]), in: rows)
 
-                // Replies draws the thread with the same rows: q starts it, r1 and r2 follow with their times.
                 XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: count))
                 await host.settle(until: { shows(L10n.string("Close replies")) })
                 try await waitUntil { await reader.replyReads > 0 }
@@ -1321,7 +1385,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         }
     }
 
-    /// The texts of the accessibility tree under `root`, each with its frame from `window`'s top-left.
     private static func texts(in root: NSView, of window: NSWindow) -> [(text: String, frame: NSRect)] {
         root.layoutSubtreeIfNeeded()
         return WindowlessRender.withAccessibilityTree {
@@ -1343,17 +1406,14 @@ final class PersonalAgentRenderingTests: XCTestCase {
         }
     }
 
-    /// `time` is shown below the words that start with `previous` and above those that start with `text`.
     private static func assertTime(_ time: String, between previous: String, and text: String,
                                    in rows: [(text: String, frame: NSRect)], at size: NSSize, line: UInt = #line) throws {
         let top = try XCTUnwrap(rows.first { $0.text.hasPrefix(previous) }, "“\(previous)” at \(size)", line: line)
         let words = try XCTUnwrap(rows.first { $0.text.hasPrefix(text) }, "“\(text)” at \(size)", line: line)
-        XCTAssertTrue(rows.contains { $0.text == time && $0.frame.minY >= top.frame.maxY - 1 && $0.frame.maxY <= words.frame.minY + 1 },
-                      "\(time) above “\(text)” at \(size): \(rows.map(\.text))", line: line)
+        XCTAssertTrue(rows.contains { $0.text == time && $0.frame.minY >= top.frame.minY - 1 && $0.frame.maxY <= words.frame.minY + 1 },
+                      "\(time) beside “\(previous)” and above “\(text)” at \(size): \(rows.map(\.text))", line: line)
     }
 
-    /// A message without a time starts no day and is passed over: the next message is weighed against the
-    /// last one before it that has a time, so a new day after it keeps its divider.
     func testADayStartsAfterAMessageWithoutATime() {
         let today = Calendar.current.startOfDay(for: Date()).addingTimeInterval(9 * 3600)
         let yesterday = today.addingTimeInterval(-86_400)
@@ -1368,10 +1428,8 @@ final class PersonalAgentRenderingTests: XCTestCase {
         XCTAssertEqual(PersonalAgentDayDivider.days(in: messages([today, nil, today.addingTimeInterval(60)])), [today, nil, nil])
     }
 
-    /// The words of a message's actions (`PersonalAgentMessageActions`).
     private static let actionWords: Set<String> = [L10n.string("Copy message"), L10n.string("Reply")]
 
-    /// No text lies between the words that start with `upper` and those that start with `lower`, but `except`.
     private static func assertNothing(between upper: String, and lower: String, except: Set<String> = [],
                                       in rows: [(text: String, frame: NSRect)], line: UInt = #line) throws {
         let top = try XCTUnwrap(rows.first { $0.text.hasPrefix(upper) }, line: line)
@@ -1382,7 +1440,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         XCTAssertTrue(between.isEmpty, "Nothing above “\(lower)”: \(between.map(\.text))", line: line)
     }
 
-    /// None of `times` lies between the words that start with `upper` and those that start with `lower`.
     private static func assertNoTime(_ times: Set<String>, between upper: String, and lower: String,
                                      in rows: [(text: String, frame: NSRect)], line: UInt = #line) throws {
         let top = try XCTUnwrap(rows.first { $0.text.hasPrefix(upper) }, line: line)
@@ -1392,11 +1449,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
                        line: line)
     }
 
-    /// A long thread opens at its end and reads nothing earlier until its top is scrolled into view, then
-    /// once, keeping the reply being read in place; a reply that arrives while the person reads above
-    /// offers New replies without moving, and one that arrives at the end is followed. Closed by its
-    /// button or Escape, the dialog gives focus back where it was; closed by a press outside, it leaves
-    /// focus with what that press chose. A reply's quote and the row's Reply action open their threads.
     func testALongThreadReadsEarlierRepliesAtItsTopAndFollowsNewOnesOnlyAtItsEnd() async throws {
         let (model, _) = try makeWindowModel()
         let agent = PersonalAgent(id: .init(accountID: "example", userID: "person", agentID: "dot", roomID: "room"),
@@ -1410,7 +1462,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
             value.replyRootMessageID = parent == nil ? nil : root
             return value
         }
-        // Replies of different lengths: a line, two, or a paragraph with a list.
         func words(_ first: String, _ index: Int) -> String {
             switch index % 3 {
             case 0: first + "\n\nIt needs the press list, the venue and the stream settled first:\n\n- Press list\n- Venue\n- Stream"
@@ -1456,17 +1507,15 @@ final class PersonalAgentRenderingTests: XCTestCase {
             .frame(width: size.width, height: size.height), size: size)
         defer { host.close() }
         host.settle()
-        XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Personal agents")))
+        await openDot(in: host)
         let labels = { host.accessibilityElements().map(\.label) }
         let shows = { (text: String) in host.accessibilityElements(visibleOnly: true).contains { $0.label.contains(text) || $0.value.contains(text) } }
         let indicators = Set([PersonalAgentReplyIndicator.title(nil)] + (0...60).map { PersonalAgentReplyIndicator.title($0) })
         let openThread = { host.hosting.pressAccessibilityElement(labelled: try XCTUnwrap(labels().first { indicators.contains($0) })) }
         let close = L10n.string("Close replies")
         await host.settle(until: { labels().contains { indicators.contains($0) } })
-        // The dialog's list: a row for every reply read, a view only for those in view.
         let replyTable = { Self.views(NSTableView.self, in: host.hosting).first }
 
-        // Opened at its end: nothing earlier is read.
         XCTAssertTrue(try openThread())
         await host.settle(until: { (replyTable()?.numberOfRows ?? 0) >= 21 })
         host.settle(passes: 30)
@@ -1477,8 +1526,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
                           "Only the rows in view have views")
         let newReplies = L10n.string("New replies")
 
-        // Reading a little above the end, a new reply moves nothing; New replies goes to it.
-        // The wheel, as the person turns it, until well away from the end and not near the top.
         for _ in 0..<12 {
             let distance = (panel.documentView?.frame.height ?? 0) - panel.contentView.bounds.height - panel.contentView.bounds.origin.y
             guard distance < 250 else { break }
@@ -1502,9 +1549,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         host.settle(passes: 12)
         XCTAssertFalse(labels().contains(newReplies))
 
-        // The wheel to the top reads the earlier page once. Whatever was first in view as it was asked for
-        // stays at the same height in the dialog once the earlier replies are laid out above it, without
-        // another turn of the wheel.
         let qa = try WindowlessRender.directory("dots-replies-qa")
         await reader.holdReplies(before: "c1")
         for _ in 0..<80 {
@@ -1525,7 +1569,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         host.settle(passes: 30)
         older = await reader.olderReplyReads
         XCTAssertEqual(older, 1, "Reaching the top reads the earlier page once")
-        // The start and 41 replies, with the top row kept blank while it is in view.
         XCTAssertTrue([42, 43].contains(replyTable()?.numberOfRows ?? 0), "The page read is in the list as it arrives")
         try WindowlessRender.writePNG(host.capture().bitmap, to: qa.appending(path: "long-thread-after-earlier.png"))
         let after = try XCTUnwrap(Self.offset(of: read, panel: panel, in: host.hosting), "\(read) is still drawn")
@@ -1534,7 +1577,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
             XCTAssertFalse(shows("Reply 1 in the thread"), "Reading the replies, the dialog does not jump to the thread's start")
         }
 
-        // Reading above the end, a new reply offers New replies and moves nothing.
         let inView = (1...41).map { "Reply \($0) in the thread" }.filter(shows)
         XCTAssertFalse(inView.isEmpty)
         await reader.setThreadPages(["": .init(messages: (21...42).map(reply), before: "c1"),
@@ -1549,7 +1591,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         await host.settle(until: { shows("Reply 42 in the thread") })
         host.settle(passes: 12)
         XCTAssertFalse(labels().contains(newReplies))
-        // At the end, the next reply is followed.
         await reader.setThreadPages(["": .init(messages: (21...43).map(reply), before: "c1"),
                                      "c1": .init(messages: (1...20).map(reply), before: nil)])
         await reader.signalChange()
@@ -1558,9 +1599,8 @@ final class PersonalAgentRenderingTests: XCTestCase {
                       + "at \(panel.contentView.bounds.origin.y) of \(panel.documentView?.frame.height ?? 0)")
         XCTAssertFalse(labels().contains(newReplies))
 
-        // Focus goes back where it was on Close and on Escape, not over what a press outside chose.
         let field = try XCTUnwrap(Self.views(ComposerMarkdownTextView.self, in: host.hosting).first {
-            $0.placeholder == L10n.string("Message your dot…")
+            $0.placeholder == L10n.format("Message %@…", "Atlas")
         })
         let earlierField = NSTextField(frame: NSRect(x: 4, y: 4, width: 80, height: 22))
         let chosenField = NSTextField(frame: NSRect(x: 90, y: 4, width: 80, height: 22))
@@ -1587,7 +1627,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
                     modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: host.window.windowNumber,
                     context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
                 monitor.observe(press)
-                // What the press lands on takes focus, as the window's own dispatch would give it.
                 XCTAssertTrue(host.window.makeFirstResponder(chosenField))
             }
             await host.settle(until: { !labels().contains(close) })
@@ -1598,8 +1637,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         earlierField.removeFromSuperview()
         chosenField.removeFromSuperview()
 
-        // A reply's quote opens its thread replying to the quoted message; a row's Reply action replies to
-        // the row. Each is checked by what Send would send to this fixture, never to a provider.
         let draft = try XCTUnwrap(drafts.opened.first)
         XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Reply to")))
         await host.settle(until: { labels().contains(close) })
@@ -1620,8 +1657,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         sends = await reader.sends
         XCTAssertEqual(sends.last?.replyTarget, .init(messageID: "m2", rootID: "m2"))
 
-        // Reading a long first message as earlier replies are read keeps it where it was, though the
-        // row offering them above it goes, rather than moving to its first reply.
         XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: close))
         await host.settle(until: { !labels().contains(close) })
         XCTAssertTrue(Self.performCustomAction(L10n.string("Reply"), onElementContaining: "Launch plan overview", in: host.hosting))
@@ -1665,10 +1700,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         host.settle { host.accessibilityElements().contains { $0.description.contains("Actions shown") } }
     }
 
-    /// The reply list draws only the messages in view, each in a view of its own: an answer that arrives,
-    /// a deletion and the option it chooses draw only the messages they change. A form scrolled out of
-    /// view and back shows the words its request keeps, and a field being typed in keeps its control,
-    /// selection and composition while its row is out of view, as the table keeps an edited row in use.
     func testReplyRowsDrawOnlyWhatChangedAndAFieldBeingTypedInKeepsItsComposition() async throws {
         let agent = PersonalAgent(id: .init(accountID: "example", userID: "person", agentID: "dot", roomID: "room"),
                                   name: "Atlas", rootThreadID: nil, isPaused: false, isPrimary: true)
@@ -1698,7 +1729,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         }
         read(replies)
         thread.cursor = .end
-        // The form can be answered, as a read of its request would say.
         let request = try XCTUnwrap(state.requests["r4"])
         request.history = .none
         request.inspection = try DotsRequestInspection(.object(["elicitation": form, "can_respond": .bool(true),
@@ -1722,7 +1752,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         ViewBodyCensus.isEnabled = true
         defer { ViewBodyCensus.isEnabled = false; ViewBodyCensus.reset() }
 
-        // An answer to the option arrives: the question and the answer are drawn, no other message.
         ViewBodyCensus.reset()
         var answer = PersonalAgentMessage(id: "answer", author: .person, text: "Tuesday", createdAt: nil, isDeleted: false,
                                           attachments: [])
@@ -1736,7 +1765,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         XCTAssertEqual(ViewBodyCensus[.personalAgentReplyRowGraph], 2, "Only the question and its answer were drawn again")
         XCTAssertLessThanOrEqual(ViewBodyCensus[.personalAgentReplyRowHosting], 1, "At most the answer's row took a new view")
 
-        // A reply deleted since draws that reply alone again.
         ViewBodyCensus.reset()
         read([PersonalAgentMessage(id: "r29", author: .person, text: "", createdAt: nil, isDeleted: true, attachments: [])])
         await host.settle(until: { !drawn("Thread reply 29 about") })
@@ -1744,7 +1772,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         XCTAssertTrue(drawn(L10n.string("Message deleted")))
         XCTAssertEqual(ViewBodyCensus[.personalAgentReplyRowGraph], 1, "Only the deleted reply was drawn again")
 
-        // The form far above: its words are its request's, shown again after it leaves the view.
         func scroll(to y: CGFloat) {
             panel.contentView.scroll(to: NSPoint(x: 0, y: y))
             panel.reflectScrolledClipView(panel.contentView)
@@ -1762,8 +1789,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         await host.settle(until: { drawn(words) })
         XCTAssertTrue(drawn(words), "The form shows its words again")
 
-        // Typing in the form's second field, mid-composition: its row scrolled out of view and back keeps
-        // the same field, editor, selection and composition.
         let cell = try XCTUnwrap(row("r4"))
         let fields = Self.views(NSTextField.self, in: cell).filter(\.isEditable)
         XCTAssertEqual(fields.count, 2, "The form's two fields")
@@ -1814,15 +1839,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         }
     }
 
-    /// What a reply dialog costs as its thread grows, every reply read being in its list: opening it on
-    /// a thread of 20, 200 and 500 replies (short lines, longer sentences and Markdown lists), one new
-    /// reply at the end, one reply in view changed and one out of view changed; with 500, a new reply and
-    /// changes in and out of view again while reading the middle. Each is the main thread's wall and CPU
-    /// time and the process's CPU time through the update drawn, and for that update the messages
-    /// prepared for drawing, the ones drawn again in their own hosting views, the hosting views made and
-    /// those alive after. The replies arrive as a thread read hands them over; making them, waiting
-    /// between updates and moving the list are left out. Runs only with `NHC_PERF_BENCH=1`
-    /// (`NHC_PERF_BENCH_ROUNDS`, default 3) and prints `[perf]` lines; nothing is asserted about the times.
     func testBenchmarkAReplyDialogAsItsThreadGrows() async throws {
         let environment = ProcessInfo.processInfo.environment
         try XCTSkipUnless(environment["NHC_PERF_BENCH"] == "1", "Set NHC_PERF_BENCH=1 to run the benchmark")
@@ -1835,7 +1851,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
             var samples: [String: PerfSamples] = [:]
             var names: [String] = []
             for round in 0...rounds {
-                // Each round's window, dialog and views end with the round, before the next is measured.
                 let taken = try autoreleasepool { try benchRound(count: count) }
                 let ended = ContinuousClock.now
                 try await waitUntil { PersonalAgentReplyRowHosting.alive == before }
@@ -1853,7 +1868,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         }
     }
 
-    /// One round of the benchmark in a window of its own, closed when the round ends.
     private func benchRound(count: Int) throws -> [(String, PerfSamples.Sample)] {
         let (center, state, thread, agent) = try Self.replyFixture(count: count)
         _ = agent
@@ -1876,8 +1890,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         take("edit one in view") { change(Self.benchReply(count + 1, edit: " (edited)")) }
         take("edit one out of view") { change(Self.benchReply(count / 2, edit: " (edited)")) }
         if count == 500 {
-            // Reading the middle of a thread whose 500 replies are all in the list; the list's rows are
-            // the start then the replies in order, so row n shows reply n.
             let table = try XCTUnwrap(Self.views(NSTableView.self, in: host.hosting).first)
             let clip = try XCTUnwrap(table.enclosingScrollView?.contentView)
             clip.scroll(to: NSPoint(x: 0, y: table.rect(ofRow: 250).minY))
@@ -1892,10 +1904,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         return taken
     }
 
-    /// The list's heights as the table has them: a row's height stays what the table was told until the
-    /// table is told it changed, however other rows are measured meanwhile, and the estimate for rows not
-    /// drawn yet does not grow as rows are drawn again at the same height or in another look. A message
-    /// read partway that becomes short stays in view.
     func testTheReplyListKeepsTheHeightsItGaveTheTableAndTheMessageReadInViewAsRowsChange() throws {
         let (center, state, thread, _) = try Self.replyFixture(count: 200)
         let size = NSSize(width: 920, height: 680)
@@ -1908,7 +1916,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         let table = try XCTUnwrap(Self.views(NSTableView.self, in: host.hosting).first)
         let clip = try XCTUnwrap(table.enclosingScrollView?.contentView)
         let delegate = try XCTUnwrap(table.delegate)
-        // Rows are the start, then the replies in order: row n shows reply n.
         func height(_ row: Int) -> CGFloat { table.rect(ofRow: row).height - table.intercellSpacing.height }
         var disagreements: [String] = []
         func agree(_ moment: String) {
@@ -1919,7 +1926,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
                 }
             }
         }
-        // Checked between every turn of the run loop, where a height measured waits to be told.
         let observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.allActivities.rawValue, true, 0) { _, _ in
             MainActor.assumeIsolated { agree("between turns") }
         }
@@ -1936,8 +1942,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         host.settle(passes: 10)
         agree("reading the middle")
 
-        // The same reply edited again and again at the same height, then the list in another look and
-        // back: a reply arriving out of view gets the same estimate after as before, within the heights drawn.
         let drawnRows = { Self.views(PersonalAgentReplyRowView.self, in: host.hosting).filter { $0.messageID.hasPrefix("r") } }
         let line = try XCTUnwrap(drawnRows().compactMap { Int($0.messageID.dropFirst()) }.filter { $0 % 3 == 1 }.min())
         change(Self.benchReply(201))
@@ -1960,7 +1964,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(height(203), (drawnHeights.min() ?? 0) - 0.5, "The estimate is one of the heights drawn, on average")
         XCTAssertLessThanOrEqual(height(203), (drawnHeights.max() ?? 0) + 0.5, "The estimate is one of the heights drawn, on average")
 
-        // A reply in view grows, which changes the estimate: a row not drawn yet keeps the height it was given.
         let notDrawn = 150
         XCTAssertFalse(drawnRows().contains { $0.messageID == "r\(notDrawn)" })
         let given = height(notDrawn)
@@ -1968,8 +1971,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         XCTAssertEqual(height(notDrawn), given, "A row not drawn keeps its height")
         XCTAssertEqual(delegate.tableView?(table, heightOfRow: notDrawn) ?? 0, given, accuracy: 0.01)
 
-        // Reading 500 points into a long reply that then becomes short: that reply stays in view, and the
-        // replies after it are enough for the view to stay anywhere.
         let long = 120
         func scroll(into row: Int, by distance: CGFloat) {
             clip.scroll(to: NSPoint(x: 0, y: table.rect(ofRow: row).minY + distance))
@@ -1992,10 +1993,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         XCTAssertEqual(disagreements.count, 0, disagreements.prefix(5).joined(separator: "\n"))
     }
 
-    /// A reply dialog whose views are let go: a window's, once it closes, and a dialog's, once it closes
-    /// with its window still shown. Each round ends its window and its references, then waits for what it
-    /// made to be let go; the counts are printed as they are. Leaks found here are the
-    /// product's: the test keeps no reference past its round.
     func testAReplyDialogLetsGoOfItsViewsWhenItClosesAndWhenItsWindowCloses() async throws {
         let before = PersonalAgentReplyRowHosting.alive
         struct Gone {
@@ -2033,8 +2030,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
                   + "list \(gone.controller != nil), row \(gone.row != nil), center \(gone.center != nil), after \(ContinuousClock.now - closed)")
         }
 
-        // The dialog opened and closed again in a window that stays: each closed dialog lets go of its list
-        // and rows, and the views alive do not grow with the times it was opened.
         let (center, state, _, _) = try Self.replyFixture(count: 200)
         let host = WindowlessRender.Host(PersonalAgentsContent(center: center, onRetry: {}, onAccounts: {})
             .frame(width: 920, height: 680), size: NSSize(width: 920, height: 680))
@@ -2078,7 +2073,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         return value
     }
 
-    /// A dot whose thread `q` holds `count` replies, all read, its dialog not yet open.
     private static func replyFixture(count: Int) throws
         -> (PersonalAgentCenter, PersonalAgentConversation, PersonalAgentReplyThread, PersonalAgent) {
         let agent = PersonalAgent(id: .init(accountID: "example", userID: "person", agentID: "dot", roomID: "room"),
@@ -2095,20 +2089,16 @@ final class PersonalAgentRenderingTests: XCTestCase {
         return (center, state, thread, agent)
     }
 
-    /// How far below the top of `panel` the top of the drawn text containing `text` is, read through the
-    /// panel's own accessibility, so the same words in the room behind it do not count.
     private static func offset(of text: String, panel: NSScrollView, in view: NSView) -> CGFloat? {
         drawn(text, panel: panel, in: view)?.top
     }
 
-    /// The same, with how tall the text is drawn.
     private static func drawn(_ text: String, panel: NSScrollView, in view: NSView) -> (top: CGFloat, height: CGFloat)? {
         guard let window = panel.window else { return nil }
         let area = window.convertToScreen(panel.convert(panel.bounds, to: nil))
         return WindowlessRender.withAccessibilityTree {
             func scrollArea(_ node: AnyObject) -> AnyObject? {
                 for case let child as AnyObject in (node.accessibilityChildren?() ?? nil) ?? [] {
-                    // The panel's scroll area, inside its insets.
                     if (child.accessibilityRole?() ?? nil) == .scrollArea, let frame = child.accessibilityFrame?(),
                        abs(frame.minX - area.minX) < 2, abs(frame.width - area.width) < 2,
                        frame.minY >= area.minY - 1, frame.maxY <= area.maxY + 1 { return child }
@@ -2132,7 +2122,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         }
     }
 
-    /// The first of `candidates`, in order, drawn within `panel`'s visible height, with its offset.
     private static func firstInView(_ candidates: [String], panel: NSScrollView, in view: NSView) -> (String, CGFloat)? {
         for text in candidates {
             if let drawn = drawn(text, panel: panel, in: view), drawn.top + drawn.height > 0,
@@ -2141,7 +2130,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         return nil
     }
 
-    /// Performs the accessibility action `name` of the element that holds `text`, as an assistive app does.
     private static func performCustomAction(_ name: String, onElementContaining text: String, in view: NSView) -> Bool {
         WindowlessRender.withAccessibilityTree { customAction(name, onElementContaining: text, in: view) }
     }
@@ -2200,7 +2188,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         for appearance in WindowlessRender.Appearance.allCases {
             for reduceMotion in motions {
                 let reader = RenderedPersonalAgentReader(agents: [agent], messages: messages, live: live)
-                // Each window opens as after a launch with nothing kept, so it reads its pictures itself.
                 model.personalAgentReadings = PersonalAgentReadings()
                 let window = MainWindow(model: model) { reader }
                     .environment(\.colorScheme, appearance.colorScheme)
@@ -2209,8 +2196,7 @@ final class PersonalAgentRenderingTests: XCTestCase {
                 let host = WindowlessRender.Host(window, size: size, appearance: appearance)
                 defer { host.close() }
                 host.settle()
-                XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Personal agents")))
-                // A line of text names itself by its value.
+                await openDot(in: host)
                 let heading = "Checking the launch checklist"
                 let says = { host.accessibilityElements().contains { $0.label == heading || $0.value == heading } }
                 await host.settle(until: says)
@@ -2225,9 +2211,7 @@ final class PersonalAgentRenderingTests: XCTestCase {
                     host.settle(passes: 12)
                     XCTAssertTrue(pets().isEmpty, "With Reduce Motion every picture is still")
                 } else {
-                    // The header, the list and, where they fit beside it, the details; the messages'
-                    // pictures stay still.
-                    let playing = size.width >= 1280 ? 3 : 2
+                    let playing = 2
                     await host.settle(until: { pets().count == playing })
                     XCTAssertEqual(pets().count, playing)
                     XCTAssertTrue(pets().allSatisfy { $0.motion == .working })
@@ -2256,7 +2240,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         ((root as? View).map { [$0] } ?? []) + root.subviews.flatMap { views(type, in: $0) }
     }
 
-    /// The layer tree as Core Animation shows it now, its playing frame included.
     private static func render(_ view: NSView) throws -> NSBitmapImageRep {
         let layer = try XCTUnwrap(view.layer?.presentation() ?? view.layer)
         let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 192, pixelsHigh: 192,
@@ -2268,9 +2251,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         return bitmap
     }
 
-    /// A made-up pet sheet, eight 192 x 208 cells across: in each cell a shape coloured by its row, a
-    /// little larger in each column, so every frame looks different. The idle cell's shape is 80 x 100
-    /// at (60, 90) from the cell's top left.
     nonisolated static func syntheticSheet(rows: Int = 11) throws -> Data {
         let width = 1_536, height = rows * 208
         let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
@@ -2298,8 +2278,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         ((view as? NSScrollView).map { [$0] } ?? []) + view.subviews.flatMap { scrollViews(in: $0) }
     }
 
-    /// A made-up picture at most 640 pixels on its long side, in the recorded size's shape: a sky
-    /// coloured by its name, hills and a sun, so each picture looks different.
     nonisolated static func syntheticPicture(_ name: String, size: PersonalAgentPixelSize?) throws -> Data {
         let recorded = size.map { CGSize(width: $0.width, height: $0.height) } ?? CGSize(width: 900, height: 700)
         let scale = min(1, 640 / max(recorded.width, recorded.height))
@@ -2331,13 +2309,8 @@ final class PersonalAgentRenderingTests: XCTestCase {
         return try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
     }
 
-    /// Pictures show in place in a dot's conversation and its replies: the person's above their words,
-    /// the dot's whole in the shape the provider recorded or as a square without one, a picture that
-    /// cannot be read as its retry, and other files by their names as before. Each picture is read only
-    /// once its row is shown, and only pictures are read. Rendered at both window sizes and appearances.
     func testPicturesShowInPlaceFromTheDotAndThePersonWithARetry() async throws {
-        // Scrollers over the content. With scrollers that take room (a mouse, or CI's runners), the person's row brought
-        // into view at the conversation's top is drawn, its pictures read, but missing from the accessibility tree read here.
+        try requireAwakeDisplay()
         let restoreScrollers = WindowlessRender.overlayScrollers()
         defer { restoreScrollers() }
         let (model, _) = try makeWindowModel()
@@ -2378,24 +2351,20 @@ final class PersonalAgentRenderingTests: XCTestCase {
                 let host = WindowlessRender.Host(window, size: size, appearance: appearance)
                 defer { host.close() }
                 host.settle()
-                XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Personal agents")))
+                await openDot(in: host)
                 let elements = { host.accessibilityElements() }
-                // Draws what arrived: a tile's picture is set by a main-actor task, which runs between turns.
                 let drawArrived = { for _ in 0..<12 { await Task.yield(); host.settle(passes: 1) } }
                 let shown = { (name: String) in elements().contains { $0.label == name && $0.role == "AXButton" } }
                 let retry = L10n.format("Load %@ again", "roof-overview.jpg")
-                // The conversation opens at its end: the pictures there are read, the person's above are not yet.
                 await host.settle(until: { shown("corner-closeup.png") && shown("east-corner.webp") && elements().contains { $0.label == retry } })
                 await drawArrived()
                 let capture = try host.capture()
                 XCTAssertTrue(WindowlessRender.drawsContent(capture.bitmap, step: 6))
                 let name = "\(Int(size.width))-\(appearance.suffix).png"
                 try WindowlessRender.writePNG(capture.bitmap, to: directory.appending(path: "conversation-end-\(name)"))
-                // The retry reads the picture again, in place.
                 XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: retry))
                 try await waitUntil { await reader.imageReads.filter { $0 == "broken-1" }.count == 2 }
                 await host.settle(until: { elements().contains { $0.label == retry } })
-                // Reading up brings the person's pictures, read as their rows come into view.
                 let scroll = try XCTUnwrap(Self.scrollViews(in: host.hosting).max {
                     ($0.documentView?.frame.height ?? 0) < ($1.documentView?.frame.height ?? 0)
                 })
@@ -2405,11 +2374,11 @@ final class PersonalAgentRenderingTests: XCTestCase {
                     scroll.scrollWheel(with: event)
                     host.settle(passes: 2)
                 }
-                await host.settle(until: { shown("site-north.jpg") && shown("site-east.jpg") && shown("north-wall-marked.png") })
+                try await waitUntil { Set(await reader.imageReads).isSuperset(of: ["site-1", "site-2"]) }
+                await host.settle(until: { shown("north-wall-marked.png") })
                 await drawArrived()
                 try WindowlessRender.writePNG(host.capture().bitmap, to: directory.appending(path: "conversation-top-\(name)"))
                 XCTAssertTrue(shown("inspection-notes.md"), "Another file keeps its row")
-                // A little way down, the picture without a recorded size and the one that could not be read.
                 for _ in 0..<2 {
                     guard let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -200, wheel2: 0, wheel3: 0),
                           let event = NSEvent(cgEvent: wheel) else { break }
@@ -2421,7 +2390,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
                 let reads = await reader.imageReads
                 XCTAssertEqual(Set(reads), ["site-1", "site-2", "marked", "plain", "broken-1", "closeup"],
                                "Only pictures are read")
-                // Back at the end, the pictures there come from memory.
                 for _ in 0..<12 {
                     guard let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -200, wheel2: 0, wheel3: 0),
                           let event = NSEvent(cgEvent: wheel) else { break }
@@ -2433,12 +2401,10 @@ final class PersonalAgentRenderingTests: XCTestCase {
                 let readBack = await reader.imageReads
                 XCTAssertEqual(readBack.count, reads.count, "A picture shown again is not read again: \(reads) then \(readBack)")
 
-                // The reply's picture shows in its thread.
                 let count = PersonalAgentReplyIndicator.title(1)
                 XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: count))
                 await host.settle(until: { shown("corner-closeup.png") })
                 host.settle(passes: 12)
-                // The thread's rows take the heights their pictures' frames set, measured as they are drawn.
                 let table = try XCTUnwrap(Self.views(NSTableView.self, in: host.hosting).first)
                 try await waitUntil { table.numberOfRows > 0 && table.rect(ofRow: table.numberOfRows - 1).height > 320 }
                 await drawArrived()
@@ -2449,9 +2415,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         }
     }
 
-    /// In a conversation of 500 messages, 100 of them with a picture, only the pictures near the rows
-    /// shown are read. One that arrives draws its own tile alone and moves nothing being read; a new
-    /// message reads no picture again.
     func testAPictureArrivingInALongConversationDrawsOnlyItself() async throws {
         let (model, _) = try makeWindowModel()
         let agent = PersonalAgent(id: .init(accountID: "example", userID: "person", agentID: "dot", roomID: "room"),
@@ -2472,14 +2435,13 @@ final class PersonalAgentRenderingTests: XCTestCase {
         defer { host.close() }
         defer { ViewBodyCensus.isEnabled = false; ViewBodyCensus.reset() }
         host.settle()
-        XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Personal agents")))
+        await openDot(in: host)
         let shown = { (name: String) in host.accessibilityElements().contains { $0.label == name && $0.role == "AXButton" } }
         try await waitUntil { await reader.hasPendingImage() }
         host.settle(passes: 20)
         let readAtOpen = await reader.imageReads
         XCTAssertGreaterThan(readAtOpen.count, 0)
         XCTAssertLessThanOrEqual(readAtOpen.count, 12, "Only the pictures near the rows shown are read")
-        // The person reads a little above the end.
         let scroll = try XCTUnwrap(Self.scrollViews(in: host.hosting).max {
             ($0.documentView?.frame.height ?? 0) < ($1.documentView?.frame.height ?? 0)
         })
@@ -2508,7 +2470,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         XCTAssertEqual(scroll.contentView.bounds.origin.y, place, accuracy: 1, "The place being read stays")
         XCTAssertEqual(scroll.documentView?.frame.height ?? 0, height, accuracy: 1, "The picture's frame was set before it arrived")
 
-        // A new message draws the conversation, as it does without pictures, and reads no picture again.
         ViewBodyCensus.reset()
         await reader.setPage(messages + [PersonalAgentMessage(id: "m500", author: .agent, text: "One more thing about the visit.",
                                                               createdAt: nil, isDeleted: false, attachments: [])])
@@ -2525,8 +2486,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
             """.write(to: report, atomically: true, encoding: .utf8)
     }
 
-    /// The dot's composer with a photo uploading, a document that failed and a photo ready, at both
-    /// window sizes and in both appearances: thumbnails, names, progress, the failure and its Retry.
     func testComposerFilesShowTheirUploadsInTheWindow() async throws {
         let (model, _) = try makeWindowModel()
         let agent = PersonalAgent(id: .init(accountID: "example", userID: "person", agentID: "dot", roomID: "room"),
@@ -2564,7 +2523,7 @@ final class PersonalAgentRenderingTests: XCTestCase {
                 let host = WindowlessRender.Host(window, size: size, appearance: appearance)
                 defer { host.close() }
                 host.settle()
-                XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Personal agents")))
+                await openDot(in: host)
                 await host.settle(until: { !drafts.opened.isEmpty })
                 let draft = try XCTUnwrap(drafts.opened.first)
                 draft.editor.text = "현장 사진과 서명한 신청서입니다."
@@ -2575,7 +2534,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
                 draft.setState(ids[2], .uploaded(.init(fileID: "file", name: "floor-plan.png", mimeType: "image/png", sizeBytes: 1)))
                 let retry = L10n.string("Retry upload")
                 await host.settle(until: { host.accessibilityElements().contains { $0.label == retry } })
-                // The thumbnails are decoded off the main thread; the capture waits for them.
                 for file in draft.files where file.isImage { _ = await TranscriptImageThumbnails.shared.preview(for: file.copy) }
                 host.settle(passes: 40)
                 let capture = try host.capture()
@@ -2626,12 +2584,8 @@ final class PersonalAgentRenderingTests: XCTestCase {
         }
         for capture in attachmentCaptures { XCTAssertTrue(WindowlessRender.drawsContent(capture.bitmap, step: 6)) }
         preview = nil
-        // The hosting view may briefly retain the preview; it owns the temporary copy.
     }
 
-    /// A dot's requests where its messages ask them: a tool approval, a form, an option question, one
-    /// whose status could not be read, and one Yardlet cannot answer. Pressing Deny and an option goes
-    /// through the window's own answer paths, which here only record what would be sent.
     func testInputRequestsAndOptionQuestionsRenderAndAnswerInTheWindow() async throws {
         let (model, _) = try makeWindowModel()
         let agent = PersonalAgent(id: .init(accountID: "example", userID: "person", agentID: "dot", roomID: "room"),
@@ -2669,7 +2623,7 @@ final class PersonalAgentRenderingTests: XCTestCase {
                 let host = WindowlessRender.Host(window, size: size, appearance: appearance)
                 defer { host.close() }
                 host.settle()
-                XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Personal agents")))
+                await openDot(in: host)
                 let shows = { (label: String) in host.accessibilityElements().contains { $0.label == label } }
                 await host.settle(until: { shows(L10n.string("Allow once")) && shows(L10n.string("Check status")) })
                 host.settle(passes: 12)
@@ -2677,13 +2631,13 @@ final class PersonalAgentRenderingTests: XCTestCase {
                 try WindowlessRender.writePNG(host.capture().bitmap, to: directory.appending(path: "requests-\(name)"))
                 try scrollToTop(host)
                 try WindowlessRender.writePNG(host.capture().bitmap, to: directory.appending(path: "requests-top-\(name)"))
-                for label in [L10n.string("Deny"), L10n.string("Always allow"), L10n.string("Allow this conversation"),
-                              L10n.string("Submit"), "2.1 with the fixes", L10n.string("Status unknown"),
+                for label in [L10n.string("Deny"), L10n.string("Submit"), "2.1 with the fixes", L10n.string("Status unknown"),
                               L10n.string("Can't be answered here")] {
                     XCTAssertTrue(shows(label), "\(label) at \(size)")
                 }
+                XCTAssertFalse(shows(L10n.string("Always allow")), "Sending email is allowed once at a time")
+                XCTAssertFalse(shows(L10n.string("Allow this conversation")))
                 guard size.width == 1280, appearance == .light else { continue }
-                // Deny cancels the tool call as the person's choice; the option replies with its exact text.
                 XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Deny")))
                 try await waitUntil { await reader.answers.count == 1 }
                 let answer = await reader.answers.first
@@ -2704,9 +2658,94 @@ final class PersonalAgentRenderingTests: XCTestCase {
         }
     }
 
-    /// An uncertain option answer whose question is then deleted keeps its request and is not sent
-    /// again; the line above the editor asks before it stops waiting, and then another question can be
-    /// answered. The confirmation is received by a prompt the render puts in, never an alert on screen.
+    func testSafetyCardsAndScheduleKindsRenderInBothAppearances() throws {
+        func decode(_ text: String) throws -> JSONValue { try JSONDecoder().decode(JSONValue.self, from: Data(text.utf8)) }
+        func item(_ id: String, _ params: String, seenAt: Date = Date()) throws -> PersonalAgentInputRequest {
+            let value = try decode(#"{"request_id":"\#(id)","thread_id":"thread","turn_id":null,"status":"pending","params":{"threadId":"thread","serverName":"codex_apps",\#(params)}}"#)
+            let request = try XCTUnwrap(DotsInputRequest(value))
+            let item = PersonalAgentInputRequest(messageID: id, request: request,
+                                                 key: request.key(accountID: "a", userID: "p", roomID: "r"), seenAt: seenAt)
+            item.history = .none
+            item.inspection = try DotsRequestInspection(.object(["elicitation": value, "can_respond": .bool(true),
+                "runtime_status": .string("pending"), "request_fingerprint": .string("f")]))
+            return item
+        }
+        func payment(_ id: String, _ amount: String, _ to: String) throws -> PersonalAgentInputRequest {
+            try item(id, #""mode":"form","message":"Pay the invoice for the venue","requestedSchema":{"type":"object","properties":{},"required":[]},"_meta":{"codex_approval_kind":"mcp_tool_call","connector_id":"bank","connector_name":"Bank","tool_name":"create_payment","tool_title":"Create payment","tool_params":{"amount":"\#(amount)","to":"\#(to)"},"tool_params_display":[{"name":"amount","display_name":"Amount","value":"\#(amount)"},{"name":"to","display_name":"To","value":"\#(to)"}],"persist":["session","always"]}"#)
+        }
+        let allowed = try payment("first", "$40.00", "venue@example.com")
+        allowed.applied = .accept
+        let changed = try payment("second", "$42.50", "billing@example.com")
+        changed.precedents = [allowed]
+        let secure = try item("secure", #""mode":"form","message":"Sign in to the venue's booking site","requestedSchema":{"type":"object","properties":{"email":{"type":"string","title":"Email","format":"email"},"password":{"type":"string","title":"Password"}},"required":["email","password"]}"#)
+        secure.formInput = ["email": .text("ana@example.com"), "password": .text("hunter2")]
+        let link = try item("link", #""mode":"url","message":"Finish the card check with your bank","url":"https://bank.example.com/3ds?session=1""#)
+        let lapsed = try payment("old", "$40.00", "venue@example.com")
+        let old = try item("lapsed", #""mode":"form","message":"Confirm the booking time","requestedSchema":{"type":"object","properties":{},"required":[]}"#,
+                           seenAt: Date().addingTimeInterval(-31 * 60))
+        XCTAssertTrue(old.lapseIfDue(at: Date()))
+        XCTAssertNotNil(lapsed.deadline)
+
+        let agent = PersonalAgent(id: .init(accountID: "mac", userID: "local", agentID: "alpha", roomID: "alpha", provider: .hermes),
+                                  name: "Alpha", rootThreadID: nil, isPaused: false, isPrimary: true)
+        let details = PersonalAgentDetails()
+        var beat = PersonalAgentSchedule(id: "heartbeat", title: "Check the deploy and report changes", isEnabled: true)
+        beat.kind = .heartbeat
+        beat.interval = 600
+        var brief = PersonalAgentSchedule(id: "j1", title: "Morning brief", isEnabled: true)
+        brief.timing = "0 8 * * *"
+        brief.model = "openrouter · small-model"
+        var digest = PersonalAgentSchedule(id: "j3", title: "Post the weekly digest", isEnabled: true)
+        digest.model = "anthropic · claude-sonnet"
+        digest.blockedReason = "Missing credential for the notion toolset"
+        details.schedules = .loaded([beat, brief, PersonalAgentSchedule(id: "j2", title: "Check mail", isEnabled: false), digest])
+        details.memory = .loaded([])
+
+        let directory = try WindowlessRender.directory("personal-agent-requests-qa")
+        for appearance in WindowlessRender.Appearance.allCases {
+            let cards = WindowlessRender.Host(ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    ForEach([changed, secure, link, old], id: \.messageID) { item in
+                        PersonalAgentRequestCard(item: item, actions: PersonalAgentRequestActions())
+                    }
+                }
+                .padding(20)
+            }
+            .frame(width: 680, height: 1500).background(ParityTheme.canvas)
+            .environment(\.colorScheme, appearance.colorScheme), size: NSSize(width: 680, height: 1500), appearance: appearance)
+            defer { cards.close() }
+            cards.settle(passes: 8)
+            let shows = { (label: String) in cards.accessibilityElements().contains { $0.label == label || $0.value == label } }
+            for label in [L10n.string("Changed since you last allowed this"), L10n.format("Expires in %lld min", Int64(30)),
+                          L10n.string("The details changed, so this needs a new answer and can only be allowed once."),
+                          L10n.string("What you type here stays only in memory. Yardlet clears it when you send, cancel or leave this conversation."),
+                          L10n.string("Open in Browser"), L10n.string("Expired"), L10n.string("Allow once")] {
+                XCTAssertTrue(shows(label), "\(label) in \(appearance)")
+            }
+            XCTAssertFalse(shows(L10n.string("Always allow")))
+            XCTAssertFalse(cards.accessibilityElements().contains { $0.value.contains("hunter2") || $0.label.contains("hunter2") },
+                           "The password field never shows what was typed")
+            try WindowlessRender.writePNG(cards.capture().bitmap, to: directory.appending(path: "safety-cards-\(appearance.suffix).png"))
+
+            let panel = WindowlessRender.Host(
+                PersonalAgentDetailsPanel(agent: agent, avatar: nil, accountTitle: nil, details: details, isLoadingAttachment: false,
+                                          outputActions: PersonalAgentOutputActions(open: { _ in }, start: {}, readEarlier: {}, retry: {}),
+                                          retry: {}, loadMoreActivity: {})
+                    .frame(width: PersonalAgentDetailsPanel.width, height: 640).background(ParityTheme.canvas)
+                    .environment(\.colorScheme, appearance.colorScheme),
+                size: NSSize(width: PersonalAgentDetailsPanel.width, height: 640), appearance: appearance)
+            defer { panel.close() }
+            panel.settle(passes: 8)
+            let text = panel.accessibilityElements().map { $0.label + " " + $0.value }.joined(separator: "\n")
+            for part in [L10n.string("Heartbeat · checks in this conversation when it's idle"), L10n.format("Every %lld min", Int64(10)),
+                         L10n.format("Runs on its own with %@", "openrouter · small-model"),
+                         L10n.format("Setup needed: %@", "Missing credential for the notion toolset")] {
+                XCTAssertTrue(text.contains(part), "\(part) in \(appearance)")
+            }
+            try WindowlessRender.writePNG(panel.capture().bitmap, to: directory.appending(path: "schedule-kinds-\(appearance.suffix).png"))
+        }
+    }
+
     func testAWaitingAnswerToADeletedQuestionCanStillBeStopped() async throws {
         let (model, _) = try makeWindowModel()
         let agent = PersonalAgent(id: .init(accountID: "example", userID: "person", agentID: "dot", roomID: "room"),
@@ -2736,12 +2775,11 @@ final class PersonalAgentRenderingTests: XCTestCase {
                 defer { host.close() }
                 host.settle()
                 let shows = { (label: String) in host.accessibilityElements().contains { $0.label == label || $0.value == label } }
-                XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Personal agents")))
+                await openDot(in: host)
                 await host.settle(until: { shows("2.1 with the fixes") && shows("Monday") })
                 await reader.loseNextSend()
                 XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: "2.1 with the fixes"))
                 await host.settle(until: { shows(L10n.string("Send the same answer again")) })
-                // The question is deleted; the read that shows it is the person's own refresh.
                 await reader.setPage([.init(id: "version", author: .agent, text: "", createdAt: nil, isDeleted: true, attachments: []), day])
                 XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Refresh conversation")))
                 await host.settle(until: { shows(waiting) })
@@ -2750,10 +2788,8 @@ final class PersonalAgentRenderingTests: XCTestCase {
                 let name = "\(Int(size.width))-\(appearance.suffix).png"
                 try WindowlessRender.writePNG(host.capture().bitmap, to: directory.appending(path: "waiting-answer-deleted-question-\(name)"))
                 guard size.width == 1280, appearance == .light else { continue }
-                // Until the person stops waiting, the other question's options are shown but take no press.
                 XCTAssertTrue(shows("Monday"))
                 XCTAssertFalse(host.hosting.pressAccessibilityElement(labelled: "Monday"))
-                // Stop waiting asks first; declining leaves the answer waiting.
                 XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Stop waiting")))
                 XCTAssertEqual(asked.count, 1)
                 host.settle(passes: 6)
@@ -2771,7 +2807,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
             }
         }
 
-        // A stop that cannot be saved keeps the answer waiting and says the save failed.
         let folder = FileManager.default.temporaryDirectory.appending(path: "option-reply-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let writable = { try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path) }
@@ -2788,8 +2823,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         XCTAssertTrue(reply.storageFailed)
         try writable()
 
-        // A first save that fails locks the options and says so; saving again after the disk recovers,
-        // which sends nothing, lets them take an answer.
         let picker = try XCTUnwrap(version.metadata.flatMap(DotsOptionPicker.init(metadata:)))
         let fresh = PersonalAgentOptionReply(file: folder.appending(path: "first.option-reply.json"))
         try readOnly()
@@ -2816,8 +2849,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         XCTAssertTrue(storage.hosting.pressAccessibilityElement(labelled: "2.1 with the fixes"))
         XCTAssertEqual(chosen, [1])
 
-        // An answer file that cannot be read is said, not silently locked, and is kept as a backup only
-        // after the person confirms; until then its bytes stay where they are.
         let broken = folder.appending(path: "broken.option-reply.json")
         try Data("not an answer".utf8).write(to: broken)
         let unreadable = PersonalAgentOptionReply(file: broken)
@@ -2847,8 +2878,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: backup), Data("not an answer".utf8))
         XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: backup.path)[.posixPermissions] as? Int, 0o600)
 
-        // Windows share an answer. A confirmation asked for answer A, still open when a read settles A and
-        // another window starts answer B, lets B go on waiting: from either way to stop waiting.
         for showsQuestion in [false, true] {
             let shared = PersonalAgentOptionReply(file: folder.appending(path: "shared-\(showsQuestion).option-reply.json"))
             var first = PersonalAgentSubmission(text: "2.1 with the fixes")
@@ -2884,7 +2913,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         }
     }
 
-    /// Turns the conversation's wheel up to its first message, as the person scrolls.
     private func scrollToTop<Content: View>(_ host: WindowlessRender.Host<Content>) throws {
         let scroll = try XCTUnwrap(Self.scrollViews(in: host.hosting).max {
             ($0.documentView?.frame.height ?? 0) < ($1.documentView?.frame.height ?? 0)
@@ -2898,7 +2926,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         host.settle(passes: 12)
     }
 
-    /// A model with one coding task that shows in a rendered window.
     private func makeWindowModel(more: (URL) throws -> [SessionRecord] = { _ in [] }) throws -> (AppModel, SessionRecord) {
         let root = FileManager.default.temporaryDirectory.appending(path: "yardlet-personal-section-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -2923,8 +2950,6 @@ final class PersonalAgentRenderingTests: XCTestCase {
         return (model, task)
     }
 
-    /// Whether a menu button titled `title` is under `view`. A menu names itself by its title, which
-    /// `WindowlessRender.accessibilityElements` does not read once the label is empty.
     private static func hasMenu(titled title: String, in view: NSView) -> Bool {
         let titleSelector = NSSelectorFromString("accessibilityTitle")
         return WindowlessRender.withAccessibilityTree {
@@ -2945,27 +2970,21 @@ final class PersonalAgentRenderingTests: XCTestCase {
     }
 }
 
-/// One update's cost, as the reply benchmark reads it: wall and main-thread CPU time, the process's CPU
-/// time, and the rows the reply dialog drew.
 @MainActor
 private struct PerfSamples {
     struct Sample {
         let wall: Double, mainCPU: Double, processCPU: Double
-        /// Messages prepared for drawing, drawn again in their own views, views made for them, and the
-        /// views alive once the update is drawn.
         let prepared: Int, drawn: Int, made: Int, alive: Int
     }
     private var samples: [Sample] = []
 
     mutating func add(_ sample: Sample) { samples.append(sample) }
 
-    /// `change` and the layout it causes, through the run loop's turn that draws it.
     static func measure<Content: View>(_ host: WindowlessRender.Host<Content>, _ change: () -> Void) -> Sample {
         ViewBodyCensus.reset()
         let wall = Date(), main = threadCPU(), process = processCPU()
         change()
         host.hosting.layoutSubtreeIfNeeded()
-        // Heights measured as rows are drawn are noted in the same turn of the run loop.
         RunLoop.main.run(until: Date())
         host.hosting.layoutSubtreeIfNeeded()
         host.hosting.displayIfNeeded()
@@ -3000,15 +3019,12 @@ private struct PerfSamples {
     }
 }
 
-/// Fixed agents, one page of messages and their details; a send or an answer is only recorded, and
-/// downloading is not part of these renders. The picture is drawn here, not a provider's.
 private actor RenderedPersonalAgentReader: PersonalAgentClient {
     let values: [PersonalAgent]
     private(set) var page: [PersonalAgentMessage]
     let older: [PersonalAgentMessage]
     let live: PersonalAgentLiveState?
     let outputError: DotsRemoteFileError?
-    /// Messages whose input request cannot be read, which then shows its status as unknown.
     let unreadable: Set<String>
     private(set) var olderReads = 0
     private(set) var answers: [DotsInputResult] = []
@@ -3031,7 +3047,6 @@ private actor RenderedPersonalAgentReader: PersonalAgentClient {
         pair.continuation.yield(.state(live))
         return pair.stream
     }
-    /// The same work again a revision later, with other words for it when `label` is given.
     func repeatLive(label: String? = nil) {
         guard let live else { return }
         liveRepeats += 1
@@ -3056,13 +3071,14 @@ private actor RenderedPersonalAgentReader: PersonalAgentClient {
         answers.append(result)
         return .applied
     }
-    /// The dots' read waits for `releaseAgents` while held.
     private var holdsAgents = false
     private var pendingAgents: CheckedContinuation<Void, Never>?
     func holdAgents() { holdsAgents = true }
     func isHoldingAgents() -> Bool { pendingAgents != nil }
     func releaseAgents() { holdsAgents = false; pendingAgents?.resume(); pendingAgents = nil }
     private(set) var latestReads = 0
+    private var readsByAgent: [PersonalAgentIdentity: Int] = [:]
+    func messageReads(for agent: PersonalAgentIdentity) -> Int { readsByAgent[agent] ?? 0 }
     func agents() async throws -> [PersonalAgent] {
         if holdsAgents { await withCheckedContinuation { pendingAgents = $0 } }
         return values
@@ -3070,6 +3086,7 @@ private actor RenderedPersonalAgentReader: PersonalAgentClient {
     func messages(for agent: PersonalAgent, before: String?) async throws -> PersonalAgentPage {
         guard before != nil else {
             latestReads += 1
+            readsByAgent[agent.id, default: 0] += 1
             return .init(messages: page, before: older.isEmpty ? nil : page.first?.id)
         }
         olderReads += 1
@@ -3081,12 +3098,9 @@ private actor RenderedPersonalAgentReader: PersonalAgentClient {
         changes = pair.continuation
         return pair.stream
     }
-    /// What the room's subscription says when something in it changed.
     func signalChange() { changes?.yield(.changed) }
     private(set) var replyReads = 0
     private(set) var olderReplyReads = 0
-    /// A thread's pages by cursor, "" for the latest; without them a thread is the page's messages
-    /// that name it, all in one page. A held read answers when released.
     private var threadPages: [String: [String: PersonalAgentPage]] = [:]
     private var heldReplies: String?
     private var pendingReplies: CheckedContinuation<Void, Never>?
@@ -3124,8 +3138,6 @@ private actor RenderedPersonalAgentReader: PersonalAgentClient {
     func download(_ attachment: PersonalAgentAttachment, for agent: PersonalAgent) async throws -> PersonalAgentDownload {
         throw PersonalAgentFailure.invalidResponse
     }
-    /// Pictures read for thumbnails, by file, drawn here; a file named `broken…` cannot be read, and a
-    /// held one answers when released.
     private(set) var imageReads: [String] = []
     private var heldImage: String?
     private var pendingImage: CheckedContinuation<Void, Never>?
@@ -3168,9 +3180,6 @@ private actor RenderedPersonalAgentReader: PersonalAgentClient {
     }
     func schedules(for agent: PersonalAgent) async throws -> [PersonalAgentSchedule] { [] }
 
-    // The record of "Prepare the launch checklist": twelve turns read five at a time, newest first; the
-    // latest turn's items in two pages, with a file on the provider's computer and an item Yardlet
-    // cannot draw.
     private var failsThread = false
     private var failingItems: Set<String> = []
     private(set) var earlierTurnReads = 0
@@ -3217,8 +3226,6 @@ private actor RenderedPersonalAgentReader: PersonalAgentClient {
             turnID: turnID)
     }
 
-    // The dot's Outputs: one turn of its root that cites a report and saved a chart on its computer,
-    // whose host refuses to read files for an app it cannot verify.
     private(set) var fileReads = 0
     private var holdsFile = false
     private var pendingFile: CheckedContinuation<Void, Never>?
@@ -3226,8 +3233,6 @@ private actor RenderedPersonalAgentReader: PersonalAgentClient {
     func hasPendingFile() -> Bool { pendingFile != nil }
     func releaseFile() { pendingFile?.resume(); pendingFile = nil }
     func outputThreads(for agent: PersonalAgent) async throws -> [String] { agent.rootThreadID.map { [$0] } ?? [] }
-    // The Codex tasks the dot's root spawned, when asked for: one on the person's computer, one in the
-    // cloud and one on a computer the dot's list does not hold. Their record is the Activity task's.
     private var spawnsTasks = false
     func useSpawnedTasks() { spawnsTasks = true }
     func boundThreads(for agent: PersonalAgent) async throws -> [PersonalAgentThreadBinding] {

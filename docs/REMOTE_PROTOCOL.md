@@ -193,6 +193,11 @@ badge read (`TaskAttentionProjection`, `SidebarTaskIndicatorProjection`).
 {"re": "6", "ok": true, "pong": true, "serverTime": 1792158000000}
 ```
 
+The Mac answers a connection's requests one at a time, in the order they came, except `ping`: a `ping` (at most 256
+bytes) that arrives while an earlier request is still being answered, such as a `subscribeTask` reading a long
+conversation or a `loadOlder` waiting on the provider, is answered at once. A phone may therefore treat a missing
+`pong` as a dead connection however slow its other requests are.
+
 ### 4.4 Commands
 
 Commands act through the same paths as the Mac's own controls. Every command is written to the Mac's
@@ -224,6 +229,15 @@ means the Mac accepted the command; what happens next arrives as events.
   message goes first, so a turn that takes a message while it runs reads it with that answer; one that
   does not (Antigravity) has it when the turn ends.
 - `text`: trimmed; 1–32,000 characters. Plain text only, no attachments.
+- `clientMessageId` (optional, at most 64 bytes): an ID the phone makes for the message, the same each time it sends
+  that message again. A Mac whose snapshot carries `clientMessageIds: true` sends a message once per device, task and
+  ID: the same ID again, while the first is still being sent or within 24 hours after it went, gets the first one's
+  answer (`ok: true` once it went) and sends nothing. A message the Mac refused is not remembered, so sending it again
+  tries again. The Mac keeps the IDs of the messages it sent, with their device and task but not their text, in
+  `sent-messages.json` beside its paired devices (mode 0600) and forgets each after 24 hours, so a message sent again
+  after the Mac restarts is caught too. The audit log records a message caught this way with the result `resent`. An
+  older Mac ignores the field and sends every copy, so a phone resends a message to it only when it knows the first did
+  not arrive.
 - Errors: `emptyMessage`, `tooLarge`, `unsupportedCommand` (the first word is a slash command such as
   `/clear` or `/model` — commands stay on the Mac, but for those `runComposerCommand` runs, §15.23), `busy` (the Mac is editing a message in this task,
   reason `editing`; switching its account or otherwise changing the task, `changing`; or another app holds the
@@ -415,6 +429,8 @@ Unknown kinds: skip them. Text fields are capped (`truncated: true` when cut).
   when it is another Yardlet task, which a client opens while the Mac lists it (§4.1); `quotes`, the person's own
   messages it passed on, each ≤ 16,000 characters);
   a background command's or agent's notice that opened the turn, `{"kind": "backgroundTask", "status": "failed"}`;
+  a line Yardlet sent the task on the person's behalf, `{"kind": "yardletNotice"}`, with `text` its short words
+  ("Finished in browser · mail.google.com");
   or, beside `scheduled: true`, a prompt Claude Code's own schedule sent, `{"kind": "claudeSchedule", "name":
   "Morning check"}` (no `name` for a check-in). A client that does not read it draws the item as before.
 
@@ -515,8 +531,10 @@ The provider's notices beside the turn (a model reroute, a warning) and context 
   `answerApproval`, `stopTurn`, `markRead`): a burst of 10, then one per 3 s. Over the limit a request
   gets `rateLimited` and is dropped; 20 in a row closes the connection (4429). File reads have a byte budget per
   device besides (§15.22). A browser tab's requests (`watchTab`, `unwatchTab`, `tabFrameAck`, `tabInput`, §15.25) have a
-  bucket of their own instead: a burst of 60, then 30 per second.
-- IDs a request carries: `taskId`, `projectId`, `scheduleId`, `accountId` and `tabId` at most 64 bytes; `requestId`,
+  bucket of their own instead: a burst of 60, then 30 per second. A matching `tabFrameAck` for a frame the
+  connection's watch is awaiting is exempt, as the terminal acknowledgement is; invalid, duplicate and foreign
+  acknowledgements still consume the tab bucket.
+- IDs a request carries: `taskId`, `projectId`, `scheduleId`, `accountId`, `tabId` and `clientMessageId` at most 64 bytes; `requestId`,
   `itemId`, `suggestionId` and `choice` at most 256. A longer one is `badRequest`.
 - The Mac sends no message over 8 MiB (§13.2): a response that would be larger is answered `tooLarge` instead.
 - A connection whose phone leaves more than 32 MiB of the Mac's messages untaken is closed, with what was waiting:
@@ -635,7 +653,8 @@ swift run --build-system native yardlet-remote-fixture --secure-port 47700 --sin
     also empties it); in the password field it sends nothing. Thirty seconds after an answer the page signs out and the
     handoff comes back. Its other tab, a static page, has a camera and microphone permission prompt numbered past 2^53
     (`permission`, `waiting` `permission`); `answerTabPermission` takes it while that tab is watched, and thirty seconds
-    later the page asks again under the next number. Both pages lay out at a watch's `viewport`, and the list can be
+    later the page asks again under the next number. While no prompt is up there, the agent holds that tab
+    (`agentDriving`, `agentHolding`): it refuses input but `navigate` until `takeTabControl`. Both pages lay out at a watch's `viewport`, and the list can be
     followed alone (`tabLists`).
 
 ## 10. Revisions
@@ -751,7 +770,7 @@ code and asks one to link:
 
 A signed-in desktop client can include an optional `accountGrant` alongside `link` and `linkCommit`.
 The host redeems it with its own account token and room, using the initiator key authenticated by Noise (§14.4).
-Success returns the usual successful enrollment in message 2, with the same initial device permissions as QR pairing.
+Success returns the usual successful enrollment in message 2. The device starts at Basic (§15.28): unlike QR pairing at the Mac, nobody is offered Full access for it.
 A failed check refuses the connection. Older hosts ignore the field and show the number for an existing device
 to approve. When the relay lacks grant support the client uses the number flow directly. As with QR pairing,
 an enrolled device reconnects with its own key until removed in Settings › Remote.
@@ -1322,7 +1341,7 @@ that does not know them ignores them.
   `confirmed: true` only when every shown value with `confirm` was accepted on the phone with that value, and drops an
   acceptance when the harness, the project or that setting's value changes
   (`mobile-contract/fixtures/projection/setting-confirmation.json`). A device without its Terminal permission is
-  refused with reason `terminal`, worded as the permission to allow in Settings › Remote › Paired devices.
+  refused with reason `terminal`, worded as allowing full access for this device in Settings › Remote › Paired devices.
 
 ### 15.17 Plan limits
 
@@ -1378,6 +1397,45 @@ that does not know them ignores them.
 - The item carries `tabId`, the handed tab, which `watchTab` shows (§15.25); absent when the Mac
   does not know which of the task's tabs it is.
 - It is pushed (§16) like any other wait.
+
+**A code typed on the phone.** When the handed tab shows a one-time code field, the person can type the code on the
+phone and the Mac puts it in, instead of opening the tab and typing into the page.
+
+- When `browser_handoff` hands a tab over, the Mac records the main frame's origin of the page it shows, and whether that
+  page shows a field the password manager's code test takes for a one-time code (docs/BROWSER_VAULT_DESIGN.md §14), with
+  or without the password manager on. Only an `https` page, or an `http` page on `localhost`, is recorded. While the handoff waits, its item,
+  the task in `snapshot` and `tasksChanged`, and the `attention` event and push that announce it carry
+  `"codeField": {"site": "github.com"}`: the host of that recorded origin, which the Mac checked, not what the page says
+  of itself. The item's `title` is then that host too. It is absent when the page showed no code field, the handoff has
+  taken its code, 600 seconds have passed since it began, or the Mac is older; a phone then offers only the tab. A
+  phone shows the field under the tab's picture and the agent's reason, and sends nothing before the picture is there,
+  so the person sees what the code is for (a sign-in, a payment, a change of password).
+- `{"id": "44", "type": "fillCode", "taskId": "4C1F…", "requestId": "…", "tabId": "9B21…", "code": "482913"}`: puts the
+  code in the code field of the handed tab and answers the handoff "done". A command. `requestId` is the handoff's,
+  `tabId` its tab. `code` loses its spaces and hyphens and must then be 4 to 10 ASCII letters or digits, at most 64
+  bytes before: anything else is `badRequest`, and a longer code is typed into the tab itself. It needs no permission of
+  its own (§15.28): the device can already type into that tab.
+- The Mac takes it only while that very handoff waits (not the password manager's ask to save a two-factor setup,
+  docs/BROWSER_VAULT_DESIGN.md §20), within 600 seconds of its start, and only on its tab: else `requestNotFound`. It
+  reads the tab's main frame again and refuses with `notAllowed` when its origin is not the one recorded (the page moved
+  to another site), or when the page shows no code field. It fills the main frame's own code field only, never a frame
+  of another site: one shown on screen, neither disabled nor read-only, that the strict test takes for a one-time code
+  field (the field with the keyboard only when it is such a field), never a field that merely might take a code.
+- One code per handoff. A refusal above, before the code goes near the page, leaves the handoff's one code unused, so
+  the phone may send again once the page is right. Once the Mac starts putting the code in, the handoff takes no other
+  code, whether the page took it or not (`notAllowed` "The page took no code" when it did not, and `notAllowed` for any
+  later `fillCode`), and the phone offers the tab and the bar's Done and Decline. A second try needs a new handoff from
+  the agent. A `fillCode` the Mac is still working on makes another one `notAllowed`.
+- It goes in on the password manager's fill path (docs/BROWSER_VAULT_DESIGN.md §5.3), whether the password manager is on
+  or off: the page becomes a filled document, so the agent's screenshots and scripts are refused on it until it
+  navigates, and the code is scrubbed from every tool result for 30 minutes. The agent hears one line, "Entered
+  verification code from phone (github.com).", with a note that it does not see the value; a handoff that outlived the
+  turn tells the agent the same in a message. The page's own button is left to the agent, as after a password manager
+  fill.
+- The code never goes into a push, an event, a log, the audit log or an error. The audit log (§4.4) records the request
+  type, the device, the task and, when the code went in, the recorded origin.
+- A code the person types into the tab with `tabInput` instead is the page's own text: it marks the page as filled only
+  when the field is a password field and the password manager is on (§15.25), so the agent can read it there.
 
 ### 15.19 Every answer the Mac's card gives
 
@@ -1439,8 +1497,9 @@ shows, instead of the few §4.4 and §15.13 name.
   answers `notAllowed` with reason `form` and the first problem in `message` ("Repository: Required") when one does
   not fit. A value
   of the wrong kind for its field, or for no field, is refused the same way, never replaced by the field's default. The
-  sentence the form asks with, which the Mac's card shows above the fields, is the item's `message` (§6.5). The
-  form's item also keeps `moreOnMac` for phones that do not read `choices`.
+  sentence the form asks with, which the Mac's card shows above the fields, is the item's `message` (§6.5) for Codex
+  and its `detail` for Claude Code, whose MCP forms come and are answered the same way. The form's item also keeps
+  `moreOnMac` for phones that do not read `choices`.
 - A question step whose answer is a secret (`secret: true` in `questionSteps`) is answered on the phone as any other
   step (§15.3). Such a question offers `answerSecret` in `options` instead of `answer`, with `moreOnMac` and a
   `macNote`, so a phone that does not know `answerSecret`, which would show the value, still sends the person to the Mac. A
@@ -1548,7 +1607,13 @@ The phone opens what a task made and what its conversation names: the files the 
 the task's own folders, and a file elsewhere that the task's conversation names, as the Mac's window opens it from
 that conversation. Together these are the task's files. Files the other way, from the phone to the Mac, are §15.20.
 
-- The snapshot carries `taskFiles: true` when the Mac answers the requests below. A phone offers them only then.
+- The snapshot carries `taskFiles: true` when the host answers the requests below: a Mac or a Windows host, not yet a
+  Linux one. A phone offers them only then. A Windows host takes and answers paths by its own rules (a drive path
+  such as `C:\Users\example\report.pdf`, `\` or `/` between names, names compared as NTFS does), withholds a named
+  file under the home folder's hidden entries or `AppData`, and, as a Mac does, lets a task's folder itself and the folder
+  an output or a named file sits in be links, while the file itself and every folder between a task's folder and
+  the file must be none: no reparse point of any kind (symbolic link, junction, cloud placeholder) is followed there
+  (docs/PLATFORM_PORTABILITY.md, "Paths and executable lookup").
 - ```json
   {"id": "34", "type": "taskOutputs", "taskId": "4C1F…"}
   ```
@@ -1864,7 +1929,9 @@ permission prompt in the watched tab (below); browsing outside a task stays on t
   at least 1 that goes up each time a text field takes focus, from another text field too, or a tap lands in the field
   that has focus, so a phone raises a keyboard its person put away; a tap counts once it has settled, about a quarter
   second, with the field still focused), `permission` (the site's permission prompt up on the tab, also while `waiting` names a more pressing
-  wait; below). Not a command. Errors: `notFound` (no such task, or no such tab of it), `unavailable` (no browser
+  wait; below), `agentDriving` (the agent acted on the tab within the last 4 seconds, as the Mac's panel shows its Agent
+  mark), `agentHolding` (the agent holds the tab in its turn, below; absent from an older Mac, which never refuses input
+  for it). Not a command. Errors: `notFound` (no such task, or no such tab of it), `unavailable` (no browser
   engine).
 - `{"event": "tabFrame", "seq": 51, "taskId": "4C1F…", "tabId": "9B21…", "frame": 3, "image": "<base64>",
   "mediaType": "image/jpeg", "width": 1080, "height": 675, "viewportWidth": 1280, "viewportHeight": 800}`: the watched
@@ -1882,8 +1949,8 @@ permission prompt in the watched tab (below); browsing outside a task stays on t
   task no longer watched: frame numbers are the connection's, and an acknowledgement of another number changes nothing.
   Not a command.
 - `{"event": "browserTabsChanged", "seq": 52, "taskId": "4C1F…", "tabs": [ … ]}`: the watched task's list changed (a tab
-  opened or closed, a page, title, loading, wait or handoff, the password field's focus), the whole list, batched like
-  `tasksChanged`. A watched tab that is no longer listed sends no more frames: watch another (the `active` one).
+  opened or closed, a page, title, loading, wait or handoff, the password field's focus, the agent's mark or hold; not
+  each of the agent's actions), the whole list, batched like `tasksChanged`. A watched tab that is no longer listed sends no more frames: watch another (the `active` one).
 - ```json
   {"id": "41", "type": "tabInput", "taskId": "4C1F…", "tabId": "9B21…", "input": {"kind": "click", "x": 412.5, "y": 236}}
   ```
@@ -1916,7 +1983,8 @@ permission prompt in the watched tab (below); browsing outside a task stays on t
   after the page moved, even away and back to the same address. Not a command. Errors: `badRequest` (a field missing,
   out of range or not the kind's, an unknown key or one past its bytes), `tooLarge` (text), `notFound` (the tab closed),
   `notAllowed` (not the watched tab, or its watch ended; a passkey or site sign-in window, one whose tab Chromium does
-  not name, or a page's dialog is up, which the person answers on the Mac; a key or button that is not taken; a `file:`
+  not name, or a page's dialog is up, which the person answers on the Mac; the agent holds the tab, below, for any
+  input but `navigate` and `Meta+c`; a key or button that is not taken; a `file:`
   page outside the task's files, in the page or any of its frames; the page or one of its frames moved while the input
   went), `rateLimited`, `unavailable` (the page did not answer, or a password field could not be protected, below).
 - A site's permission prompt, as the Mac's panel shows it in its permission bar, is listed on its tab while it is up:
@@ -1953,6 +2021,27 @@ permission prompt in the watched tab (below); browsing outside a task stays on t
   The audit log (§4.4) records each answer with the answer, the device, the task and the result, and for one taken
   the prompt's `origin` and `permissions`; nothing else of the page. A refusal is recorded at most once a minute per
   device, task and result.
+- **The tab the agent holds:** while the agent's turn works in a tab, after the person's last input there, and the
+  tab waits on nothing from the person, the Mac holds it for the agent, as its own panel does (`agentHolding`;
+  [BROWSER_HOST](BROWSER_HOST.md) section 3, "The tab the agent holds"). Watching it does not take it from the agent.
+  Its page takes none of a device's `tabInput` but `navigate` (the toolbar's Back, Forward and Reload) and `Meta+c`
+  (a copy of the selection, which leaves the hold): the rest is `notAllowed`. Back, Forward, Reload, an address
+  (`openTab` with the tab, §15.30) and a close pass as the Mac panel's toolbar does, and like any other input of the
+  person's they end the hold. A watch's `viewport` waits too: the page keeps the size the agent works at, and the
+  phone's size, or the end of it when the watch ends, applies once the hold lifts.
+
+  ```json
+  {"id": "43", "type": "takeTabControl", "taskId": "4C1F…", "tabId": "9B21…"}
+  ```
+
+  The person takes the watched tab from the agent, as the Mac panel's Take control, `{"re": "43", "ok": true}`. The page
+  takes the device's input again, the input counts as the person's from that device (as `tabInput`'s), and the agent's
+  tools say the person is using the tab; the agent holds it again once the person has left it alone for 30 seconds and
+  the agent acts on it, or at its next turn. A tab the agent does not hold is left as it is. Only a host that sends
+  `agentHolding` answers it, so a client offers Take control only while the tab has it. It reaches only the tab the
+  connection watches, in the order of the connection's input and under its watch, as `answerTabPermission`. Not a
+  command. Errors: `badRequest` (`taskId` or `tabId` missing), `notFound` (no such task or tab), `notAllowed` (not
+  the watched task or tab, or its watch ended), `rateLimited`.
 - `{"event": "tabCopied", "seq": 53, "taskId": "4C1F…", "tabId": "9B21…", "text": "sk-proj-…"}`: text the watched
   tab's page copied because of this connection's own input, for the device's clipboard (hosts advertising `tabCopy`):
   the device's `Meta+c` or `Meta+x` on the page's selection, or the page's own copy (a Copy button's
@@ -1973,7 +2062,8 @@ permission prompt in the watched tab (below); browsing outside a task stays on t
   of the tab's size runs make one change, the latest), over a size the person or the agent set; a size they set during
   the watch holds until the next size is asked, and when theirs goes the tab takes the watch's again. After the last
   such watch the tab takes the size and emulation it had before: the person's from the panel, the agent's while its
-  turn goes on, else its own. The tab the Mac's panel shows does not change. Input counts as the person's in that tab, as the panel's does: the memory saver
+  turn goes on, else its own. While the agent holds the tab (above), these changes of its size wait until the hold
+  lifts. The tab the Mac's panel shows does not change. Input counts as the person's in that tab, as the panel's does: the memory saver
   keeps a page they typed in, and a character typed into a password field, as text or as a key, first marks the page as
   one that holds a secret, so the agent's scripts and pictures stay off it while the password manager is on, as for one
   typed in the panel; when the page cannot be marked, nothing is typed. Which field has the keyboard is read from the
@@ -2017,8 +2107,13 @@ permission prompt in the watched tab (below); browsing outside a task stays on t
   - Draw the frame fitted to the screen, keeping its shape, and let the person zoom and pan the picture. A tap at a
     point of the picture is `click` at that point times `viewportWidth / width` (the same factor both ways); a double tap
     is two clicks, the second with `clickCount` 2; a drag of one finger on the page is `scroll` (the finger's movement in
-    picture pixels times that factor, sign reversed), unless the person chose to drag (`mouse`). Send scrolls at most
-    about ten a second, adding up the deltas between.
+    picture pixels times that factor, sign reversed), unless the person chose to drag (`mouse`). Send the first
+    scroll at once and then at most about 25 a second, adding up the deltas between; the host coalesces
+    consecutive scrolls that queue behind slower input into one slot, responding to every merged request with
+    the bridge's actual result once the slot runs. Scrolls merge only when their modifiers match, the slot
+    has not reached its merge limit, and the merged delta passes validation (or cancels to zero, which skips
+    the bridge call). A non-scroll input between two scrolls keeps the boundary: the scroll before it, the
+    non-scroll, and the scroll after it each dispatch in order.
   - Typing goes through a text field of the phone's own: send committed text as `text` (an input method's composing
     text stays on the phone until committed), and the keyboard's Return, Backspace and Tab as `key`. While the watched
     tab's `passwordField` is true, mask that field, turn off suggestions and learning, and keep nothing of what was
@@ -2030,7 +2125,20 @@ permission prompt in the watched tab (below); browsing outside a task stays on t
     preview of the browser screen (Android `FLAG_SECURE`).
   - Send `viewport`: the browser screen's size in CSS pixels (on Android, its size in dp, which Chrome on the phone
     would use), with `mobile` true; send it again with the new size when the phone turns. `maxWidth` and `maxHeight`
-    are the same screen in pixels.
+    are the same screen in pixels. The page's size is a choice on the client, not a field of its own: Auto Fit (the
+    default) is the screen as above; Mobile is 390 wide with `mobile` true and Desktop 1,280 wide with `mobile` false,
+    each as tall as keeps the screen's shape when the page is fitted to its width (a page wider than the screen is
+    drawn smaller, one narrower stands centered at its own size), height within the range above. `maxWidth` and
+    `maxHeight` stay the screen's pixels the page covers. Any host takes these sizes, so the choice needs nothing new
+    from it; the iPhone app keeps it until the browser screen's model goes, and offers it in the browser's More menu.
+  - A size that changes after a quiet spell (the phone turned, a split view snapped) is sent at once, so the host lays
+    the page out at the new size while the screen's own animation runs; changes that follow within 200 ms are a size
+    on the move and wait until it rests 200 ms. Until a frame at the new size comes, the last frame stays fitted to
+    the screen, the space it leaves is filled with the page's edge color over the screen's background, and taps map
+    through that frame's own `viewportWidth`, so they land where they look. The first frame at a new size replaces the
+    last with a crossfade of about 120 ms (none under Reduce Motion). While a size change or a change of choice is
+    under way, a pill names the size asked for and how the page is drawn (`390 × 844 · Mobile`); it fades about
+    0.8 s after a frame at that size comes (within 2 pixels), or 2 s after the change when none does.
   - Watch only while the browser screen is on screen, `unwatchTab` when it leaves, and `watchTab` again after
     reconnecting. A frame arrives about a tenth of a second after the page changes on the same network; through the
     relay, each frame waits for the acknowledgement of the one before it (with `framesInFlight` 2, of the one before
@@ -2047,10 +2155,15 @@ permission prompt in the watched tab (below); browsing outside a task stays on t
     requests").
   - From a host advertising `tabCopy`, put each `tabCopied`'s `text` on the phone's own clipboard, as a copy made there,
     and send a Copy (or Cut) on the page's selection as `key` `Meta+c` (`Meta+x`).
+  - While the watched tab has `agentDriving`, show the Mac panel's Agent mark (sparkles, "Agent") with the tab. While it
+    has `agentHolding`, lay a soft accent edge over the picture and a pill "The agent is using this tab" with Take
+    control (`takeTabControl`), keep taps, drags, scrolling and typing from the page there, put the keyboard away, and
+    answer a kept tap with a brief highlight of the pill; Back, Forward and Reload stay.
 
 ### 15.26 Review
 
-A snapshot may advertise `reviewReading: true`. Older hosts omit it; clients keep the panel unavailable.
+A snapshot may advertise `reviewReading: true`, and does when the host serves files (§15.22). Older hosts, and hosts
+that serve no files, omit it; clients keep the panel unavailable.
 `readReview` takes `taskId` and `reviewQuery`, an object with `operation` and optional `repository`,
 `target`, `revision`, and `path`. The answer holds a `review` object. The desktop uses the same Review
 pane and scope/file selectors as its local window, backed by these reads. The window passes only `taskId`;
@@ -2110,7 +2223,7 @@ device, `writeReview.` and the action, the task and the result, never a path, di
 
 The desktop's remote pane offers Stage all, Unstage all and Discard changes as the local pane does, asks the local
 Review's confirmation before Discard, and reads the Review again after a change. A refusal is shown above the diff;
-without the permission it says to allow Write files for this device in the host's Settings › Remote. Against a host
+without the permission it says to allow full access for this device in the host's Settings › Remote. Against a host
 without `reviewWriting` the actions stay dimmed and say to update Yardlet on the host. Phones ignore the flag.
 
 ### 15.27 Workspace files
@@ -2136,7 +2249,11 @@ Content uses `readFile` (§15.22), including its scope checks, size limit, rate 
 The desktop uses the same Files panel, reader and editor as local files, with a remote provider that reads the
 host's file into the window's private temporary copies. It never resolves a host path against the
 client's filesystem, and a save writes nothing on the client: the copy stays a copy. Image and PDF previews read
-those copies; text preserves its host-relative path. Small source files keep the same syntax colors and layout, and
+those copies; text preserves its host-relative path. Markdown and CSV/TSV open in the shared Files preview by
+default, with a header control to switch to Source and use the editor's find bar. Both views show unsaved edits.
+Rendered Markdown uses the document's folder for file links and can load linked host images on request. Partial
+or oversized Markdown falls back to Source, while large CSV/TSV previews keep only the complete records within
+their preview limits. Small source files keep the same syntax colors and layout, and
 what the local panel edits is editable: a whole text file of at most 2 MiB that decodes, named by a path relative to
 the task's folder. The remote panel offers no client Finder or local-app actions for a host path. Copies are removed
 when the host window closes, as in §18; the panel's open file and reading place stay with the window, in memory, per
@@ -2177,20 +2294,39 @@ the result and its reason, never the path, the file's name, its contents or its 
 
 A client offers Save as the local panel does. Against a host without `workspaceFileWrites` (an older Yardlet), Save
 says to update Yardlet on the host and sends nothing; with it but without the permission, the panel says to allow
-Write files for this device in the host's Settings › Remote › Paired devices. Either way the edit stays until it is
+full access for this device in the host's Settings › Remote › Paired devices. Either way the edit stays until it is
 saved or discarded.
 
 ### 15.28 Per-device permissions
 
 The host's saved device entry may carry `permissions: {"terminal": false, "fileWrites": false,
-"settings": false, "mailCalendar": false}`. An absent object or absent member means false. Existing pairings retain their keys,
-identity and history; pairing a new device does not grant any of these permissions. Old clients need no changes.
+"settings": false, "mailCalendar": false, "fullAccess": true}`. An absent object or absent member means false. Existing pairings retain their keys,
+identity and history; a new registration starts with none of these permissions. Old clients need no changes.
+
+Settings shows each device at one of two levels. Full access (`fullAccess: true`) grants every permission in this
+section, including any added later; the host also writes each named flag as true, so an older host reading the file
+grants the same four. Basic grants none of them. Turning one permission off under the device's folded "Restrict
+features…" clears `fullAccess` and keeps the others on, which Settings shows as neither level. A saved entry from
+before this field, even with all four flags true, is not read as Full access. Changing the level runs through the
+same intents, save, fence and recovery record as one permission does: Basic denies all of them at once, and Full
+access takes effect only after its save succeeds and only for the permissions whose intent it still holds.
+A single-permission edit made while Full access is saving takes that permission over and drops `fullAccess` from
+the intent before the commit, so the device keeps the four permissions it was given and nothing added later; the
+write rechecks `fullAccess` with the four flags before committing. The audit records `permission.fullAccess`, or one
+entry per permission when only some of them were granted this way. Turning Remote off forgets which device the
+last QR code paired.
+
+A device registered from this Mac's own pairing QR code is offered Full access in the "paired" confirmation that
+replaces the code, under the device's name; it gets it only when the person there confirms with Done, and leaving
+the confirmation or choosing Basic keeps Basic. The host keeps which device that code paired only in memory, and a
+new code clears it. A registration through an account or a link request (§12.1) starts at Basic. The
+confirmation and Settings ask for nothing beyond being at the Mac.
 
 Only the person at this Mac can change them, in Settings › Remote › Paired devices. There is no remote request
 for editing device permissions or managing another device. Every request declares its required permission centrally;
 new kinds must explicitly extend that declaration. The server actor owns the live permission map and checks it
 without a suspension or disk lookup. Neither a handshake snapshot nor the persistence store authorizes requests.
-Granting one permission does not grant the others.
+Granting one permission does not grant the others; only Full access grants several at once.
 
 A denial or fresh-registration reset changes that map and cancels resource permits in the same actor turn. A single
 writer saves the latest complete intended permission map, coalescing changes made while an earlier save waits.
@@ -2223,7 +2359,8 @@ responds with `internal` and closes affected connections transiently; the retain
 regaining denied permissions. A removal being saved returns `unavailable` to other connections.
 
 Audits contain the device ID, operation and outcome, never a device name, credential, command, file contents or
-settings value. Permission changes use `permission.terminal` (or `.fileWrites` or `.settings`) and `allowed`,
+settings value. Permission changes use `permission.terminal` (or `.fileWrites`, `.settings`, `.mailCalendar` or
+`.fullAccess`) and `allowed`,
 `notAllowed` or `failed`; registration resets use `permissionReset`, recovery retries `permissionRecovery`, and
 removal `revoke`. Repeated `watchTab` entries are coalesced for sixty seconds per device, task and result. Permission
 refusals are coalesced per device, request type and result, independent of the unvalidated task ID. A permission
@@ -2422,7 +2559,7 @@ is capped at 500 characters, custom answers at 8,000 and the offered plan at 200
 `implementPlan`, `answer`, `answerWhileWorking`, `retry`, and `resumeAfterReset`. Question answers carry
 `text` (at most 32,000 characters), the same provider-native reply the local question form submits.
 The host rereads the named turn and validates that the action remains available. Question replies must
-use the provider-native answer envelope and reference only current question IDs; the host rebuilds
+use the provider-native answer envelope, answer at least one question and reference only current question IDs (a client whose person skips every question sends no command and closes its card); the host rebuilds
 the reply with its own question titles. A working-turn answer requires that same turn to remain active.
 The client captures the shown turn ID in the button's handler, so a stale button cannot target a newer turn. Plan implementation
 uses the plan on the host, ignoring client text. Retry uses the host's retry path. Resume targets the
@@ -2515,6 +2652,8 @@ device, task or project ID and result, never a title or account value. These act
 - `taskAction.resume`: `kind: "resume"`, the title menu's Resume or Retry for a detached idle task.
 - `taskAccounts`, with `taskId`, reads the host account choices as `taskAccounts: [RemoteAccount]`, using the type from §15.17. `taskAction.chooseAccount`
   names an available account ID in `value`; it applies Choose account, without sending a continuation prompt.
+  The remote Mac window's session rail reads these rows for its **Settings › Account** menu. The optional
+  `organization` distinguishes logins with the same address. A pending move offers `cancelAccountMove` (§15.31).
   A running task moves when its turn ends, as on the host. Optional `refresh: true` rereads all listed accounts,
   including the current account, as the local refresh button does. The current and unavailable accounts, detail
   and usage windows draw with the local account row. Optional `state` is `signedIn`, `signedOut`, `actionRequired`,
@@ -2774,8 +2913,11 @@ leaves those sections out of a remote host's Settings. Phones may ignore the fla
   - `accounts`: `[RemoteAccount]`, reusing §15.17 / §15.32's `RemoteAccount` shape with optional
     fields for the Account Center row (`harness`, `connectionName`, `providerId`, `organization`,
     `plan`, `credentialOwner`, `readingStatus`, `checking`, `automaticAssignment`, `defaultSelected`,
-    and optional `detail`/`evidence` on each `RemoteAccount.Usage` window). Account home paths,
-    tokens, credentials and environment values never travel.
+    and optional `detail`/`evidence` on each `RemoteAccount.Usage` window). A row whose login names
+    no account now (signed out, expired, needing attention or not yet checked) also carries
+    `lastAccount` and `lastAccountOrganization`, the address and organization it last signed in to,
+    when the host remembers them. Account home paths, tokens, credentials and environment values
+    never travel.
   - `harnesses`: `[RemoteHarnessRuntime]`, one per built-in harness, with `harness`, `installed`,
     `label` (executable name, install source and version, never a filesystem path), optional
     `versionNote` and `versionVerified`, optional `checkingDefault`, and `choices` (`id` `"automatic"`
@@ -2840,6 +2982,8 @@ even from the same paired device, cannot read or answer it.
 - `answer` carries `reply` with `stepID` and either `value` (the listener URL or callback URL) or
   `accepted` (the browser/confirmation result). The host requires a loopback HTTP redirect at
   `127.0.0.1`, the requested fixed port when present, `/callback`, and the matching OAuth state.
+  On iOS the sign-in browser stays inside the app so the loopback listener remains active. The listener
+  accepts exactly one `state` parameter matching the operation.
   PKCE, discovery, dynamic registration, token exchange and credential storage run on the host.
   The client stops its listener when setup ends; it never persists the operation's credentials.
 - Setup supports network MCP presets, custom HTTP servers, access tokens, registered OAuth clients,
@@ -2858,7 +3002,8 @@ capability. The shared connector list still contains only the normal display pro
 
 ### 15.38 The host's mail and calendar
 
-The optional snapshot flags `hostCalendar: true` and `hostMail: true` advertise the requests and event below, with
+The optional snapshot flags `hostCalendar: true` and `hostMail: true` advertise the requests and event below
+(`hostMail` only from a host that opens mail connections: a Mac, not yet a Windows or Linux one), with
 which a remote desktop window shows the host's own calendar and mailbox: the accounts they hold there
 (docs/CALENDAR.md, "Accounts"; docs/MAILBOX.md, "Accounts"), read through the host's own transports, while each is on.
 Phones and older clients may ignore the flags and the event.
@@ -2936,6 +3081,7 @@ device's push key, associated data the UTF-8 bytes of `yardlet-push/1`, over the
 - While a paired desktop says it is in use (`presence`, §18), attention pushes wait: the Mac keeps the latest change
   of each task and sends those, in the order they came, once no desktop is in use (it says so, or its connection
   ends). A request answered on the desktop meanwhile then withdraws rather than rings. Link requests are not held.
+- A handoff whose tab shows a code field (§15.18) carries `codeField` in its `attention` push, never a code.
 - A waiting link request (§15.11) is pushed too, urgent:
   `{"event": "linkRequest", "requestId", "name", "platform", "code", "expiresAt", "macName", "sentAt"}`.
 - `data.k` is the push key id, so a phone paired with several Macs knows which key opens it. `collapse` is
@@ -3005,6 +3151,11 @@ link from §12 (copied on the host, pasted or opened as a `yardlet-remote` link;
 chooses Connect), and each paired host opens in a window of its own. The host lists it among its devices with the
 `platform` `macos` it sends in message 1, and removes it as it removes a phone.
 
+Once a computer is paired, the main window's sidebar also lists it below this Mac's tasks, from the same snapshot,
+and its tasks open in the main window's tabs and split panes with the same task view the host's window draws; the
+host sees the same requests either way (docs/ARCHITECTURE.md, "Several computers in one sidebar"). Paired computers
+connect on their own at launch and after sleep unless the person turns that off for one.
+
 - **In its own words:** it draws a line's `words` as the Mac does, its verb muted (§6.4), and a choice's `text` in its
   own language when its catalog has the key (§15.19), so two Macs set to different languages each read the card in
   their own.
@@ -3018,8 +3169,8 @@ chooses Connect), and each paired host opens in a window of its own. The host li
   terminal (⌘J), Find in the conversation), File › Search Tasks and Commands (⌘K) opens the local palette with the
   host's tasks and the commands this window carries out through the host (what acts on this Mac alone, such as
   importing conversations or Show in Finder, is left out), and it has the local
-  window's tabs (New Tab, Close Tab, Reopen Closed Tab, the next and previous tab, a row's Open in New Tab, ⌃1–⌃9 for the
-  pinned rows). Its home lists the host's projects with what their tasks need, as the local home does, and a task's
+  window's tabs (New Tab, Close Tab, Close Tabs to the Right, Reopen Closed Tab, the next and previous tab, a row's Open in
+  New Tab, ⌃1–⌃9 for the pinned rows, each tab's own Back and Forward; tabs are not pinned here). Its home lists the host's projects with what their tasks need, as the local home does, and a task's
   session rail is the local rail: where the task runs (its project and harness; the folder stays the host's), its
   settings (§15.23), chosen there through the host, and its outputs (§15.22). The home also reads the host's
   cached answer lines, latest-turn times and completed status (§15.34). A task lays out as the local task does,
@@ -3060,8 +3211,10 @@ chooses Connect), and each paired host opens in a window of its own. The host li
   `tabCopy`, ⌘C and ⌘X, and Edit › Copy and Cut, copy the page's selection onto
   it, and what the page copies after the panel's click or key lands there too; secure keyboard entry is on while the
   page's password field has the keyboard). The
-  page lays out at the panel's size (`viewport`, never as a phone), and follows the panel once it rests 200 ms at a new
-  size; from a host advertising `tabFramesInFlight` the window asks for two frames in flight. From a host advertising `tabLists`, the window follows the list of the
+  page lays out at the panel's size (`viewport`, never as a phone in Auto Fit), and follows the panel at once after a
+  quiet spell (the side panel opening or the sidebar toggling) and otherwise once it rests 200 ms at a new size; the
+  toolbar's Page Size menu chooses Auto Fit, Mobile or Desktop as the phone's More menu does, with the same frame
+  handling, edge fill, crossfade and pill; from a host advertising `tabFramesInFlight` the window asks for two frames in flight. From a host advertising `tabLists`, the window follows the list of the
   task it shows (`listOnly`) whenever its panel shows none of the task's tabs, so the host's tabs are the panel's tabs
   from the start, as the local task's engine tabs are its panel's: the title bar's side-panel button and ⌘4 reopen
   them as they reopen the local task's tabs, the host's front tab first. A file page the task's conversation names
@@ -3100,8 +3253,12 @@ chooses Connect), and each paired host opens in a window of its own. The host li
   host named last (kept across networks, at most 8), all at once, and the relay 0.7 s later. While on the relay it
   tries the direct addresses again every minute and as soon as Bonjour finds the host; an address found while it
   waits to connect again starts the next attempt at once. It pings every 25 s, takes a connection that heard
-  nothing for 60 s for gone, and connects again with backoff from 1 s to 30 s. After every new connection it reads
-  the snapshot and its open conversations again.
+  nothing for 60 s for gone, and connects again after 5 s, 15 s, 30 s, 1 min and 3 min, then every 5 min; a
+  refused snapshot is asked again after 1 s to 30 s. After every new connection it reads the snapshot and its open
+  conversations again. A host can be set not to connect on its own: opening it or Try Again makes one attempt, and
+  it is not retried after that. The engine can also connect each other paired host in the background and pause those
+  attempts, Bonjour's included, while the computer sleeps, checking once on waking (docs/ARCHITECTURE.md, "Several
+  computers in one sidebar"); no window uses this yet.
 - **Order:** responses and events are applied in the order they arrive, so a subscription's page comes before the
   changes to it (§5.3). It keeps at most 6 conversations subscribed, letting go of the one shown longest ago.
 - **What stays on the client:** `~/.yardlet/remote/hosts.json` (each host's name, static key, direct addresses,
@@ -3115,8 +3272,9 @@ chooses Connect), and each paired host opens in a window of its own. The host li
   moment after changes stop (at least every 10 s while they go on) and when the window closes, a conversation only
   when it changed. The same folder keeps the Files panel of each task with unsaved edits (`files.json`: each edit,
   the text and digest it began from, the file open and where it was read; written a moment after typing stops, when
-  the window closes and when Yardlet quits, and removed with the last edit, §15.27). Nothing listens and nothing runs
-  while no host window is open. Removing a host sends `forgetDevice` (§15.6) when the host can be reached and deletes
+  the window closes and when Yardlet quits, and removed with the last edit, §15.27). The saved list also records when
+  it last changed, and the engine reads it, without live state such as pending requests or running marks, to list a
+  host that is not connected. Nothing listens and nothing runs while no host window is open. Removing a host sends `forgetDevice` (§15.6) when the host can be reached and deletes
   all three; a cache folder whose host is no longer saved is removed when Yardlet starts.
 - **Notifications, Dock badge and menu bar:** while a host's window is open and connected, its tasks that need the person
   count in this Mac's Dock badge alongside this Mac's own tasks and appear in this Mac's menu bar item under Running

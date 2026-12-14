@@ -1,20 +1,7 @@
 import Foundation
 
-/// A harness activity's file change (`HarnessActivityDiff`) as the Codex file change card lists it
-/// (plan M12b, B11), and a shared transcript's latest turn as the review panel's Last turn (D8).
-///
-/// A provider's diff comes in one of three forms:
-/// - hunks with their places in the file (`unified`: Claude Code's applied edit, a Pi patch), read
-///   as Codex reads a `FileUpdateChange`, line numbers included;
-/// - the text replaced and its replacement (`oldText`, `newText`: Claude Code's Edit call, an ACP
-///   file's old and new contents), diffed line by line as an approval card diffs a requested edit
-///   (`PermissionRequestPreviewProjection`); those lines have no numbers;
-/// - only new contents (`newText`: Claude Code's Write, a new ACP file), every line added.
 enum ConversationFileChangeProjection {
-    // MARK: - Card rows
 
-    /// The card's row for one activity's change. `workspaceURL` is nil for a shared transcript,
-    /// which does not know the task's folder; the card places the row in it (`placed(in:)`).
     static func row(
         for diff: HarnessActivityDiff,
         phase: ConversationItemPhase,
@@ -37,9 +24,13 @@ enum ConversationFileChangeProjection {
         let kind: CodexFileChangeCardProjection.Kind
         let counts: CodexFileChangeCardProjection.LineCounts?
         let availability: CodexFileChangeCardProjection.PreviewAvailability
-        let size = (diff.oldText?.utf8.count ?? 0) + (diff.newText?.utf8.count ?? 0)
+        let size = textSize(of: diff)
         let withinLimit = size <= CodexFileChangeCardProjection.fileByteLimit
         switch (diff.oldText, diff.newText) {
+        case _ where diff.edits != nil:
+            kind = .update
+            availability = withinLimit ? .available : .tooLarge
+            counts = withinLimit ? editLineCounts(diff.replacements) : nil
         case let (old?, new?):
             kind = .update
             availability = withinLimit ? .available : .tooLarge
@@ -82,13 +73,15 @@ enum ConversationFileChangeProjection {
         )
     }
 
-    /// Computes the preview lines for a deferred non-hunk file change on demand (when a card expands
-    /// or a remote client asks for its `itemDetail`).
     static func preview(for diff: HarnessActivityDiff) -> CodexFileChangeCardProjection.Preview {
-        let size = (diff.oldText?.utf8.count ?? 0) + (diff.newText?.utf8.count ?? 0)
-        guard size <= CodexFileChangeCardProjection.fileByteLimit else { return .empty }
+        guard textSize(of: diff) <= CodexFileChangeCardProjection.fileByteLimit else { return .empty }
         let lines: PermissionRequestPreviewProjection.Diff?
         switch (diff.oldText, diff.newText) {
+        case _ where diff.edits != nil:
+            lines = PermissionRequestPreviewProjection.diff(edits: diff.replacements.map { edit in
+                PermissionEditPreview(oldText: whole(edit.oldText ?? ""), newText: whole(edit.newText ?? ""),
+                                      replacesAll: false)
+            })
         case let (old?, new?):
             lines = PermissionRequestPreviewProjection.diff(
                 edits: [PermissionEditPreview(oldText: whole(old), newText: whole(new), replacesAll: false)]
@@ -108,8 +101,22 @@ enum ConversationFileChangeProjection {
         )
     }
 
-    /// Fast `+n −m` line counts for an un-hunked text replacement without allocating preview lines
-    /// or diffing unchanged prefix/suffix regions.
+    private static func textSize(of diff: HarnessActivityDiff) -> Int {
+        diff.replacements.reduce(0) { $0 + ($1.oldText?.utf8.count ?? 0) + ($1.newText?.utf8.count ?? 0) }
+    }
+
+    private static func editLineCounts(_ edits: [HarnessActivityDiff.Edit]) -> CodexFileChangeCardProjection.LineCounts? {
+        var additions = 0
+        var deletions = 0
+        for edit in edits {
+            guard let counts = updateLineCounts(old: edit.oldText ?? "", new: edit.newText ?? "") else { continue }
+            additions += counts.additions
+            deletions += counts.deletions
+        }
+        return additions == 0 && deletions == 0 ? nil
+            : CodexFileChangeCardProjection.LineCounts(additions: additions, deletions: deletions)
+    }
+
     private static func updateLineCounts(old: String, new: String) -> CodexFileChangeCardProjection.LineCounts? {
         guard old != new else { return nil }
         let (oldMiddle, newMiddle) = trimmedChangedMiddle(old: old, new: new)
@@ -148,8 +155,6 @@ enum ConversationFileChangeProjection {
         return CodexFileChangeCardProjection.LineCounts(additions: additions, deletions: deletions)
     }
 
-    /// Strips matching leading and trailing whole lines in raw UTF-8 bytes so large whole-file
-    /// replacements only allocate Strings for the changed middle section.
     private static func trimmedChangedMiddle(old: String, new: String) -> (String, String) {
         let oldBytes = Array(old.utf8)
         let newBytes = Array(new.utf8)
@@ -180,7 +185,6 @@ enum ConversationFileChangeProjection {
             newEnd -= 1
             let byte = oldBytes[oldEnd]
             if byte == 0x0A {
-                // Byte right after this LF begins a matching trailing line (unless the preceding byte differs).
                 oldSuffixLineEnd = oldEnd + 1
                 newSuffixLineEnd = newEnd + 1
             } else if byte == 0x0D {
@@ -192,8 +196,6 @@ enum ConversationFileChangeProjection {
                 }
             }
         }
-        // Only treat the suffix start as a safe whole-line boundary when the byte immediately before
-        // it is also a line break (or start of buffer), avoiding mid-line splits on shared suffixes.
         let safeOldEnd = max(prefixLineStart, oldSuffixLineEnd)
         let safeNewEnd = max(prefixLineStart, newSuffixLineEnd)
         let oldMid = String(decoding: oldBytes[prefixLineStart..<safeOldEnd], as: UTF8.self)
@@ -201,10 +203,6 @@ enum ConversationFileChangeProjection {
         return (oldMid, newMid)
     }
 
-    // MARK: - Last turn
-
-    /// Whether the transcript holds a file change a call reported, which is when the review panel
-    /// offers Last turn for a harness other than Codex (D8).
     static func carriesFileChanges(_ entries: [TranscriptEntry]) -> Bool {
         entries.contains { entry in
             if case let .activity(activity, _) = entry.content { return activity.diff != nil }
@@ -212,38 +210,35 @@ enum ConversationFileChangeProjection {
         }
     }
 
-    /// The latest turn's applied file changes as one unified diff, in the order they were made, or
-    /// nil before the first request. The latest turn starts at the latest message the person sent
-    /// (a Claude bash command runs no turn of the model's). A Claude Code edit counts once its
-    /// result names the hunks it applied, or when it wrote a whole file; the text an Edit call
-    /// replaced alone does not say where in the file it was.
     static func lastTurnDiff(
         entries: [TranscriptEntry],
         harness: HarnessKind,
         isRunning: Bool,
         workspaceURL: URL
     ) -> CodexLastTurnDiff? {
-        // The turn starts at the request that opened it: a message read into the running turn
-        // belongs to that turn (D13), as a Codex turn keeps a steered message.
         guard let start = entries.lastIndex(where: { entry in
             guard case let .user(text, _) = entry.content, entry.joinsRunningTurn != true else { return false }
             return harness != .claudeCode || ClaudeBashMessage.parse(text) == nil
         }) else { return nil }
-        let text = entries[start...].compactMap { entry -> String? in
-            guard case let .activity(activity, .completed) = entry.content, activity.subtask == nil,
-                  let diff = activity.diff else { return nil }
-            if harness == .claudeCode, hunkChange(for: diff) == nil, diff.oldText != nil { return nil }
-            return unifiedDiff(for: diff, workspaceURL: workspaceURL)
+        let text = entries[start...].flatMap { entry -> [String] in
+            guard case let .activity(activity, .completed) = entry.content, activity.subtask == nil else { return [] }
+            return activity.diffs.compactMap { diff in
+                if harness == .claudeCode, hunkChange(for: diff) == nil, diff.oldText != nil { return nil }
+                return unifiedDiff(for: diff, workspaceURL: workspaceURL)
+            }
         }.joined()
         return CodexLastTurnDiff(turnID: entries[start].id.uuidString, text: text, isRunning: isRunning)
     }
 
-    /// One change as a git-style unified diff, with `diff --git` headers, for the review panel.
-    /// Old and new contents without hunks are diffed into hunks numbered from the top of the file.
     static func unifiedDiff(for diff: HarnessActivityDiff, workspaceURL: URL?) -> String? {
         let change: JSONValue
         if let hunks = hunkChange(for: diff) {
             change = hunks
+        } else if let edits = diff.edits {
+            let body = edits.flatMap { hunks(old: lines($0.oldText ?? ""), new: lines($0.newText ?? "")) }
+            guard !body.isEmpty else { return nil }
+            change = .object(["path": .string(diff.path), "kind": .object(["type": .string("update")]),
+                              "diff": .string(body.joined(separator: "\n") + "\n")])
         } else {
             switch (diff.oldText, diff.newText) {
             case let (old?, new?):
@@ -264,8 +259,6 @@ enum ConversationFileChangeProjection {
         return CodexFileChangeDiff.unifiedDiff(for: change, workspaceURL: workspaceURL)
     }
 
-    /// Hunks numbered from the first line, with three unchanged lines around each change, as
-    /// `diff -u` writes them.
     static func hunks(old: [String], new: [String], context: Int = 3) -> [String] {
         var removed: Set<Int> = []
         var inserted: Set<Int> = []
@@ -275,7 +268,6 @@ enum ConversationFileChangeProjection {
             case let .insert(offset, _, _): inserted.insert(offset)
             }
         }
-        // Each line with the old and new lines read before it.
         var script: [(marker: Character, old: Int, new: Int, text: String)] = []
         var oldIndex = 0
         var newIndex = 0
@@ -317,9 +309,6 @@ enum ConversationFileChangeProjection {
         return result
     }
 
-    // MARK: - Parts
-
-    /// A diff that carries hunks, as the change Codex reads: its body from the first hunk on.
     private static func hunkChange(for diff: HarnessActivityDiff) -> JSONValue? {
         guard let unified = diff.unified, !unified.isEmpty else { return nil }
         let body: Substring
@@ -346,15 +335,12 @@ enum ConversationFileChangeProjection {
         }
     }
 
-    /// Lines as an editor numbers them: a final newline ends the last line.
     private static func lines(_ text: String) -> [String] {
         PermissionRequestPreviewProjection.lines(text)
     }
 }
 
 extension CodexFileChangeCardProjection.Row {
-    /// The row read against the task's folder: its path shown relative to the folder when it lies
-    /// inside, and the file it opens. A shared transcript projects its rows without the folder.
     func placed(in workspaceURL: URL?) -> Self {
         let target = change["kind"]?["move_path"]?.stringValue ?? id
         let displayPath = CodexFileChangeDiff.displayPath(target, workspaceURL: workspaceURL)

@@ -1,10 +1,6 @@
 import Foundation
 import YardletAgentTools
 
-/// Values the vault filled into pages lately, kept in memory for 30 minutes so that no tool result
-/// carries one back to the model (design §5.3, the way CI logs mask their secrets), in the spellings a
-/// page or a result most often turns them into. Short values are left alone: they would blank out
-/// ordinary text.
 struct VaultScrubList {
     private var entries: [(value: [UInt8], until: Date)] = []
     static let keep: TimeInterval = 30 * 60
@@ -20,10 +16,6 @@ struct VaultScrubList {
         }
     }
 
-    /// The value as written, escaped in JSON (a script's result), and as base64 (plain, unpadded and
-    /// URL-safe) and hex. Each is also found percent-encoded, in either case, once or twice (an address
-    /// inside another's query), and with `+` for a space (a form's fields in an address). A page can
-    /// still make a spelling this misses; these keep the usual ones from passing for something else.
     static func spellings(of value: String) -> [String] {
         let bytes = Data(value.utf8)
         let base64 = bytes.base64EncodedString()
@@ -58,7 +50,6 @@ struct VaultScrubList {
         return changed ? String(decoding: scrubbed, as: UTF8.self) : text
     }
 
-    /// Whether the text carries a value in any of its spellings: an address or title not to keep.
     func carries(_ text: String, now: Date = Date()) -> Bool {
         let live = entries.filter { $0.until >= now }.map(\.value)
         guard !live.isEmpty else { return false }
@@ -66,8 +57,6 @@ struct VaultScrubList {
         return bytes.indices.contains { index in live.contains { Self.end(of: $0, in: bytes, at: index) != nil } }
     }
 
-    /// Where `spelling` ends when it starts at `start` in `text`, each byte as itself, as `%XX` or `%25XX`,
-    /// and a space also as `+` or `%2B`.
     static func end(of spelling: [UInt8], in text: [UInt8], at start: Int) -> Int? {
         func hex(_ at: Int) -> UInt8? {
             guard at + 1 < text.count, let high = Self.hexDigit(text[at]), let low = Self.hexDigit(text[at + 1]) else { return nil }
@@ -97,29 +86,21 @@ struct VaultScrubList {
     }
 }
 
-/// A password or a code the vault filled into a page: the document (the main frame's `loaderId`) and where the
-/// tab's event log stood (a main-frame navigation after it ends the fill). A fill into a frame (design §6.2) names it,
-/// for a snapshot to leave out its filled fields too; the tab's document holds it all the same.
 struct BrowserAgentVaultFill: Equatable {
     var loaderID: String
     var eventMark: Int
     var frame: VaultFrame.Place? = nil
 }
 
-/// A frame of the tab as the browser reports it (`VaultPageScripts.frames`).
 struct VaultFrame: Equatable {
-    /// Where a frame answers: its id and the session that answers for it (nil for the tab's own).
     struct Place: Equatable, Hashable {
         var id: String
         var session: String?
     }
 
     var id: String
-    /// The frame that holds it; nil for the tab's main frame.
     var parentID: String?
-    /// The document it shows.
     var loaderID: String
-    /// Its origin as the browser reports it; empty for an opaque one (a sandboxed frame, a `data:` document).
     var origin: String
     var url: String
     var session: String?
@@ -127,71 +108,47 @@ struct VaultFrame: Equatable {
     var place: Place { Place(id: id, session: session) }
 }
 
-/// A document the vault may fill (design §6.2): the tab's main frame's, or a frame's whose origin and those around it
-/// are pages of the item's sites.
 struct VaultFillFrame: Equatable {
     var frame: VaultFrame
-    /// The origins of the frames around it, from the one that holds it to the main frame; empty for the main frame.
     var framedBy: [String]
-    /// The tab's document (the main frame's `loaderId`): the fill is recorded for it, and goes in only while it shows.
     var pageLoaderID: String
 
     var isMain: Bool { framedBy.isEmpty && frame.parentID == nil && frame.session == nil }
-    /// The frame a fill record names: nil for the main frame.
     var recordedPlace: VaultFrame.Place? { isMain ? nil : frame.place }
 }
 
-/// The vault's fills in one tab, the agent's and the person's (the key button, the code bar) alike, so that what an
-/// agent may observe there does not depend on who filled it (design §5.3). Each document a secret went into stays
-/// closed to the agent's scripts while it is shown, also when going back shows it again.
 @MainActor
 final class BrowserVaultFills {
     private(set) var fills: [BrowserAgentVaultFill] = []
-    /// The documents (main frame `loaderId`) a script of the agent's may reach (`showsScriptedDocument` while they were
-    /// shown): a fill there asks the person first (`VaultFillRequest.afterAgentScript`), also when going back shows one
-    /// again.
     private(set) var scriptedDocuments: Set<String> = []
-    /// Whether a script of the agent's may reach the document the tab shows now: it ran there, or in a tab linked to this
-    /// one (`BrowserTab.linkedTabs`) while it was shown, or the document came while a linked tab showed such a document.
-    /// A live script reaches the linked windows of its origin and can leave code in them, which stays when its own tab
-    /// moves on or closes; a new document while no linked tab shows one ends it.
     private(set) var showsScriptedDocument = false
 
-    /// A script of the agent's may reach the document shown now, `loaderID` when known.
     func noteScript(in loaderID: String?) {
         showsScriptedDocument = true
         noteScriptedDocument(loaderID)
     }
 
-    /// Keeps `loaderID` as a document a script of the agent's may reach, for when it shows again.
     func noteScriptedDocument(_ loaderID: String?) {
         guard let loaderID, !loaderID.isEmpty else { return }
         scriptedDocuments.insert(loaderID)
         if scriptedDocuments.count > 200 { scriptedDocuments.removeFirst() }
     }
 
-    /// The tab started another document, which a script of the agent's may reach only from a linked tab
-    /// (`BrowserTab.noteDocumentStarted`).
     func documentStarted(reachedFromLinkedTab: Bool) {
         showsScriptedDocument = reachedFromLinkedTab
     }
 
     var documents: Set<String> { Set(fills.map(\.loaderID)) }
 
-    /// Records a fill before its values go in: the page can act on them (a dialog, a navigation, a submission)
-    /// before the call that fills it answers.
     func record(_ fill: BrowserAgentVaultFill) {
         fills.append(fill)
         if fills.count > 50 { fills.removeFirst() }
     }
 
-    /// Takes back a recorded fill that put nothing in.
     func withdraw(_ fill: BrowserAgentVaultFill) {
         if let index = fills.lastIndex(of: fill) { fills.remove(at: index) }
     }
 
-    /// Whether the tab shows a filled document now: the one filled last, until the main frame opens another by a
-    /// navigation or a reload, or one filled earlier that going back brought again.
     func holdShownDocument(
         in log: [(method: String, params: JSONValue)],
         startMark: Int = 0,
@@ -211,7 +168,6 @@ final class BrowserVaultFills {
         return true
     }
 
-    /// Whether the document the log starts in, which no navigation in it names, was filled.
     func holdsFirstDocument(
         of log: [(method: String, params: JSONValue)],
         startMark: Int = 0,
@@ -231,7 +187,6 @@ final class BrowserVaultFills {
 }
 
 extension Notification.Name {
-    /// The vault filled a value into a page for an agent; `userInfo[VaultFillNotice.tabKey]` is its tab.
     static let vaultFilled = Notification.Name("YardletVaultFilled")
 }
 
@@ -239,41 +194,22 @@ enum VaultFillNotice {
     static let tabKey = "tab"
 }
 
-/// The person's side of the vault in a tab (design §8.3, §14): filling for them from the address field's
-/// key button and the code bar, noticing that they signed in, to offer saving it, and noticing a
-/// two-factor code field or setup QR code, to offer filling or saving the code.
 @MainActor
 enum VaultPageScripts {
-    /// The binding the watch calls with a JSON object of strings whose `kind` says what it saw:
-    /// - `signIn`, with `username` and `password`: the person submitted a sign-in. With `made` set instead of
-    ///   `password`, the form held a password the vault made, which Yardlet already has. `fields` and `secrets` hold the
-    ///   form's other fields as JSON, the plain ones and the masked ones a sign-in asks for beside its password.
-    /// - `typedSecret`: someone typed into a password field (trusted input), told once a document.
-    /// - `passwordFocus`, with `page`, and `isNew` set for a new-password field still empty; `passwordBlur`:
-    ///   a password field took or lost the focus.
-    /// - `signInFocus`, with `page` and `step` (`username` or `password`): an empty field of a sign-in form took the
-    ///   focus. A password step sends `username` too when the page names its account (a filled username field, hidden
-    ///   ones included, or an account chip), so the host can offer that account's item. The host offers to fill a saved item at the field (design §6.1); Yardlet fills nothing without the
-    ///   person's click on the bar.
-    /// - `madeCleared`: the person emptied the fields that held a password the vault made (Chrome then drops it).
-    /// - `codeField`, with `page`: a one-time code field showed.
-    /// - `qr`, with `page`: a graphic the size and shape of a QR code showed; Yardlet reads the screen.
-    /// - `setup`, with `page` and `text`: a link to set up a code (`otpauth://`).
     static let offerBinding = "__yardletVaultOffer"
 
-    /// `isCodeField(e)`: whether an input takes a one-time code (design §5.2 step 3), for fills.
-    /// `looksLikeCodeField(e)`: the stricter test for offering one, which a short numeric field alone passes only when
-    /// it says nothing else, and a field with a weaker name only when the page asks for a code around it (§14.3).
     static let codeFieldTests = #"""
         const codeTypes = ['text', 'tel', 'number', ''];
         const codePattern = (...parts) => new RegExp(parts.map(p => p.source).join('|'), 'u');
         // What the field says it is: its name, id, placeholder, title and accessible name or labels, in words
         // (camelCase and separators split, lowercased), with a space at each end for whole-word tests.
-        const codeFieldWords = e => ' ' + [e.name, e.id, e.placeholder, e.title, e.getAttribute('aria-label')]
+        const fieldText = e => [e.name, e.id, e.placeholder, e.title, e.getAttribute('aria-label')]
           .concat((e.getAttribute('aria-labelledby') || '').split(/\s+/).map(id => id && document.getElementById(id)))
           .concat(Array.from(e.labels || []))
-          .map(p => (p instanceof Element ? p.textContent : p) || '').join(' ')
-          .replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ') + ' ';
+          .map(p => (p instanceof Element ? p.textContent : p) || '').join(' ');
+        const normalizedFieldWords = text => ' ' + text.replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2')
+          .toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ') + ' ';
+        const codeFieldWords = e => normalizedFieldWords(fieldText(e));
         // Names of a one-time code, as Chrome's password manager (`kOneTimePwdRe`) and Bitwarden (`TotpFieldNames`)
         // read them, and in other languages.
         const codeNames = codePattern(
@@ -314,6 +250,10 @@ enum VaultPageScripts {
           /2단계|인증|본인\s?확인|認証|2段階|ワンタイム|验证|驗證|認證/,
           /verificaci|verificação|vérification|bestätig|verifizier|verifica|подтвержд/);
         const codeNouns = /code|digit|코드|번호|자리|コード|番号|桁|码|碼|código|codice|код/u;
+        const codePrompt = text => {
+          const words = text.toLowerCase();
+          return codeAsking.test(words) && codeNouns.test(words.replace(/비밀번호|密码|密碼/g, ''));
+        };
         const codeAutocomplete = e => (e.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/);
         // A field in a form that takes a card: its security code is not a one-time code.
         const codeInCardForm = e => Array.from((e.form || e.closest('form') || document).querySelectorAll('input'))
@@ -329,8 +269,7 @@ enum VaultPageScripts {
               .filter(f => f !== e && !(e.maxLength === 1 && f.maxLength === 1));
             if (others.some(f => { const r = f.getBoundingClientRect(); return r.width > 0 && r.height > 0; })) return false;
             if ((area.textContent || '').length > 4000) return false;
-            const text = (area.innerText || '').toLowerCase();
-            if (codeAsking.test(text) && codeNouns.test(text)) return true;
+            if (codePrompt(area.innerText || '')) return true;
           }
           return false;
         };
@@ -348,11 +287,12 @@ enum VaultPageScripts {
           return { named, hinted: codeHints.test(words),
                    numeric: e.inputMode === 'numeric' || e.type === 'tel' || e.type === 'number' };
         };
-        const isCodeField = e => {
+        const takesCode = (e, asked) => {
           const s = codeSignals(e);
           return !!s && (s.sure || ((s.named || s.hinted || (e.maxLength > 0 && e.maxLength <= 10) || e.inputMode === 'numeric'
-            || codeAsked(e)) && !codeInCardForm(e)));
+            || asked(e)) && !codeInCardForm(e)));
         };
+        const isCodeField = e => takesCode(e, codeAsked);
         const looksLikeCodeField = e => {
           const s = codeSignals(e);
           return !!s && !e.disabled && !e.readOnly && (s.sure || ((s.named || (e.maxLength > 0 && e.maxLength <= 8 && s.numeric)
@@ -360,11 +300,6 @@ enum VaultPageScripts {
         };
         """#
 
-    /// `walletKind(e)`: what an address or card form's field takes (design §18), by the HTML `autocomplete` names: the
-    /// field's own token (past `section-*`, `shipping`, `billing` and the like; `off` is not read, as Chrome does not),
-    /// else its name, id, labels and placeholder in English or Korean; null for any other field. `walletFields(scope)`:
-    /// the shown fields of the scope (a form, else the page) that take one, each with its kind; `isCardForm` and
-    /// `isAddressForm` tell a card form (a card number field) and an address form (a street and two more address fields).
     static let walletFieldTests = #"""
         const walletKindNames = ['cc-name', 'cc-number', 'cc-exp', 'cc-exp-month', 'cc-exp-year', 'cc-csc', 'name',
           'given-name', 'family-name', 'organization', 'street-address', 'address-line1', 'address-line2', 'address-line3',
@@ -412,33 +347,88 @@ enum VaultPageScripts {
         const walletScope = e => (e && (e.form || e.closest('form'))) || null;
         """#
 
-    /// `isPasswordField(e)`: a password field, or a text field that has been one, as Chrome's password manager reads a
-    /// password the page shows with its own "Show password" (Blink's `HasBeenPasswordField`); the watch notes such
-    /// fields in `wasPassword()` as their type changes. `passwordFieldsIn(scope)`: the scope's password fields.
-    /// `autocompleteOf(e)`, `isCurrentPassword(e)` and `newPasswordFields(e)`: the fields a new password goes
-    /// into when `e` is one of them (design §15). The form's fields marked `new-password`; else, past the
-    /// current password (marked so, or named so in its name, id, placeholder or label), the form's other one
-    /// or two (a change's new password and its confirmation); else both of a form's two (a sign-up's password
-    /// and confirmation) or the last two of three; else a lone field named new. A sign-in's field has none, and nor do
-    /// password fields with a field to type in between them (`standApart`): those are one sign-in's several secrets,
-    /// such as an organization's ID and password in masked fields before the person's own ID and password.
-    /// `madePasswords()` holds the fields that took a password the vault made, until the person types in one.
-    static let newPasswordTests = """
+    static let passwordFieldTests = codeFieldTests + "\n" + walletFieldTests + "\n" + #"""
+        const signInInputs = target => {
+          const form = (target instanceof HTMLInputElement && target.form) || target.closest('form');
+          const scope = target.closest('form, dialog, [role=dialog]') || form || target.getRootNode();
+          return Array.from(scope.querySelectorAll('input')).filter(e => e.form === form);
+        };
         const wasPassword = () => window.__yardletWasPassword || (window.__yardletWasPassword = new WeakSet());
-        const isPasswordField = e => e instanceof HTMLInputElement
-          && (e.type === 'password' || (wasPassword().has(e) && ['text', 'email', 'tel', ''].includes(e.type)));
+        const passwordWord = /\b(pass\s?(word|code)|passwd|pwd)\b|비밀번호|패스워드|암호|パスワード|密码|密碼/i;
+        const passwordLabel = new RegExp('^\\s*(?:' + passwordWord.source + ')\\s*(?:[:：]|$)', 'im');
+        const identityWord = /\b(?:user\s?name|e[- ]?mail|(?:user|login|member|account)(?:\s?id)?|otp|code)\b|아이디|회원번호|이메일|계정|사용자명|인증\s?코드|用户名|用戶名|邮箱|メール|ユーザー名/i;
+        const join = '\\s*(?:\\b(?:and|or)\\b|[,&/]|또는|혹은|및|와|과|이나|거나|或|和|または|と)\\s*(?:your\\s+)?';
+        const pair = (a, b) => '(?:' + a.source + ')' + join + '(?:' + b.source + ')';
+        const joinedFields = new RegExp(pair(identityWord, passwordWord) + '|' + pair(passwordWord, identityWord), 'i');
+        const passwordPrompt = line => passwordWord.test(line) && !joinedFields.test(line)
+          && !/forgot|reset|recover|잊으|재설정|찾기|忘记|忘記|忘れ/i.test(line)
+          && (passwordLabel.test(line) || /\b((re[- ]?)?enter|type|confirm|provide)\b|입력|入力|輸入|输入/i.test(line));
+        function* promptParts(node, preserveLines = false) {
+          if (node.nodeType === Node.TEXT_NODE) {
+            yield preserveLines ? node.data : node.data.replace(/\s+/g, ' ');
+            return;
+          }
+          if (!(node instanceof Element) || node.matches('script, style, [hidden], [aria-hidden="true" i]')) return;
+          const style = getComputedStyle(node);
+          if (style.display === 'none' || style.visibility !== 'visible' || style.opacity === '0'
+              || style.contentVisibility === 'hidden') return;
+          if (node.matches('a, [role=link]')) { yield '\uFFFC'; return; }
+          if (node.matches('br')) { yield '\n'; return; }
+          const block = !style.display.startsWith('inline') && style.display !== 'contents';
+          if (block) yield '\n';
+          const keepLines = /^(pre|break-spaces)/.test(style.whiteSpace);
+          for (const child of node.childNodes) yield* promptParts(child, keepLines);
+          if (block) yield '\n';
+        }
+        const singleFieldPrompt = (e, matches) => {
+          for (let area = e.parentElement; area && area !== document.documentElement; area = area.parentElement) {
+            if (area === document.body && area !== e.parentElement) break;
+            const fields = Array.from(area.querySelectorAll(codeOtherFields)).filter(walletShown);
+            if (fields.length !== 1 || fields[0] !== e) break;
+            let text = '';
+            for (const part of promptParts(area)) {
+              if (text.length + part.length > 4000) return false;
+              text += part;
+            }
+            if (text.split(/[\n\r.!?。！？]+/).some(matches)) return true;
+            if (area.matches('dialog, [role=dialog]') || (area.matches('form') && !area.closest('dialog, [role=dialog]'))) break;
+          }
+          return false;
+        };
+        const passwordToken = t => t === 'current-password' || t === 'new-password';
+        const passwordPurpose = e => {
+          const raw = fieldText(e), words = normalizedFieldWords(raw);
+          const tokens = codeAutocomplete(e), namedPassword = passwordWord.test(words);
+          const fieldNames = namedPassword ? words.replace(/\b(user|login|account)\b|계정(?!명)/g, ' ') : words;
+          if (joinedFields.test(raw) || joinedFields.test(words) || otherFieldNames.test(fieldNames)
+              || otherCodeNames.test(words) || codeCardNames.test(words)
+              || codeNames.test(words.replace(/\bpasscode\b/g, ''))
+              || /\b(code|pin|token|filter|lookup|comment|bio|message|(user|account|member|login)\s?id)\b|사용자명|회원번호|계정명|필터|코드|コード|用户名|用戶名|ユーザー名/.test(words)
+              || tokens.some(t => t === 'one-time-code' || (!passwordToken(t) && otherAutocomplete.test(t)))
+              || walletKind(e) || e.closest('[role=search], [role=searchbox]') || ['search', 'numeric', 'decimal'].includes(e.inputMode)) return false;
+          return namedPassword || tokens.some(passwordToken) || (e.type === 'text' && singleFieldPrompt(e, passwordPrompt));
+        };
+        const asksForPassword = e => e instanceof HTMLInputElement && ['text', 'email', 'tel', 'url'].includes(e.type)
+          && (codeAutocomplete(e).some(passwordToken) || passwordPurpose(e));
+        const isPasswordField = e => e instanceof HTMLInputElement && (e.type === 'password'
+          || (window.__yardletWasPassword?.has(e) && ['text', 'email', 'tel', ''].includes(e.type))
+          || (e.type === 'text' && ['disc', 'circle', 'square'].includes(getComputedStyle(e).webkitTextSecurity)
+              && passwordPurpose(e) && !takesCode(e, f => singleFieldPrompt(f, codePrompt))));
+        """#
+
+    static let newPasswordTests = passwordFieldTests + "\n" + """
         const passwordFieldsIn = scope => Array.from((scope || document).querySelectorAll('input')).filter(isPasswordField);
         const autocompleteOf = e => (e.getAttribute('autocomplete') || '').toLowerCase().split(/\\s+/);
         const fieldWords = e => [e.name, e.id, e.placeholder, e.getAttribute('aria-label')]
           .concat(Array.from(e.labels || []).map(l => l.textContent)).join(' ');
         const isCurrentPassword = e => autocompleteOf(e).includes('current-password')
           || (!autocompleteOf(e).includes('new-password') && /current|old|existing|기존|현재/i.test(fieldWords(e)));
-        const passwordFieldsWith = e => passwordFieldsIn(e.form || e.closest('form') || document)
+        const passwordFieldsWith = e => signInInputs(e).filter(isPasswordField)
           .filter(f => f === e || (!f.disabled && !f.readOnly && f.getBoundingClientRect().width > 0));
         // Whether a field to type in (shown or holding a value) stands between the first and the last of the password fields.
         const standApart = passwords => {
           if (passwords.length < 2) return false;
-          const inputs = Array.from((passwords[0].form || passwords[0].closest('form') || document).querySelectorAll('input'));
+          const inputs = signInInputs(passwords[0]);
           const first = inputs.indexOf(passwords[0]), last = inputs.indexOf(passwords[passwords.length - 1]);
           return inputs.slice(first + 1, Math.max(first + 1, last)).some(f => !isPasswordField(f) && !f.disabled && !f.readOnly
             && ['text', 'email', 'tel', 'number', ''].includes(f.type) && (f.value || f.getBoundingClientRect().width > 0));
@@ -459,23 +449,12 @@ enum VaultPageScripts {
         const madePasswords = () => window.__yardletMade || (window.__yardletMade = new WeakSet());
         """
 
-    /// Runs in the vault's isolated world of every document of a panel's tab. It listens for the person
-    /// submitting a form whose password field they typed into, or that holds a password the vault made
-    /// (not one the vault filled from an item), and tells Yardlet through the binding, once per submission; a click
-    /// on a button that says it cancels or closes is none, and a field the page shows as text stays a password field.
-    /// A page that sends a new password with its own script from a `[role=button]` counts once the password
-    /// leaves the page (`inPlace`). It tells when a password field takes or loses the focus, and whether it is an empty new-password
-    /// field, for the strong password suggestion. It also looks, at most twice a second while the
-    /// page changes, for a one-time code field (told once while it shows) and for a QR code's square on
-    /// screen (each element once, ten QR looks a document) and tells Yardlet; no value leaves the page
-    /// that way.
     static let watchScript = """
         (() => {
           if (window.__yardletVaultWatch) return;
           window.__yardletVaultWatch = true;
           const send = message => { if (typeof window.__yardletVaultOffer === 'function') window.__yardletVaultOffer(JSON.stringify(message)); };
           \(newPasswordTests)
-          \(walletFieldTests)
           const typed = new WeakSet(), typedText = new WeakSet();
           const textTypes = ['text', 'email', 'tel', ''];
           let toldTyped = false;
@@ -521,6 +500,7 @@ enum VaultPageScripts {
             const main = marked.length === 1 ? marked[0] : afterUser || passwords[passwords.length - 1];
             return { main, others: passwords.filter(f => f !== main) };
           };
+          \(usernameExtractionHelper)
           // What submitting the scope tells: the password field it is about, and the message.
           const reading = scope => {
             const fields = Array.from((scope || document).querySelectorAll('input'));
@@ -534,9 +514,7 @@ enum VaultPageScripts {
             // A change form's new password, not the current one typed above it.
             const pass = made || (secrets && secrets.main) || own.find(e => newPasswordFields(e).length) || own[0];
             if (!pass) return null;
-            // A field marked as the username, also one the page hides (a password step's), else the text before the password.
-            const user = fields.find(e => (textTypes.includes(e.type) || e.type === 'hidden') && autocompleteOf(e).includes('username') && e.value)
-              || fields.slice(0, fields.indexOf(pass)).reverse().find(e => textTypes.includes(e.type) && e.value && !isPasswordField(e));
+            const user = bestUsernameField(fields, fields.indexOf(pass));
             const message = made ? { kind: 'signIn', username: user ? user.value : '', made: '1' }
               : { kind: 'signIn', username: user ? user.value : '', password: pass.value };
             const others = otherFields(pass, user);
@@ -559,7 +537,7 @@ enum VaultPageScripts {
             }
             if (!region || region === document.documentElement || region === document.body) return [];
             return Array.from(region.querySelectorAll('input')).filter(e => e !== user && e.value && e.value !== (user && user.value)
-                && !isPasswordField(e)
+                && !isPasswordField(e) && !asksForPassword(e)
                 && (typedText.has(e) || shown(e))
                 && e.value.length <= 200 && (textTypes.includes(e.type) || e.type === 'number') && !isCodeField(e)
                 && !otherCodeNames.test(codeFieldWords(e)) && !codeCardNames.test(codeFieldWords(e))
@@ -572,6 +550,8 @@ enum VaultPageScripts {
             const inputs = Array.from((scope || document).querySelectorAll('input'));
             if (inputs.some(e => isPasswordField(e) && shown(e))) return null;
             const named = inputs.filter(e => e.value && typedText.has(e) && shown(e) && textTypes.includes(e.type) && !isCodeField(e)
+              && e.getAttribute('role') !== 'searchbox'
+              && !/\\b(search|query|filter|find|lookup)\\b|검색|필터|찾기/i.test(codeFieldWords(e))
               && (e.type === 'email' || autocompleteOf(e).some(t => t === 'username' || t === 'email')
                 || /user|e-?mail|login|account|아이디|이메일|계정/i.test(fieldWords(e))));
             return named.length === 1 ? named[0].value : null;
@@ -685,7 +665,7 @@ enum VaultPageScripts {
               for (const scope of [field.form || field.closest('form'), document]) {
                 if (!scope) continue;
                 for (const f of scope.querySelectorAll('input')) {
-                  if (f === field || isPasswordField(f) || wasPassword().has(f) || !named(f)) continue;
+                  if (f === field || isPasswordField(f) || window.__yardletWasPassword?.has(f) || !named(f)) continue;
                   const value = account(f.value);
                   if (value) return value;
                 }
@@ -698,7 +678,7 @@ enum VaultPageScripts {
               return '';
             };
             if (e.target instanceof HTMLInputElement && !e.target.value && strictVisible(e.target)
-                && !isCodeField(e.target) && !looksLikeCodeField(e.target)
+                && (isPasswordField(e.target) || (!isCodeField(e.target) && !looksLikeCodeField(e.target)))
                 && e.target.type !== 'search' && e.target.getAttribute('role') !== 'searchbox') {
               if (isPasswordField(e.target)) {
                 // A new-password field goes to the strong-password bar (`passwordFocus`, `isNew`), not the sign-in bar.
@@ -730,7 +710,6 @@ enum VaultPageScripts {
             if (isPasswordField(e.target)) send({ kind: 'passwordBlur', page: location.href });
           }, true);
 
-          \(codeFieldTests)
           const onScreen = r => r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth;
           const toldFields = new WeakSet(), seenGraphics = new WeakSet(), seenLinks = new Set();
           let codeField = null, qrLooks = 0, pending = 0;
@@ -771,17 +750,35 @@ enum VaultPageScripts {
         })();
         """
 
-    /// The field the person's fill goes to: the focused field, else the page's first visible password field, else its
-    /// first visible username or email field (Apple's `#account_name_text_field` and the like, which a multi-step
-    /// sign-in's first page shows while hiding the password field for its next step), else its first one-time code
-    /// field. For the code bar (`codeOnly`), the focused code field, else the first code field. A field hidden by
-    /// `display: none`, `visibility: hidden`, `opacity: 0` on itself or on an ancestor (via `checkVisibility`), zero
-    /// size, `disabled` or `readonly` is not picked, so a page's placeholder for the next step does not stand in for
-    /// the one the person sees.
+    static let shownField = """
+        const shownField = e => {
+          if (!(e instanceof Element) || !e.isConnected || e.disabled || e.readOnly) return false;
+          const r = e.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) return false;
+          if (typeof e.checkVisibility === 'function'
+              && !e.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
+          const s = getComputedStyle(e);
+          return s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0';
+        };
+        """
+
+    static let showsCodeField = "(() => { \(codeFieldTests) \(shownField) return Array.from(document.querySelectorAll('input'))"
+        + ".some(e => shownField(e) && looksLikeCodeField(e)); })()"
+
+    static let remoteCodeTarget = """
+        (() => {
+          \(codeFieldTests)
+          \(shownField)
+          const focused = document.activeElement;
+          if (shownField(focused) && looksLikeCodeField(focused)) return focused;
+          return Array.from(document.querySelectorAll('input')).find(e => shownField(e) && looksLikeCodeField(e)) || null;
+        })()
+        """
+
     static func personTarget(codeOnly: Bool) -> String {
         """
         (() => {
-          \(codeFieldTests)
+          \(passwordFieldTests)
           \(usernameFieldTests)
           const visible = e => {
             if (!(e instanceof Element) || e.disabled || e.readOnly) return false;
@@ -802,18 +799,63 @@ enum VaultPageScripts {
             return isCodeField(focused) ? focused : inputs.find(looksLikeCodeField) || inputs.find(isCodeField) || null;
           }
           if (focused instanceof HTMLInputElement && visible(focused)) return focused;
-          return inputs.find(e => e.type === 'password')
+          return inputs.find(isPasswordField)
             || inputs.find(e => signInTextTypes.includes(e.type) && looksLikeUsername(e))
             || inputs.find(looksLikeCodeField) || null;
         })()
         """
     }
 
-    /// Helpers that tell a sign-in's username or email field from its id, name, placeholder, title, `<label>` text,
-    /// `aria-label` and `aria-labelledby` targets, and `autocomplete`. `personTarget`, `personFieldKind` and the
-    /// fill function share them so every side picks the same field; a change in one of the tests cannot leave the
-    /// others looking at a different field. The word pattern uses `e\s?mail` because `fieldWords` folds every non-letter,
-    /// non-digit character (including the hyphen in "e-mail") to a space, so `e-?mail` would never match.
+    static let usernameExtractionHelper = #"""
+        const bestUsernameField = (fields, beforeIndex) => {
+          const tt = ['text', 'email', 'tel', ''];
+          const explicit = fields.find(e => (tt.includes(e.type) || e.type === 'hidden')
+            && autocompleteOf(e).includes('username') && e.value);
+          if (explicit) return explicit;
+          if (beforeIndex < 0) return null;
+          const uw = typeof codeFieldWords === 'function' ? codeFieldWords
+            : (e => ' ' + [e.name, e.id, e.placeholder, e.getAttribute('aria-label')]
+               .concat(Array.from(e.labels || []).map(l => l.textContent)).join(' ')
+               .replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ') + ' ');
+          const nonAccountAC = /^(one-time-code|cc-|given-name|family-name|additional-name|nickname|organization|postal-code|street-address|address-|country|country-name|bday|sex|new-password|current-password|transaction-)/;
+          const nameAC = /^(name|tel(-.+)?)$/;
+          const searchWords = /\b(search|query|filter|find|lookup)\b|검색|필터|찾기/i;
+          const usernameP = /user|e\s?mail|login|account|아이디|이메일|계정/i;
+          const nonAccountWallet = /^(cc-|street-address|address-|postal-code|country|organization|given-name|family-name|additional-name|nickname)/;
+          const candidates = fields.slice(0, beforeIndex).reverse().filter(e => {
+            if (!tt.includes(e.type) || !e.value || isPasswordField(e) || asksForPassword(e)) return false;
+            const r = e.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) return false;
+            if (typeof e.checkVisibility === 'function') {
+              if (!e.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
+            } else {
+              const s = getComputedStyle(e);
+              if (s.visibility === 'hidden' || s.display === 'none' || s.opacity === '0') return false;
+            }
+            const ac = autocompleteOf(e);
+            if (ac.some(t => nonAccountAC.test(t))) return false;
+            if (ac.some(t => nameAC.test(t)) && !usernameP.test(uw(e))) return false;
+            if (typeof isCodeField === 'function' && isCodeField(e)) return false;
+            const w = uw(e);
+            if (typeof otherCodeNames !== 'undefined' && otherCodeNames.test(w)) return false;
+            if (e.type === 'search' || e.getAttribute('role') === 'searchbox' || searchWords.test(w)) return false;
+            if (typeof walletKind === 'function') {
+              const wk = walletKind(e);
+              if (wk && wk !== 'email') {
+                if (nonAccountWallet.test(wk)) return false;
+                if (/^(name|tel(-.+)?)$/.test(wk) && !usernameP.test(uw(e))) return false;
+              }
+            }
+            return true;
+          });
+          if (!candidates.length) return null;
+          const emailF = candidates.find(e => e.type === 'email' || autocompleteOf(e).some(t => t === 'email'));
+          if (emailF) return emailF;
+          const named = candidates.find(e => usernameP.test(uw(e)));
+          return named || candidates[0];
+        };
+    """#
+
     static let usernameFieldTests = #"""
         const signInTextTypes = ['text', 'email', 'tel', 'url', ''];
         const autocompleteOf = e => (e.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/);
@@ -835,19 +877,16 @@ enum VaultPageScripts {
         );
         """#
 
-    /// What the person's fill from the key button would put into the page (design §16), by its target field
-    /// (`personTarget`): `code` for a field that looks like a one-time code field, `signIn` for a password field, a
-    /// username or email field, or another field of a form with a password field; nothing for a page with no field or
-    /// a field that says neither, where the list offers every item. The field may be in a frame the page's items with
-    /// `sites` could fill (`fillFrames`).
     static func personFieldKind(_ cdp: any BrowserAgentCDP, sites: [String]? = nil, timeout: Duration) async -> VaultPickerKind? {
         let kind = """
             function() {
-              \(codeFieldTests)
+              \(passwordFieldTests)
               \(usernameFieldTests)
               const target = this;
               if (!(target instanceof HTMLInputElement)) return '';
+              if (isPasswordField(target)) return 'signIn';
               if (looksLikeCodeField(target)) return 'code';
+              if (asksForPassword(target)) return '';
               const autocomplete = autocompleteOf(target);
               const visible = e => {
                 if (!(e instanceof Element) || e.disabled || e.readOnly) return false;
@@ -859,14 +898,12 @@ enum VaultPageScripts {
                 const s = getComputedStyle(e);
                 return s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0';
               };
-              const scope = target.form || target.closest('form') || document;
               // A text/email field with a username-shaped name (Apple's `#account_name_text_field`) names a sign-in, even
               // when the page hides the password field for its next step. `looksLikeUsername` and `signInFieldWords`
               // share the helpers above, so this side sees the same field the person's fill does.
-              const signIn = target.type === 'password' || (window.__yardletWasPassword || new WeakSet()).has(target)
-                || target.type === 'email' || autocomplete.some(t => ['username', 'email', 'current-password'].includes(t))
+              const signIn = target.type === 'email' || autocomplete.some(t => ['username', 'email', 'current-password'].includes(t))
                 || (signInTextTypes.includes(target.type) && looksLikeUsername(target))
-                || (!isCodeField(target) && Array.from(scope.querySelectorAll('input[type=password]')).some(visible));
+                || (!isCodeField(target) && signInInputs(target).some(e => visible(e) && isPasswordField(e)));
               return signIn ? 'signIn' : '';
             }
             """
@@ -882,64 +919,51 @@ enum VaultPageScripts {
         }
     }
 
-    /// The person's fill with the target field as `this`: the code into a code field when the item has
-    /// one, else the sign-in into the field's form.
     static let personFillFunction = """
         function(username, password, code, origin, fields, secrets) {
-          \(codeFieldTests)
-          const kind = typeof code === 'string' && (looksLikeCodeField(this) || (isCodeField(this) && typeof password !== 'string'))
+          \(passwordFieldTests)
+          const kind = typeof code === 'string' && !isPasswordField(this) && (looksLikeCodeField(this) || (isCodeField(this) && typeof password !== 'string'))
             ? 'one_time_code' : 'login';
           return (\(BrowserAgentTools.fillFunction)).call(this, kind, username, password, code, origin, fields, secrets);
         }
         """
 
-    /// The value the person typed in the page's username field, for "Add to Password Manager…": the field marked so,
-    /// else the text before the last password field (a sign-in may ask for an organization's secrets before the
-    /// person's own ID).
     static let typedUsername = """
         (() => {
-          const textTypes = ['text', 'email', 'tel', ''];
+          \(newPasswordTests)
+          \(usernameExtractionHelper)
           const fields = Array.from(document.querySelectorAll('input'));
-          const pass = fields.filter(e => e.type === 'password').pop();
-          const user = fields.find(e => textTypes.includes(e.type) && (e.autocomplete || '').includes('username') && e.value)
-            || (pass ? fields.slice(0, fields.indexOf(pass)).reverse().find(e => textTypes.includes(e.type) && e.value) : null);
+          const pass = fields.filter(e => isPasswordField(e)).pop();
+          if (!pass) return '';
+          const user = bestUsernameField(fields, fields.indexOf(pass));
           return user ? user.value : '';
         })()
         """
 
-    /// The field the person's strong password goes to: the focused password field, else the page's first
-    /// new-password field.
     static let newPasswordTarget = """
         (() => {
           \(newPasswordTests)
           const focused = document.activeElement;
-          if (focused instanceof HTMLInputElement && focused.type === 'password') return focused;
-          return Array.from(document.querySelectorAll('input[type=password]'))
+          if (isPasswordField(focused)) return focused;
+          return passwordFieldsIn(document)
             .find(e => newPasswordFields(e).length && e.getBoundingClientRect().width > 0) || null;
         })()
         """
 
-    /// With a password field as `this`: what a password made for it must meet (the site's `passwordrules`,
-    /// the field's `minlength` and `maxlength`) and the username in its form, which the saved item takes.
     static let newPasswordContext = """
         function() {
           \(newPasswordTests)
+          \(usernameExtractionHelper)
           const target = this;
-          if (!(target instanceof HTMLInputElement) || target.type !== 'password') return { isPassword: false };
-          const textTypes = ['text', 'email', 'tel', ''];
-          const inputs = Array.from((target.form || target.closest('form') || document).querySelectorAll('input'));
+          if (!isPasswordField(target)) return { isPassword: false };
+          const inputs = signInInputs(target);
           const first = newPasswordFields(target)[0] || target;
-          const user = inputs.find(e => textTypes.includes(e.type) && autocompleteOf(e).includes('username') && e.value)
-            || inputs.slice(0, inputs.indexOf(first)).reverse().find(e => textTypes.includes(e.type) && e.value);
+          const user = bestUsernameField(inputs, inputs.indexOf(first));
           return { isPassword: true, rules: target.getAttribute('passwordrules') || '', minLength: target.minLength,
                    maxLength: target.maxLength, username: user ? user.value.trim() : '' };
         }
         """
 
-    /// The person's field for a strong password, in the vault's world of its document: the field's object, bound to
-    /// that document, the document as the browser reports it, what the password must meet and the form's username; nil
-    /// when the page has no password field. The new item keeps the main frame's site, so with `suffixes` the field may
-    /// also be in a frame on that site (`fillFrames`).
     static func newPasswordField(_ cdp: any BrowserAgentCDP, suffixes: PublicSuffixList? = nil,
                                  timeout: Duration = .seconds(10)) async
         -> (objectID: String, frame: VaultFillFrame, context: JSONValue)? {
@@ -955,13 +979,8 @@ enum VaultPageScripts {
         return (field.objectID, field.frame, context["result"]?["value"] ?? .null)
     }
 
-    /// What a fill of a made password did: it went in; nothing went in for sure (the page moved on first, or the fill
-    /// found no password field); or the page gave no answer (the call timed out or its script broke off), so the
-    /// field may hold it.
     enum NewPasswordFill { case filled, nothing, unanswered }
 
-    /// Puts a password the vault made into the field and its confirmation, as `fillForPerson` puts a saved one: only
-    /// into the document of `frame`, recorded on the tab before it goes in, and taken back only when nothing went in.
     static func fillNewPassword(_ cdp: any BrowserAgentCDP, frame: VaultFillFrame, fills: BrowserVaultFills,
                                 into objectID: String, password: String, timeout: Duration = .seconds(10)) async -> NewPasswordFill {
         guard (try? await mainFrame(cdp, timeout: timeout))?.loaderID == frame.pageLoaderID else { return .nothing }
@@ -975,33 +994,24 @@ enum VaultPageScripts {
         ], session: frame.frame.session, timeout: timeout)
         let answer = filled?["result"]?["value"]
         guard answer?["kinds"] != nil else {
-            // The fill says why it put nothing in; with no answer the page may hold the value.
             guard answer?["error"] != nil else { return .unanswered }
             fills.withdraw(record)
             return .nothing
         }
         if let now = try? await mainFrame(cdp, timeout: timeout), now.loaderID != frame.pageLoaderID {
-            // The page went on to another document of its own as the fill went in; it may hold the value too.
             fills.record(BrowserAgentVaultFill(loaderID: now.loaderID, eventMark: record.eventMark))
         }
         return .filled
     }
 
-    /// What a fill put in that is secret (`fillFunction`'s kinds): a password, a sign-in's other secret, a code.
     static let secretKinds: Set<String> = ["password", "secret_field", "one_time_code"]
 
-    /// An item's other fields as the fill function takes them.
     static func json(_ fields: [VaultFormField]?) -> JSONValue {
         guard let fields, !fields.isEmpty else { return .null }
         return .array(fields.map { .object(["id": .string($0.id), "name": .string($0.name), "label": .string($0.label),
                                              "value": .string($0.value)]) })
     }
 
-    /// The person's fill of an address or a card (design §18), in the vault's world: into the empty fields of the form
-    /// of the focused field, else of the page, each by its kind (`values` by `autocomplete` name). A select takes the
-    /// option of that value or text; an expiry takes the length its field asks for. A card's fields and values are kept
-    /// in the vault's world as a password's are, for snapshots to leave out (`secretElements`). Nothing goes into a
-    /// document of another origin than the one the values were given for.
     static let walletFillFunction = """
         function(values, secret, origin) {
           \(walletFieldTests)
@@ -1057,8 +1067,6 @@ enum VaultPageScripts {
         }
         """
 
-    /// Fills an address or a card for the person into the document of `frame` (`walletFillFunction`): a card is recorded
-    /// on the tab before it goes in, as a password is, and taken back when nothing went in. The kinds filled, or nil.
     static func fillWallet(_ cdp: any BrowserAgentCDP, frame: (id: String, loaderID: String, origin: String),
                            fills: BrowserVaultFills, values: [String: String], secret: Bool,
                            timeout: Duration = .seconds(10)) async -> [String]? {
@@ -1074,12 +1082,10 @@ enum VaultPageScripts {
         ], timeout: timeout)
         let answer = filled?["result"]?["value"]
         let kinds = answer?["kinds"]?.arrayValue?.compactMap(\.stringValue)
-        // Taken back only when the fill said it put nothing in.
         if secret, answer?["error"] != nil || kinds?.isEmpty == true { fills.withdraw(record) }
         return kinds
     }
 
-    /// The tab's main frame: its ID, the document it shows and its origin, as the browser reports them.
     static func mainFrame(_ cdp: any BrowserAgentCDP, timeout: Duration) async throws
         -> (id: String, loaderID: String, origin: String) {
         let tree = try await cdp.send("Page.getFrameTree", [:], timeout: timeout)
@@ -1088,27 +1094,13 @@ enum VaultPageScripts {
         return (frame?["id"]?.stringValue ?? "", frame?["loaderId"]?.stringValue ?? "", origin)
     }
 
-    /// A frame's origin as the browser reports it, nil for an opaque one: a sandboxed frame or a `data:` document reads
-    /// `null`, `://` or nothing, which is no site's page.
     static func securityOrigin(of frame: JSONValue?) -> String? {
         frame?["securityOrigin"]?.stringValue.flatMap { VaultSite.origin(of: $0) == nil ? nil : $0 }
     }
 
-    /// The tab's frames as the browser reports them, the main frame first and the rest in the order of its tree: the
-    /// frames of the tab's own process, then those of each frame session (`frameSessions`) with the frames of its
-    /// process, or of `sessions` alone. A frame session's root frame (an out-of-process iframe, OOPIF) carries no
-    /// `parentId` in its own tree, so its parent is read from the session it attached from (`BrowserFrameSession.parent`):
-    /// first by looking up the OOPIF's id in the parent session's `Page.getFrameTree` (Chromium includes `RemoteFrame`
-    /// placeholders there for most cases), and, when the parent tree omits it (one architecture may leave remote
-    /// frames out of `childFrames`), by `DOM.getFrameOwner` + `DOM.getDocument` on the parent session to walk the DOM up
-    /// to the owning `document` node's `frameId`. If both fail the frame is left out, so a fill never crosses an unknown
-    /// link (fail-closed). A frame session that does not answer is left out with its frames. Throws when the tab's own
-    /// tree cannot be read.
     static func frames(_ cdp: any BrowserAgentCDP, sessions: [String]? = nil, timeout: Duration) async throws -> [VaultFrame] {
         let attached = cdp.frameSessions
         let remote = Set(attached.map(\.frameID))
-        // Duplicate session ids should not arise from the client, but a replay or a retry could; keep the latest so
-        // the lookup stays total and sidesteps the `uniqueKeysWithValues` precondition trap.
         let sessionsByID = Dictionary(attached.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         let order: [String?] = [nil] + (sessions ?? attached.map(\.id)).map(Optional.some)
         var trees: [String?: JSONValue] = [:]
@@ -1122,8 +1114,6 @@ enum VaultPageScripts {
                 continue
             }
         }
-        // Finds the OOPIF's parent frame id without talking to the browser first: walks the parent session's tree for a
-        // node whose `childFrames` holds the OOPIF's own frameId, and returns the containing frame's id.
         func parentFrameIDInTree(of frameID: String, parentSession: String?) -> String? {
             guard let tree = trees[parentSession], let root = tree["frameTree"] else { return nil }
             var pending: [JSONValue] = [root]
@@ -1137,14 +1127,6 @@ enum VaultPageScripts {
             }
             return nil
         }
-        // Fallback for Chromium builds whose `Page.getFrameTree` omits remote frames from `childFrames`: reads the
-        // iframe element that owns the OOPIF on the parent session (`DOM.getFrameOwner`), then walks the parent's DOM
-        // from `DOM.getDocument` down to that element and returns the enclosing document's frame id. No nesting level
-        // is skipped — an iframe in a deeper local frame resolves to that local frame, not to the main — and no
-        // "unknown nesting falls back to the containing document" step: when the engine omits a nested frame's id,
-        // the branch resolves to `nil` and the OOPIF is dropped (fail-closed), so a cross-site middle hop cannot be
-        // skipped over by mistake. `pierce: true` is what makes Chromium include `contentDocument` and `shadowRoots`
-        // in the returned tree.
         func parentFrameIDByDOM(of frameID: String, parentSession: String?) async -> String? {
             let wait = min(timeout, .seconds(5))
             guard let owner = try? await cdp.send("DOM.getFrameOwner", ["frameId": .string(frameID)],
@@ -1154,32 +1136,20 @@ enum VaultPageScripts {
                                                      ["depth": .integer(-1), "pierce": .bool(true)],
                                                      session: parentSession, timeout: wait),
                   let root = document["root"] else { return nil }
-            // Chromium's `DOM.Node` carries `frameId` on the owning `<iframe>` element (naming the subframe it hosts),
-            // not on the `#document` node, so `contentDoc["frameId"]` is usually absent; the iframe element's own
-            // `frameId` is the only reliable source. Passing `nil` down keeps a frame whose id cannot be read out of
-            // the fillable list, which is what makes this fail-closed.
             func search(_ node: JSONValue, docFrameID: String?) -> String? {
                 if node["backendNodeId"]?.integerValue == backendNodeID { return docFrameID }
                 for child in node["children"]?.arrayValue ?? [] {
                     if let found = search(child, docFrameID: docFrameID) { return found }
                 }
-                // Open shadow roots that `pierce: true` reveals: a node in a shadow tree belongs to the same frame as
-                // its host, so the same `docFrameID` carries down.
                 for root in node["shadowRoots"]?.arrayValue ?? [] {
                     if let found = search(root, docFrameID: docFrameID) { return found }
                 }
                 if let contentDoc = node["contentDocument"] {
-                    // The iframe element names its subframe's id; fall back to the document node's `frameId` for
-                    // engines that place it there instead, but NEVER to the containing document's id: a nested
-                    // frame whose id cannot be read stays `nil` so the OOPIF is dropped.
                     let nested = node["frameId"]?.stringValue ?? contentDoc["frameId"]?.stringValue
                     if let found = search(contentDoc, docFrameID: nested) { return found }
                 }
                 return nil
             }
-            // The root `#document` node has no `frameId` in Chromium's CDP output, so seed from the parent session's
-            // frameTree (`attached.parent`'s own root frame id); every nested frame reads its id from the owning
-            // iframe element along the way.
             let rootFrameID = trees[parentSession]?["frameTree"]?["frame"]?["id"]?.stringValue
                 ?? root["frameId"]?.stringValue
             return search(root, docFrameID: rootFrameID)
@@ -1192,19 +1162,13 @@ enum VaultPageScripts {
             while !pending.isEmpty {
                 let node = pending.removeFirst()
                 defer { isRoot = false }
-                // A frame from another site is read on its own session.
                 guard let frame = node["frame"], let id = frame["id"]?.stringValue, isRoot || !remote.contains(id) else { continue }
                 let main = session == nil && isRoot
-                // Only the main frame's origin falls back to its address: a frame's opaque origin stays one.
                 let origin = securityOrigin(of: frame) ?? (main ? frame["url"]?.stringValue.flatMap(VaultSite.origin(of:)) : nil) ?? ""
-                // An OOPIF session's own root has no `parentId` in its tree; its parent frame lives in the session it
-                // attached from. The main frame has no parent; a frame below the session's root carries its own `parentId`.
                 let parentID: String?
                 if main {
                     parentID = nil
                 } else if isRoot, let session, let attached = sessionsByID[session] {
-                    // Fail-closed: an OOPIF whose parent cannot be resolved stays out, so `fillFrames` (which reads the
-                    // chain by `parentID`) can never place a fill into it.
                     var resolved = parentFrameIDInTree(of: attached.frameID, parentSession: attached.parent)
                     if resolved == nil {
                         resolved = await parentFrameIDByDOM(of: attached.frameID, parentSession: attached.parent)
@@ -1221,14 +1185,11 @@ enum VaultPageScripts {
                                          session: session))
                 pending += node["childFrames"]?.arrayValue ?? []
             }
-            // Without the tab's own frame first, a frame below it would pass for the main frame.
             guard !frames.isEmpty else { throw BrowserAgentToolError("The browser did not describe the page.") }
         }
         return frames
     }
 
-    /// The sessions from the tab's own to `session`, each frame session after the one it was attached from: the
-    /// sessions that answer for the frames around a frame on `session`.
     static func sessions(to session: String?, in cdp: any BrowserAgentCDP) -> [String] {
         var chain: [String] = []
         var current = session
@@ -1239,9 +1200,6 @@ enum VaultPageScripts {
         return chain
     }
 
-    /// The origins of the frames around `frame`, from the one that holds it to the tab's main frame (`frames.first`):
-    /// empty for the main frame, nil when a frame on the way is not among `frames` or the way does not reach the main
-    /// frame.
     static func origins(around frame: VaultFrame, in frames: [VaultFrame]) -> [String]? {
         guard let main = frames.first else { return nil }
         var around: [String] = []
@@ -1255,13 +1213,10 @@ enum VaultPageScripts {
         return around
     }
 
-    /// The documents a fill of an item with `sites` may go into (design §6.2): the tab's main frame's, then each frame's
-    /// whose origin and those of the frames around it are pages of the sites. `sites` nil gives the main frame alone.
     static func fillFrames(_ cdp: any BrowserAgentCDP, sites: [String]?, timeout: Duration) async throws -> [VaultFillFrame] {
         fillFrames(of: try await frames(cdp, sessions: sites == nil ? [] : nil, timeout: timeout), sites: sites)
     }
 
-    /// `fillFrames` of the tab's `frames`.
     static func fillFrames(of all: [VaultFrame], sites: [String]?) -> [VaultFillFrame] {
         guard let main = all.first else { return [] }
         let framed = all.dropFirst().compactMap { frame -> VaultFillFrame? in
@@ -1272,14 +1227,6 @@ enum VaultPageScripts {
         return [VaultFillFrame(frame: main, framedBy: [], pageLoaderID: main.loaderID)] + framed
     }
 
-    /// The field a person's fill goes to, among `frames` (`fillFrames`): the main frame's `target` (an expression that
-    /// gives the field or null, such as `personTarget`), else that of the frame the page's keyboard focus is in, else
-    /// that of the first frame of the main frame's own origin with one, else that of the first trusted same-site
-    /// subframe with one. `frames` passes only subframes whose own origin and the origins around them are pages of
-    /// one saved item's sites (`fillFrames` enforces this), so once the person picks an item from the key button a
-    /// same-site subframe (such as Apple's `idmsa.apple.com` inside `account.apple.com`) may take the fill even without
-    /// the focus in it; a cross-site iframe never enters `frames` and so can never take a fill. The field's object is
-    /// bound to its frame's vault world.
     static func personField(_ cdp: any BrowserAgentCDP, in frames: [VaultFillFrame], target: String,
                             timeout: Duration) async -> (frame: VaultFillFrame, objectID: String)? {
         var sameOrigin: (frame: VaultFillFrame, objectID: String)?
@@ -1293,15 +1240,11 @@ enum VaultPageScripts {
             if frame.isMain { return (frame, objectID) }
             if await holdsFocus(frame.frame, in: frames.map(\.frame), cdp: cdp, timeout: timeout) { return (frame, objectID) }
             if sameOrigin == nil, frame.frame.origin == frames.first?.frame.origin { sameOrigin = (frame, objectID) }
-            // A subframe the item's sites may fill (`fillFrames`) is same-site end-to-end; the person already picked
-            // this site's item, so Yardlet fills its field without a click into the iframe first.
             if trustedSameSite == nil { trustedSameSite = (frame, objectID) }
         }
         return sameOrigin ?? trustedSameSite
     }
 
-    /// Whether the page's keyboard focus is in `frame`'s document: from the main frame down, each document's focused
-    /// element is the iframe that holds the next one, as the browser reports the iframe (`DOM.getFrameOwner`).
     static func holdsFocus(_ frame: VaultFrame, in frames: [VaultFrame], cdp: any BrowserAgentCDP,
                            timeout: Duration) async -> Bool {
         var child = frame
@@ -1322,8 +1265,6 @@ enum VaultPageScripts {
         return false
     }
 
-    /// Whether a frame the vault was to fill (`fillFrames`) still shows its document, of the same origin, among the same
-    /// frames around it; true for the main frame, whose document the caller checks.
     static func stillShows(_ frame: VaultFillFrame, on cdp: any BrowserAgentCDP, timeout: Duration) async -> Bool {
         guard !frame.isMain else { return true }
         guard let all = try? await frames(cdp, sessions: sessions(to: frame.frame.session, in: cdp), timeout: timeout),
@@ -1333,18 +1274,11 @@ enum VaultPageScripts {
             && origins(around: now, in: all) == frame.framedBy
     }
 
-    /// Whether the tab's main frame still shows `page`, the document a watch report named: a report the document sent
-    /// as the tab left it arrives after the move, and its bar would stay over the next page.
     static func shows(_ page: String, _ cdp: any BrowserAgentCDP, timeout: Duration = .seconds(10)) async -> Bool {
         let tree = try? await cdp.send("Page.getFrameTree", [:], timeout: timeout)
         return BrowserURLPolicy.sameAddress(tree?["frameTree"]?["frame"]?["url"]?.stringValue, page)
     }
 
-    /// The page a bar for a watch report from `page` stays with: `page` while the main frame shows it, or the main
-    /// frame's address while a frame shows it that one item's sites (each of `sites`) may fill (`fillFrames`); nil
-    /// once the tab shows neither. Every attached session is read, so a report from a frame in another process
-    /// (Apple's `idmsa.apple.com` on `account.apple.com`) still matches a frame of the tab, and the cross-site
-    /// refusal from `fillFrames` still refuses a frame on another site's chain.
     static func showing(_ page: String, _ cdp: any BrowserAgentCDP, sites: [[String]],
                         timeout: Duration = .seconds(10)) async -> String? {
         guard let all = try? await frames(cdp, timeout: timeout), let main = all.first else { return nil }
@@ -1355,7 +1289,6 @@ enum VaultPageScripts {
         return framed ? main.url : nil
     }
 
-    /// A context in the vault's isolated world of a frame: the tab's main frame, or one on `session`.
     static func vaultWorld(_ cdp: any BrowserAgentCDP, frame: String, session: String? = nil,
                            timeout: Duration) async throws -> Int64 {
         let world = try await cdp.send("Page.createIsolatedWorld", [
@@ -1365,31 +1298,18 @@ enum VaultPageScripts {
         return context
     }
 
-    /// Starts the watch in a panel's tab: in every new document and in the one shown now.
     static func installWatch(_ cdp: any BrowserAgentCDP, timeout: Duration = .seconds(10)) async {
-        // Ask the browser to attach every out-of-process iframe (and nested ones in turn) to this client: without
-        // this, `cdp.frameSessions` is empty when a human opens a page in the panel, and the OOPIF watch never runs.
         _ = try? await cdp.attachFrames()
         await installWatch(cdp, session: nil, timeout: timeout)
-        // Each out-of-process iframe answers on a session of its own: the watch has to run in its world too so that
-        // a focus or submit inside Apple's `idmsa.apple.com` reaches the panel. Cross-site OOPIFs still cannot raise
-        // a sign-in bar — `showing` and the panel's cross-site check enforce the same-site chain for every event
-        // the watch sends.
         for session in cdp.frameSessions {
             await installWatch(cdp, session: session.id, timeout: timeout)
         }
     }
 
-    /// Installs the watch in an OOPIF that attached after `installWatch` ran, so the panel keeps receiving
-    /// `signInFocus` / `passwordFocus` / `walletFocus` and sign-in submits from inside those frames. Called from the
-    /// panel's tab-level event observer (`BrowserHostPaneController.adoptVault`) when `Target.attachedToTarget` for
-    /// an `iframe` target arrives.
     static func installWatchForAttached(_ cdp: any BrowserAgentCDP, session: String, timeout: Duration = .seconds(10)) async {
         await installWatch(cdp, session: session, timeout: timeout)
     }
 
-    /// `installWatch` on one session (`nil` for the tab's own, otherwise an attached OOPIF session). Adds the binding,
-    /// registers the watch for every new document, and evaluates it against the document that is already shown.
     private static func installWatch(_ cdp: any BrowserAgentCDP, session: String?, timeout: Duration) async {
         _ = try? await cdp.send("Runtime.enable", [:], session: session, timeout: timeout)
         _ = try? await cdp.send("Page.enable", [:], session: session, timeout: timeout)
@@ -1399,7 +1319,6 @@ enum VaultPageScripts {
         _ = try? await cdp.send("Page.addScriptToEvaluateOnNewDocument", [
             "source": .string(watchScript), "worldName": .string(BrowserAgentTools.vaultWorldName)
         ], session: session, timeout: timeout)
-        // The tree on this session's own target: the main frame's for `nil`, the OOPIF's root frame for a session.
         guard let tree = try? await cdp.send("Page.getFrameTree", [:], session: session, timeout: timeout),
               let id = tree["frameTree"]?["frame"]?["id"]?.stringValue, !id.isEmpty,
               let context = try? await vaultWorld(cdp, frame: id, session: session, timeout: timeout) else { return }
@@ -1407,27 +1326,36 @@ enum VaultPageScripts {
                                 session: session, timeout: timeout)
     }
 
-    /// The person's fill from the key button (the focused field's form, the page's sign-in form, or its
-    /// code field) or from the code bar (`codeOnly`: the code alone, into the page's code field), into the document
-    /// the values were given for (`frame`, the tab's main frame): a page that moved on since takes nothing. With the
-    /// item's `sites`, a page with no such field there takes them in a frame those sites may fill (`fillFrames`). It is
-    /// recorded in the tab's `fills` before the values go in, as an agent's fill is, so the agent's tools treat the page
-    /// alike.
     @discardableResult
     static func fillForPerson(_ cdp: any BrowserAgentCDP, frame: (id: String, loaderID: String, origin: String),
                               sites: [String]? = nil, codeSites: [String]? = nil, fills: BrowserVaultFills,
                               username: String?, password: String?, code: String?, fields: [VaultFormField]? = nil,
                               secretFields: [VaultFormField]? = nil, codeOnly: Bool = false,
                               timeout: Duration = .seconds(10)) async -> Bool {
-        // A code from another item of the account goes into a frame only where that item's sites hold it too; the
-        // sign-in's own values go in where its item's do.
+        await filledKinds(cdp, frame: frame, sites: sites, codeSites: codeSites, fills: fills, username: username,
+                          password: password, code: code, fields: fields, secretFields: secretFields, codeOnly: codeOnly,
+                          timeout: timeout) != nil
+    }
+
+    static func fillCode(_ cdp: any BrowserAgentCDP, frame: (id: String, loaderID: String, origin: String),
+                         fills: BrowserVaultFills, code: String, timeout: Duration = .seconds(10)) async -> Bool {
+        await filledKinds(cdp, frame: frame, fills: fills, username: nil, password: nil, code: code, codeOnly: true,
+                          target: remoteCodeTarget, timeout: timeout)?.contains("one_time_code") == true
+    }
+
+    private static func filledKinds(_ cdp: any BrowserAgentCDP, frame: (id: String, loaderID: String, origin: String),
+                                    sites: [String]? = nil, codeSites: [String]? = nil, fills: BrowserVaultFills,
+                                    username: String?, password: String?, code: String?, fields: [VaultFormField]? = nil,
+                                    secretFields: [VaultFormField]? = nil, codeOnly: Bool, target: String? = nil,
+                                    timeout: Duration) async -> [String]? {
         func takesCode(_ frame: VaultFillFrame) -> Bool {
             frame.isMain || codeSites.map { VaultSite.matches($0, origins: [frame.frame.origin] + frame.framedBy) } ?? true
         }
-        guard let frames = try? await fillFrames(cdp, sites: sites, timeout: timeout).filter({ !codeOnly || takesCode($0) }),
-              frames.first?.pageLoaderID == frame.loaderID,
-              let field = await personField(cdp, in: frames, target: personTarget(codeOnly: codeOnly), timeout: timeout),
-              (try? await mainFrame(cdp, timeout: timeout))?.loaderID == frame.loaderID else { return false }
+        guard !frame.loaderID.isEmpty,
+              let frames = try? await fillFrames(cdp, sites: sites, timeout: timeout).filter({ !codeOnly || takesCode($0) }),
+              frames.first?.pageLoaderID == frame.loaderID, frames.first?.frame.origin == frame.origin,
+              let field = await personField(cdp, in: frames, target: target ?? personTarget(codeOnly: codeOnly), timeout: timeout),
+              (try? await mainFrame(cdp, timeout: timeout))?.loaderID == frame.loaderID else { return nil }
         let code = takesCode(field.frame) ? code : nil
         let values: [String?] = codeOnly ? [nil, nil, code] : [username, password, code]
         let secretFields = codeOnly ? nil : secretFields
@@ -1443,17 +1371,15 @@ enum VaultPageScripts {
             "returnByValue": .bool(true)
         ], session: field.frame.frame.session, timeout: timeout)
         let kinds = filled?["result"]?["value"]?["kinds"]?.arrayValue?.compactMap(\.stringValue)
-        guard secret else { return kinds != nil }
+        guard secret else { return kinds }
         if let kinds, !kinds.contains(where: VaultPageScripts.secretKinds.contains) {
             fills.withdraw(record)
         } else if let now = try? await mainFrame(cdp, timeout: timeout), now.loaderID != frame.loaderID {
-            // The page went on to another document of its own as the fill went in; it may hold the values too.
             fills.record(BrowserAgentVaultFill(loaderID: now.loaderID, eventMark: record.eventMark))
         }
-        return kinds != nil
+        return kinds
     }
 
-    /// How a two-factor setup key reads on a page: base32 in capitals or small letters, whole or in groups of four.
     static func spellings(ofSetupKey key: Data) -> [String] {
         let whole = Base32.encode(key)
         guard whole.count >= VaultScrubList.shortest else { return [] }
@@ -1463,11 +1389,6 @@ enum VaultPageScripts {
         return [whole, whole.lowercased(), grouped, grouped.lowercased()]
     }
 
-    /// The page shows secrets the vault keeps (a two-factor setup's key, which makes the codes for good): the agent's
-    /// tools treat its document as one the vault filled, and a snapshot leaves out what shows them. The caller keeps
-    /// them out of results (`VaultScrubList`).
-    /// Returns whether the document was marked: false when the page did not say which document it shows.
-    /// The secrets show in `place`'s document when given, a frame of the page's (design §6.2), else in the main frame's.
     @discardableResult
     static func noteSecretsShown(_ secrets: [String], on cdp: any BrowserAgentCDP, fills: BrowserVaultFills,
                                  in place: VaultFrame.Place? = nil, timeout: Duration = .seconds(10)) async -> Bool {
@@ -1485,23 +1406,16 @@ enum VaultPageScripts {
         return !frame.loaderID.isEmpty
     }
 
-    /// Whether the page shows a field for a one-time code, read in the vault's world.
     static func hasCodeField(_ cdp: any BrowserAgentCDP, timeout: Duration = .seconds(10)) async -> Bool {
         guard let frame = try? await mainFrame(cdp, timeout: timeout),
               let context = try? await vaultWorld(cdp, frame: frame.id, timeout: timeout),
               let found = try? await cdp.send("Runtime.evaluate", [
-                  "expression": .string("(() => { \(codeFieldTests) return Array.from(document.querySelectorAll('input'))"
-                      + ".some(e => looksLikeCodeField(e) && e.getBoundingClientRect().width > 0); })()"),
+                  "expression": .string(showsCodeField),
                   "contextId": .integer(context), "returnByValue": .bool(true)
               ], timeout: timeout) else { return false }
         return found["result"]?["value"]?.boolValue == true
     }
 
-    /// Whether the page may be where a sign-in happens: one of its frames holds a password field, also one the page
-    /// has since turned into a text field (`__yardletWasPassword`), or shows a field for a one-time code
-    /// (`looksLikeCodeField`), open shadow roots included. Each frame is read in its own vault world, a frame from
-    /// another site on its own session (`frameSessions`). A main frame that cannot be read may be; another frame that
-    /// cannot be read is left out.
     static func holdsSignInField(_ cdp: any BrowserAgentCDP, timeout: Duration = .seconds(10)) async -> Bool {
         let sessions = cdp.frameSessions
         let remote = Set(sessions.map(\.frameID))
@@ -1514,7 +1428,6 @@ enum VaultPageScripts {
                 if session == nil { return true }
                 continue
             }
-            // The session's frame and those below it in its process; a frame from another site has a session of its own.
             var frames = [topID]
             var pending = top["childFrames"]?.arrayValue ?? []
             while let child = pending.popLast() {
@@ -1541,19 +1454,14 @@ enum VaultPageScripts {
 
     private static let signInFieldScript = """
         (() => {
-          \(codeFieldTests)
-          const shownAsText = window.__yardletWasPassword;
-          const holds = root => Array.from(root.querySelectorAll('input')).some(e => e.type === 'password'
-              || (shownAsText && shownAsText.has(e)) || (looksLikeCodeField(e) && e.getBoundingClientRect().width > 0))
+          \(passwordFieldTests)
+          const holds = root => Array.from(root.querySelectorAll('input')).some(e => isPasswordField(e)
+              || (looksLikeCodeField(e) && e.getBoundingClientRect().width > 0))
             || Array.from(root.querySelectorAll('*')).some(e => e.shadowRoot && holds(e.shadowRoot));
           return holds(document);
         })()
         """
 
-    /// Whether the field with the keyboard may be a password field, read in the vault's world: the focused element,
-    /// through open shadow roots and frames of the page's own origin. One in a frame of another origin may be, and so may
-    /// any on a page that cannot be read. The host's word that a password field took the keyboard (`passwordField`) can
-    /// come after the key that moved the focus there.
     static func focusMayBePassword(_ cdp: any BrowserAgentCDP, timeout: Duration = .seconds(10)) async -> Bool {
         guard let frame = try? await mainFrame(cdp, timeout: timeout),
               let context = try? await vaultWorld(cdp, frame: frame.id, timeout: timeout),
@@ -1568,10 +1476,10 @@ enum VaultPageScripts {
         if (e && e.shadowRoot && e.shadowRoot.activeElement) { e = e.shadowRoot.activeElement; continue; } \
         if (e && (e.tagName === 'IFRAME' || e.tagName === 'FRAME')) { let d = null; try { d = e.contentDocument; } catch (_) {} \
         if (!d) return 'unknown'; e = d.activeElement; continue; } break; } \
-        return e && e.tagName === 'INPUT' && String(e.type).toLowerCase() === 'password' ? 'password' : 'other'; })()
+        return e && e.tagName === 'INPUT' && (e.type === 'password' || window.__yardletWasPassword?.has(e)
+          || ['disc', 'circle', 'square'].includes(getComputedStyle(e).webkitTextSecurity)) ? 'password' : 'other'; })()
         """
 
-    /// The value in the page's username field, read in the vault's world.
     static func typedUsername(_ cdp: any BrowserAgentCDP, timeout: Duration = .seconds(10)) async -> String {
         guard let frame = try? await mainFrame(cdp, timeout: timeout),
               let context = try? await vaultWorld(cdp, frame: frame.id, timeout: timeout),
@@ -1582,9 +1490,6 @@ enum VaultPageScripts {
     }
 }
 
-/// The secret of a two-factor setup address in text (`otpauth://totp/…?secret=…`, an export's
-/// `otpauth-migration://offline?data=…`, also percent-encoded inside another address, as QR code images are
-/// often made), which makes the account's codes for good. No result carries it, whoever's it is.
 enum VaultSetupText {
     private static let address = try! NSRegularExpression(pattern:
         "(otpauth(?:-migration)?(?::|%3A)(?://|%2F%2F)[^\\s\"'<>]*?(?:[?&]|%3F|%26)(?:secret|data)(?:=|%3D))"
@@ -1596,8 +1501,6 @@ enum VaultSetupText {
                                                 withTemplate: "$1[saved value]")
     }
 
-    /// Whether the text holds `otpauth` in any case, read in one pass over its UTF-8: every address the expression finds
-    /// does, as no letter outside ASCII folds to one of its letters. A text whose UTF-8 cannot be read in place holds it.
     private static func mentionsSetup(_ text: String) -> Bool {
         var text = text
         text.makeContiguousUTF8()
@@ -1612,8 +1515,6 @@ enum VaultSetupText {
 }
 
 extension AgentToolResult {
-    /// The result with each of its texts changed: its text content, and every string of its structured content, which
-    /// a harness shows the model in place of the text (`AgentToolFailure`).
     func mappingText(_ change: (String) -> String) -> AgentToolResult {
         func map(_ value: ToolJSON) -> ToolJSON {
             switch value {
@@ -1637,10 +1538,8 @@ extension AgentToolResult {
 }
 
 extension BrowserAgentTools {
-    /// The world Yardlet's vault code runs in: the page's own scripts cannot see or patch it.
     static let vaultWorldName = "yardlet-vault"
 
-    /// `browser_fill_credential` (design §5.2).
     func fillCredential(_ arguments: JSONValue, on page: BrowserAgentPage, sessionID: UUID?) async throws -> AgentToolResult {
         guard let vault, let sessionID else {
             throw BrowserAgentToolError("Yardlet's password manager is not available in this build.")
@@ -1656,14 +1555,9 @@ extension BrowserAgentTools {
             throw BrowserAgentToolError("browser_fill_credential needs the ref of a field in the sign-in form.")
         }
         let element = try element(ref, on: page)
-        // The document that holds the field: the main frame's, or a frame's whose origin and those around it may be an
-        // item's sites (docs/BROWSER_VAULT_DESIGN.md, "How filling works"). Whether one item's sites hold them all is
-        // `authorize`'s to say.
         let field = try await vaultField(ref, element, on: page)
         let frame = field.frame
         let objectID = field.objectID
-        // A sign-in Yardlet has something to fill for is the task's own: one an item's sites hold, with the pages around
-        // its frame.
         if kind == .newPassword || vault.items(for: frame.frame.origin).contains(where: {
             VaultSite.matches($0.sites, origins: [frame.frame.origin] + frame.framedBy)
         }) {
@@ -1679,14 +1573,12 @@ extension BrowserAgentTools {
         var request = VaultFillRequest(sessionID: sessionID, itemName: itemName, kind: kind, origin: frame.frame.origin)
         request.framedBy = frame.framedBy
         request.afterAgentScript = page.scriptMayReach(frame.pageLoaderID)
-        // A two-factor setup the page shows goes into the vault once the person saves it, and its first code is filled.
         var kept = ""
         if kind == .oneTimeCode, let setup = await setupShown(on: page, objectID: objectID, in: frame) {
             let item = try await askToKeep(setup, origin: frame.frame.origin, on: page, sessionID: sessionID)
             request.itemID = item.id
             kept = "The person saved the page's two-factor setup in “\(item.name)”. "
         }
-        // Read only when the site has several items to choose from.
         if request.itemID == nil, itemName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true,
            vault.items(for: frame.frame.origin).count > 1,
            let accounts = try? await callInVaultWorld(page, objectID, Self.pageAccountsFunction, session: session) {
@@ -1699,13 +1591,11 @@ extension BrowserAgentTools {
         case .success(let allowed): grant = allowed
         case .failure(let refusal): throw BrowserAgentToolError(refusal.message, refusal.failure)
         }
-        // The page may have moved on while the person was asked.
         guard (try? await mainFrame(of: page))?.loaderID == frame.pageLoaderID,
               await VaultPageScripts.stillShows(frame, on: page.cdp, timeout: commandTimeout) else {
             vault.record(grant, for: request, filled: [], failure: "The page navigated before the fill.")
             throw BrowserAgentToolError("The page navigated before Yardlet could fill it; nothing was filled.")
         }
-        // A secret goes only into a form that sends it to the item's own sites over https.
         let submission = try await callInVaultWorld(page, objectID, Self.submissionFunction, session: session)
         let targets = (submission["targets"]?.arrayValue ?? []).compactMap { target -> FormTarget? in
             guard let action = target["action"]?.stringValue, let method = target["method"]?.stringValue else { return nil }
@@ -1719,9 +1609,6 @@ extension BrowserAgentTools {
             vault.record(grant, for: request, filled: [], failure: message)
             throw BrowserAgentToolError(message)
         }
-        // Before the values go in: the page can open a dialog, navigate or submit as they do, and the call that fills
-        // may then fail without saying what went in; its address must not carry them either. A fill that put nothing in
-        // takes its record back.
         secretValues.forEach { vaultScrub.add($0) }
         let record = !secretValues.isEmpty
             ? BrowserAgentVaultFill(loaderID: frame.pageLoaderID, eventMark: page.cdp.eventLogMark, frame: frame.recordedPlace) : nil
@@ -1749,8 +1636,6 @@ extension BrowserAgentTools {
         vault.record(grant, for: request, filled: kinds)
         NotificationCenter.default.post(name: .vaultFilled, object: nil, userInfo: [VaultFillNotice.tabKey: page.tabID])
 
-        // A safe form is submitted unless the agent says not to, so the values stay on the page as briefly as they can;
-        // another is left unsent whatever the agent asked. A field in no form is submitted with Enter only when asked.
         let asked = arguments["submit"]?.boolValue
         var submitted = false
         let secret = kinds.contains(where: VaultPageScripts.secretKinds.contains)
@@ -1786,14 +1671,8 @@ extension BrowserAgentTools {
             + (submitted ? " and submitted it." : ".") + " The values are not shown to you." + chosen)
     }
 
-    /// A two-factor setup the page shows that the vault does not hold (design §20): an `otpauth://` link, else the QR
-    /// code a near-square graphic on screen draws, read from the tab's picture. Every key found is kept out of results
-    /// and makes the document one the vault filled, as the panel's watch does. Nil for a page that shows none, or an
-    /// export of several accounts.
     private func setupShown(on page: BrowserAgentPage, objectID: String, in frame: VaultFillFrame) async -> OneTimeCodeSetup? {
         guard let vault, vault.isAllowedBuild, vault.isEnabled else { return nil }
-        // A field in a frame (design §6.2) takes a setup only from its own document's links, and only where the pages
-        // around it are on its site: the tab's picture shows those pages too, whose QR code is not the frame's.
         if !frame.isMain {
             guard let site = VaultSite.suggestion(for: frame.frame.origin, suffixes: vault.suffixes),
                   VaultSite.matches([site], origins: frame.framedBy) else { return nil }
@@ -1815,8 +1694,6 @@ extension BrowserAgentTools {
         return new.count == 1 ? new[0] : nil
     }
 
-    /// Whether the page may show a two-factor setup, as the panel's watch looks for one: its `otpauth:` links, and
-    /// whether a graphic of a QR code's size and shape is on screen.
     static let setupLookFunction = """
         function() {
           const onScreen = r => r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth;
@@ -1830,9 +1707,6 @@ extension BrowserAgentTools {
         }
         """
 
-    /// Asks the person to keep a setup the agent's page shows (design §20): the task's panel opens on the tab with the
-    /// setup bar, and Yardlet tells them as for a handoff. Waits for Save or Not Now, the page moving on, the end of the
-    /// turn or the handoff's time, after which the bar stays and a call waits again. Returns the item the code went into.
     private func askToKeep(_ setup: OneTimeCodeSetup, origin: String, on page: BrowserAgentPage,
                            sessionID: UUID) async throws -> VaultItem {
         let host = VaultSite.host(of: origin)
@@ -1843,7 +1717,7 @@ extension BrowserAgentTools {
         if asked.isNew {
             handoffNotices[sessionID, default: []].insert(notice)
             handoffs?.handoffStarted(session: sessionID, tabKey: page.tabKey, reason: L10n.format(
-                "Save the two-factor code the agent set up for %@, so that it can fill its codes.", host), notice: notice)
+                "Save the two-factor code the agent set up for %@, so that it can fill its codes.", host), notice: notice, code: nil)
         }
         let timeout = min(Self.handoffDefaultWait, handoffs?.handoffWaitCeiling(for: sessionID) ?? .seconds(25 * 60))
         let start = ContinuousClock.now
@@ -1903,15 +1777,12 @@ extension BrowserAgentTools {
         }
     }
 
-    /// Which of the site's items Yardlet took for a fill that named none, and why, so the agent can name another.
     static func chosenNote(_ grant: VaultFillGrant, host: String) -> String {
         guard let chosen = grant.chosen else { return "" }
         return " Of the \(chosen.among) items saved for \(host), Yardlet took \(VaultCenter.label(grant.item)) because "
             + "\(chosen.reason); to sign in with another, call again with its item."
     }
 
-    /// What the page says of the account it signs in to (`VaultPageAccounts`), with the field to fill as `this`: the
-    /// values of the form's username and email fields, hidden ones too, and the page's text.
     static let pageAccountsFunction = """
         function() {
           const scope = (this instanceof HTMLInputElement && this.form) || this.closest('form') || document;
@@ -1925,10 +1796,6 @@ extension BrowserAgentTools {
         }
         """
 
-    /// `browser_fill_credential` with `kind: new_password` (design §15), on the path a saved password's fill takes:
-    /// Yardlet makes the password within what the field asks, saves it as a new item for the site before the page
-    /// takes it (so a page that fails or submits on its own loses nothing), and fills the field and its confirmation
-    /// only when the form sends them to that site.
     private func fillNewPassword(_ vault: VaultCenter, itemName: String?, ref: String, objectID: String,
                                  frame: VaultFillFrame, submit asked: Bool?,
                                  on page: BrowserAgentPage, sessionID: UUID) async throws -> AgentToolResult {
@@ -1947,13 +1814,11 @@ extension BrowserAgentTools {
         case .success(let confirmed): confirmation = confirmed
         case .failure(let refusal): throw BrowserAgentToolError(refusal.message, refusal.failure)
         }
-        // The page may have moved on while the person was asked.
         guard (try? await mainFrame(of: page))?.loaderID == frame.pageLoaderID,
               await VaultPageScripts.stillShows(frame, on: page.cdp, timeout: commandTimeout),
               let site = VaultSite.suggestion(for: origin, suffixes: vault.suffixes) else {
             throw BrowserAgentToolError("The page navigated before Yardlet could fill it; nothing was filled or saved.")
         }
-        // The password goes only into a form that sends it to the new item's site over https.
         let submission = try await callInVaultWorld(page, objectID, Self.submissionFunction, session: session)
         let targets = (submission["targets"]?.arrayValue ?? []).compactMap { target -> FormTarget? in
             guard let action = target["action"]?.stringValue, let method = target["method"]?.stringValue else { return nil }
@@ -1979,7 +1844,6 @@ extension BrowserAgentTools {
             throw BrowserAgentToolError("Yardlet could not save a new password, so it filled none.")
         }
         let grant = VaultFillGrant(item: item, password: password, confirmedBy: confirmation)
-        // Before the value goes in, as for a saved password (`fillCredential`).
         vaultScrub.add(password)
         let record = BrowserAgentVaultFill(loaderID: frame.pageLoaderID, eventMark: page.cdp.eventLogMark,
                                            frame: frame.recordedPlace)
@@ -1993,7 +1857,6 @@ extension BrowserAgentTools {
                 .string(VaultFillKind.newPassword.rawValue), .null, .string(password), .null, .string(origin)
             ])
         } catch {
-            // No answer: the field may hold the password, so the item and the page's record stay.
             vault.logMadePassword(item, .saved, origin: origin, taskID: sessionID,
                                   "The page gave no answer to the fill, so the item stays.")
             throw error
@@ -2010,7 +1873,6 @@ extension BrowserAgentTools {
         vault.record(grant, for: request, filled: kinds)
         NotificationCenter.default.post(name: .vaultFilled, object: nil, userInfo: [VaultFillNotice.tabKey: page.tabID])
 
-        // Submitted as a saved password's form is: a safe form unless the agent says not to, another never.
         var submitted = false
         var unsent = submission["form"]?.boolValue == true
             ? Self.submissionRisk(targets, pageOrigin: origin, password: true) : nil
@@ -2039,10 +1901,6 @@ extension BrowserAgentTools {
             + (submitted ? ", then submitted the form." : ".") + " The value is not shown to you; sign in later with this item.")
     }
 
-    /// Whether the vault filled a password or a code into the document the page shows now (design §5.3):
-    /// the one it filled last, until the main frame opens another by a navigation or a reload, or one it
-    /// filled earlier that going back brought again. A page can copy what it was given, so an emptied field
-    /// does not end it. While it holds, the page's scripts are not run for the agent.
     func vaultFilledDocument(_ page: BrowserAgentPage) -> Bool {
         page.vaultFills.holdShownDocument(
             in: page.cdp.eventLog,
@@ -2050,8 +1908,6 @@ extension BrowserAgentTools {
             lastMainNavigation: page.cdp.lastMainNavigation)
     }
 
-    /// Why the agent may not run `what` on the page now, or nil: the page is a document the vault filled, or a tab
-    /// linked to it by `window.opener` shows one, whose document scripts here could read.
     func vaultObservationRefusal(_ page: BrowserAgentPage, _ what: String, linked: Bool = true) -> String? {
         if vaultFilledDocument(page) {
             return "This page holds a password or code (one Yardlet's password manager filled, one the person typed, or a "
@@ -2059,27 +1915,21 @@ extension BrowserAgentTools {
                 + "another page to use \(what) again; browser_snapshot, clicks and typing work as before."
         }
         if linked, let linked = page.linkedVaultFill() {
-            return "Tab \(linked) shows a page that holds a password or code, and this tab is linked to it (one of them "
+            return "tabId \"\(linked)\" shows a page that holds a password or code, and this tab is linked to it (one of them "
                 + "opened the other), so \(what) does not run here until that tab goes to another page or closes. "
                 + "browser_snapshot, clicks and typing work as before."
         }
         return nil
     }
 
-    /// The elements on a filled page that hold or show a filled value, for a snapshot to leave out: the filled
-    /// fields, and the innermost elements whose text has a filled value (a code drawn in boxes of the page's own, a
-    /// password the page shows elsewhere). Empty when the page is no filled document; nil when they cannot be found,
-    /// so that nothing is shown of the page.
     func vaultSecretNodes(on page: BrowserAgentPage) async -> Set<BrowserAgentSnapshot.Ref>? {
         guard vaultFilledDocument(page) else { return [] }
         let group = "yardlet-vault-secrets"
         guard let frame = try? await mainFrame(of: page) else { return nil }
-        // The main frame's document, and that of each frame of the page a fill went into (design §6.2) still there.
         var places = [VaultFrame.Place(id: frame.id, session: nil)]
         let filled = Set(page.vaultFills.fills.compactMap(\.frame))
         if !filled.isEmpty {
             guard let present = try? await VaultPageScripts.frames(page.cdp, timeout: commandTimeout).map(\.place) else { return nil }
-            // A filled frame's session that is still attached but did not describe its frames may still show the values.
             let attached = Set(page.cdp.frameSessions.map(\.id))
             let answered = Set(present.compactMap(\.session))
             guard filled.allSatisfy({ place in place.session.map { !attached.contains($0) || answered.contains($0) } ?? true }) else {
@@ -2112,8 +1962,6 @@ extension BrowserAgentTools {
         return nodes
     }
 
-    /// In the vault's world of a filled document: the filled fields still on it and the innermost elements whose
-    /// text holds a filled secret, spaces and dashes aside (`window.__yardletVaultSecrets`, which the fill keeps there).
     static let secretElements = """
         (() => {
           const plain = s => (s || '').replace(/[\\s\\-\\u2013\\u00b7\\u2022]/g, '');
@@ -2134,12 +1982,6 @@ extension BrowserAgentTools {
         })()
         """
 
-    // MARK: Pieces
-
-    /// The page's main frame as the browser reports it: its ID, the document it shows, and its origin.
-    /// Before the task's agent signs in to a site itself, or runs a page script where it may (`takesOwnProfile`): once
-    /// the task took a profile of its own, the page the agent read has opened again there, so the call stops and says
-    /// what to do again. `what` is what then stays the task's own.
     func takeOwnProfile(_ sessionID: UUID?, on page: BrowserAgentPage, what: String = "the sign-in it makes here",
                         how: String, undone: String, again: String) async throws {
         guard let sessionID, let takesOwnProfile else { return }
@@ -2159,11 +2001,6 @@ extension BrowserAgentTools {
         return (id, frame?["loaderId"]?.stringValue ?? "", origin)
     }
 
-    /// The field `ref` names (its element, `element`), for a fill: the document that holds it, as the browser reports
-    /// it with the origins around it, and the field bound to that document's vault world. Of the documents on the
-    /// element's session, the session's own frame is looked in first (the main frame's, for the tab's session), then each
-    /// frame below it. Whether one item's sites hold them all is `authorize`'s to say (`VaultFillRequest.framedBy`), so
-    /// that a refusal of an item named on another site's page tells the person, whatever the frames are.
     private func vaultField(_ ref: String, _ element: BrowserAgentSnapshot.Ref, on page: BrowserAgentPage) async throws
         -> (frame: VaultFillFrame, objectID: String) {
         let frames = try await VaultPageScripts.frames(page.cdp, sessions: VaultPageScripts.sessions(to: element.session, in: page.cdp),
@@ -2174,8 +2011,6 @@ extension BrowserAgentTools {
             + "item's sites.")
         let own = "function() { return this instanceof HTMLElement && this.ownerDocument === document; }"
         let root = frames.first { $0.session == element.session }?.place
-        // The last error a child frame's lookup raised, kept so the refusal reports the real cause instead of masking
-        // every CDP error as "the browser did not describe the frame".
         var childError: Error?
         for frame in frames where frame.session == element.session {
             let isRoot = frame.place == root
@@ -2184,9 +2019,6 @@ extension BrowserAgentTools {
                 continue
             }
             let place = VaultFillFrame(frame: frame, framedBy: around, pageLoaderID: main.loaderID)
-            // The session's own frame answers as the page did before frames: a field that is gone, or a document that
-            // went away meanwhile, reads as a stale reference. A frame below it that does not answer is passed over,
-            // but its error is kept so the refusal below names what went wrong.
             do {
                 let world = try await send(page, "Page.createIsolatedWorld", [
                     "frameId": .string(frame.id), "worldName": .string(Self.vaultWorldName)
@@ -2197,7 +2029,6 @@ extension BrowserAgentTools {
                 let resolved = try await send(page, "DOM.resolveNode", [
                     "backendNodeId": .integer(Int64(element.node)), "executionContextId": .integer(contextID)
                 ], session: frame.session, ref: ref)
-                // A field of another document of the process resolves too, and one of another origin as null.
                 guard let objectID = resolved["object"]?["objectId"]?.stringValue,
                       try await callInVaultWorld(page, objectID, own, session: frame.session, ref: ref).boolValue == true
                 else { continue }
@@ -2233,18 +2064,12 @@ extension BrowserAgentTools {
         case "not enough code boxes": "The code boxes after \(ref) are fewer than the code's digits."
         case "moved": "The page went to another site before Yardlet could fill it; nothing was filled."
         case "left its document": "\(ref) left its document before Yardlet could fill it; nothing was filled. Call browser_snapshot again."
+        case "unprotected password field": "\(ref) asks for a password but is not a protected password field. Use browser_handoff so the person can enter it."
         case "not a password field": "\(ref) is not a password field."
         default: "The fill did not run on this page."
         }
     }
 
-    /// Runs in the vault's isolated world with the field as `this`. A password goes only into a
-    /// password field, a sign-in's other secrets each into the password field of the same id, name or label (§17), a
-    /// username into a text field of the same form, a code into a code field
-    /// (design §5.2 step 3), and a password the vault made into a password field and its confirmation (§15);
-    /// nothing goes into a document of another origin than the one the values were given for (the page may have
-    /// moved on since). The fields that took a secret (a password, a code; not the username) and the secrets
-    /// themselves are kept in this world, which the page's scripts cannot reach, for `secretElements`.
     static let fillFunction = """
         function(kind, username, password, code, origin, fields, secrets) {
           const target = this;
@@ -2262,17 +2087,27 @@ extension BrowserAgentTools {
           };
           const textTypes = ['text', 'email', 'tel', 'url', ''];
           const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-          const put = (e, v) => {
+          const secret = [], values = [], kinds = [];
+          \(VaultPageScripts.newPasswordTests)
+          const put = (e, v, accepts) => {
             e.focus();
+            if (accepts && (!e.isConnected || e.ownerDocument !== document || !accepts(e))) return false;
             setter.call(e, v);
             e.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertReplacementText' }));
             e.dispatchEvent(new Event('change', { bubbles: true }));
+            return true;
+          };
+          const putPassword = (e, v) => {
+            if (!put(e, v, isPasswordField)) return false;
+            (window.__yardletVaultPasswords ||= new Set()).add(v);
+            secret.push(e); values.push(v);
+            return true;
           };
           const isInput = e => e instanceof HTMLInputElement;
-          const secret = [], values = [], kinds = [];
           if (kind === 'login') {
-            const scope = (isInput(target) && target.form) || target.closest('form') || document;
-            const inputs = Array.from(scope.querySelectorAll('input')).filter(e => !e.disabled && !e.readOnly && visible(e));
+            \(VaultPageScripts.usernameFieldTests)
+            if (!isPasswordField(target) && asksForPassword(target)) return { error: 'unprotected password field' };
+            const inputs = signInInputs(target).filter(e => !e.disabled && !e.readOnly && visible(e));
             const same = (a, b) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
             const labelOf = e => (Array.from(e.labels || []).map(l => l.textContent).join(' ') || e.getAttribute('aria-label')
               || e.placeholder || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
@@ -2282,14 +2117,15 @@ extension BrowserAgentTools {
             const secretFields = [];
             for (const f of Array.isArray(secrets) ? secrets : []) {
               const field = f && typeof f.value === 'string' && f.value
-                && inputs.find(e => e.type === 'password' && !secretFields.some(x => x.field === e) && isField(e, f));
+                && inputs.find(e => isPasswordField(e) && !secretFields.some(x => x.field === e) && isField(e, f));
               if (field) secretFields.push({ field, value: f.value });
             }
-            const free = e => isInput(e) && e.type === 'password' && !secretFields.some(x => x.field === e);
+            const free = e => isPasswordField(e) && !secretFields.some(x => x.field === e);
             const passwordField = free(target) ? target : inputs.find(free);
-            \(VaultPageScripts.usernameFieldTests)
+            const plainField = e => !isPasswordField(e) && !asksForPassword(e);
+            const userCandidate = e => isInput(e) && textTypes.includes(e.type) && plainField(e);
             let userField = null;
-            if (isInput(target) && target.type !== 'password' && textTypes.includes(target.type)) {
+            if (userCandidate(target)) {
               userField = target;
             } else {
               // A password field hidden for the next step (`visible` filtered it out) gives `inputs.indexOf` -1, and
@@ -2297,23 +2133,27 @@ extension BrowserAgentTools {
               // list whole and falls back to the shared `looksLikeUsername` helper (`e.type === 'email'` is its own
               // branch there, so an email field is picked without requiring `usernameWords` to match its name too).
               const passwordIndex = passwordField ? inputs.indexOf(passwordField) : -1;
-              userField = inputs.find(e => textTypes.includes(e.type) && autocompleteOf(e).includes('username'))
-                || (passwordIndex > 0 ? inputs.slice(0, passwordIndex).reverse().find(e => textTypes.includes(e.type)) : null)
-                || inputs.find(looksLikeUsername);
+              userField = inputs.find(e => userCandidate(e) && autocompleteOf(e).includes('username'))
+                || (passwordIndex > 0 ? inputs.slice(0, passwordIndex).reverse().find(userCandidate) : null)
+                || inputs.find(e => userCandidate(e) && looksLikeUsername(e));
             }
             if (!passwordField && !userField && !secretFields.length) return { error: 'no sign-in field' };
-            if (typeof password === 'string' && passwordField) { put(passwordField, password); secret.push(passwordField); values.push(password); kinds.push('password'); }
-            for (const x of secretFields) { put(x.field, x.value); secret.push(x.field); values.push(x.value); kinds.push('secret_field'); }
-            if (typeof username === 'string' && userField) { put(userField, username); kinds.push('username'); }
+            if (typeof password === 'string' && passwordField) {
+              if (!putPassword(passwordField, password)) return { error: 'unprotected password field' };
+              kinds.push('password');
+            }
+            for (const x of secretFields) {
+              if (putPassword(x.field, x.value)) kinds.push('secret_field');
+            }
+            if (typeof username === 'string' && userField && put(userField, username, userCandidate)) kinds.push('username');
             // The item's other fields (an account ID), each into the empty field of the same id, name or label.
             for (const f of Array.isArray(fields) ? fields : []) {
-              const field = inputs.find(e => e !== userField && (textTypes.includes(e.type) || e.type === 'number') && !e.value
+              const field = inputs.find(e => e !== userField && plainField(e) && (textTypes.includes(e.type) || e.type === 'number') && !e.value
                 && isField(e, f));
-              if (field && typeof f.value === 'string') { put(field, f.value); kinds.push('field'); }
+              if (field && typeof f.value === 'string' && put(field, f.value, plainField)) kinds.push('field');
             }
             if (!kinds.length) return { error: 'nothing to fill' };
           } else if (kind === 'one_time_code') {
-            \(VaultPageScripts.codeFieldTests)
             if (!isCodeField(target) || typeof code !== 'string') return { error: 'not a code field' };
             if (target.maxLength === 1) {
               const scope = target.form || target.closest('form') || document;
@@ -2327,12 +2167,13 @@ extension BrowserAgentTools {
             values.push(code);
             kinds.push('one_time_code');
           } else if (kind === 'new_password') {
-            \(VaultPageScripts.newPasswordTests)
-            if (!isInput(target) || target.type !== 'password' || typeof password !== 'string') return { error: 'not a password field' };
+            if (!isPasswordField(target) || typeof password !== 'string') return { error: 'not a password field' };
             const fields = newPasswordFields(target);
-            for (const e of fields.length ? fields : [target]) { put(e, password); secret.push(e); madePasswords().add(e); }
-            values.push(password);
-            kinds.push(fields.length > 1 ? 'new_password_and_confirmation' : 'new_password');
+            for (const e of fields.length ? fields : [target]) {
+              if (putPassword(e, password)) madePasswords().add(e);
+            }
+            if (!secret.length) return { error: 'unprotected password field' };
+            kinds.push(secret.length > 1 ? 'new_password_and_confirmation' : 'new_password');
           }
           window.__yardletVault = (window.__yardletVault || []).concat(secret);
           window.__yardletVaultSecrets = (window.__yardletVaultSecrets || []).concat(values);
@@ -2340,16 +2181,11 @@ extension BrowserAgentTools {
         }
         """
 
-    /// Where a form sends its fields, and how (`get`, `post`).
     struct FormTarget: Equatable {
         var action: String
         var method: String
     }
 
-    /// Where the field's form sends its fields: `form` (whether the field is in one), and `targets`, the form's
-    /// action and each submit button's own (`formaction`, `formmethod`) as absolute addresses, leaving out a
-    /// `method="dialog"` that sends nothing. A field in no form has none: the page's script sends what it sends. The
-    /// prototype's getters keep a field named `action` from answering.
     static let submissionFunction = """
         function() {
           const form = (this instanceof HTMLInputElement && this.form) || this.closest('form');
@@ -2367,8 +2203,6 @@ extension BrowserAgentTools {
         }
         """
 
-    /// Whether a form may send the item's secrets to `destination`: one of the item's sites over https (or the
-    /// exact local origin a development item names), or a `javascript:` action, which sends nothing.
     static func isItemDestination(_ destination: String, of item: VaultItem) -> Bool {
         if destination.lowercased().hasPrefix("javascript:") { return true }
         guard let origin = VaultSite.origin(of: destination) else { return false }
@@ -2378,10 +2212,6 @@ extension BrowserAgentTools {
     static let addressRisk = "the form sends its fields in the page's address (it has no method=\"post\"), which would "
         + "put the password there."
 
-    /// Why Yardlet does not submit a form that holds a secret itself, or nil for a safe one: every way it sends goes
-    /// to the page's own origin over https (or to the local development server the page is on), and by POST when it
-    /// holds a password, which GET would put in the address. A one-time code may go by GET: it is spent once sent. An
-    /// action of `javascript:` leaves sending to the page's script.
     static func submissionRisk(_ targets: [FormTarget], pageOrigin: String, password: Bool) -> String? {
         if password, targets.contains(where: { $0.method.lowercased() != "post" }) { return addressRisk }
         for target in targets where !target.action.lowercased().hasPrefix("javascript:") {
@@ -2396,21 +2226,19 @@ extension BrowserAgentTools {
         return nil
     }
 
-    /// Submits the field's form as a click on its submit button would (handlers that listen for the
-    /// click still run): `submitted`, or `no form` when the field is in none. A form that holds a password
-    /// and is sent by GET, as one without `method="post"` is, would put the password in the address: it is
-    /// left unsent (`address`).
     static let submitFunction = """
         function() {
           const form = (this instanceof HTMLInputElement && this.form) || this.closest('form');
           if (!form) return 'no form';
           const button = Array.from(form.querySelectorAll('button, input[type=submit], input[type=image]'))
-            .find(b => (b.type || 'submit') === 'submit' && !b.disabled);
+            .find(b => b.form === form && (b.type || 'submit') === 'submit' && !b.disabled);
           const get = (type, name, e) => Object.getOwnPropertyDescriptor(type.prototype, name).get.call(e);
           const method = button && button.hasAttribute('formmethod') ? button.formMethod : get(HTMLFormElement, 'method', form);
-          const password = Array.from(get(HTMLFormElement, 'elements', form))
-            .some(e => e instanceof HTMLInputElement && e.type === 'password' && e.value);
-          if (method === 'get' && password) return 'address';
+          if (method === 'get') {
+            \(VaultPageScripts.passwordFieldTests)
+            if (Array.from(get(HTMLFormElement, 'elements', form)).some(e => e.value &&
+                (isPasswordField(e) || window.__yardletVaultPasswords?.has(e.value)))) return 'address';
+          }
           if (button) button.click(); else if (form.requestSubmit) form.requestSubmit(); else form.submit();
           return 'submitted';
         }

@@ -1,20 +1,15 @@
 import Foundation
 import YardletAgentTools
 
-/// The app's side of `browser_handoff`: it shows the handed-over tab in the task's panel and tells the person, and
-/// takes the notice back when the handoff ends.
 @MainActor
 protocol BrowserHandoffPresenting: AnyObject {
-    /// `notice` names this handoff's notification.
-    func handoffStarted(session: UUID, tabKey: UUID?, reason: String, notice: String)
+    func handoffStarted(session: UUID, tabKey: UUID?, reason: String, notice: String, code: BrowserHandoffCode?)
     func handoffEnded(notice: String)
-    /// The longest one call from the task's harness may wait (`SessionToolPolicy.waitCeiling`).
     func handoffWaitCeiling(for session: UUID) -> Duration
 }
 
 struct BrowserAgentToolError: Error, Equatable {
     var message: String
-    /// What went wrong and what calling again can do, which the result carries beside the message (`AgentToolFailure`).
     var failure: AgentToolFailure?
 
     init(_ message: String, _ failure: AgentToolFailure? = nil) {
@@ -22,14 +17,12 @@ struct BrowserAgentToolError: Error, Equatable {
         self.failure = failure
     }
 
-    /// The failed call's result: the message, with the failure when the error says what it is.
     func result(_ message: String? = nil) -> AgentToolResult {
         failure.map { .failure(message ?? self.message, $0) } ?? .error(message ?? self.message)
     }
 }
 
 extension AgentToolResult {
-    /// The result with `note` first. A failure's structured message gets it too: a harness shows that in place of the text.
     func leading(_ note: String) -> AgentToolResult {
         guard let failure else {
             var result = self
@@ -41,8 +34,6 @@ extension AgentToolResult {
     }
 }
 
-/// What `BrowserAgentTools.scrub(_:)` hides, as it stood when taken. A tool's result and a page's text go through it
-/// away from the main actor, since its expressions take time in proportion to the text.
 struct BrowserAgentScrub: Sendable {
     var vault: VaultScrubList
     var hidesCredentials: Bool
@@ -56,7 +47,6 @@ struct BrowserAgentScrub: Sendable {
 
     @concurrent func texts(_ texts: [String]) async -> [String] { texts.map(callAsFunction) }
 
-    /// Each text of a tool's result, which also loses a two-factor setup address (`VaultSetupText`).
     @concurrent func result(_ result: AgentToolResult) async -> AgentToolResult {
         result.mappingText { VaultSetupText.scrub(self($0)) }
     }
@@ -66,92 +56,58 @@ struct BrowserAgentScrub: Sendable {
     }
 }
 
-/// Runs the browser tools against a task's pages over CDP. Input is trusted CDP input
-/// (`Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`, `Input.insertText`), so pages see it as
-/// the user's own. A tool acts on the tab its `tabId` names, else on the task's active tab; the tab
-/// tools go to the task's tab directory.
 @MainActor
 final class BrowserAgentTools {
-    /// The page of the task's tab with the given id, or of its active tab for nil.
     typealias PageProvider = @MainActor (UUID, String?) async throws -> BrowserAgentPage
 
     private let pages: PageProvider
     private let directory: (any BrowserAgentTabDirectory)?
     private let closePage: @MainActor (UUID) -> Void
-    /// The task's project folders, for file uploads and the `file:` pages it opens freely. The broker, which
-    /// learns them when a task is injected, sets this.
     var workspaceRoots: @MainActor (UUID) -> [URL]
-    /// Whether the task may open a file outside its folders, given its real path: the app answers yes at once
-    /// for a task that runs without asking, whose shell reads the file anyway, and asks the person on the
-    /// task's request card otherwise (`AppModel.allowsBrowserFile`). Without the app (tests) it is refused.
     var allowsFileOutsideFolders: @MainActor (UUID, String) async -> Bool = { _, _ in false }
-    /// Whether the task's browser may go to an address, and where it came from when a redirect led there: the broker
-    /// weighs it by its site and asks the person where that is the rule (`AgentToolBroker.allowsNavigation`). Nil
-    /// (tests) goes anywhere the address policy lets it.
     var allowsNavigation: (@MainActor (UUID, String, String?) async -> Bool)?
-    /// The files outside its folders each task was let open, so a page that shows one asks once.
     private var openedOutsideFolders: [UUID: Set<String>] = [:]
-    /// Where the copies of uploaded files go (`BrowserAgentWorkspaceFile.privateCopy`): the broker's private
-    /// folder, which goes when Yardlet quits.
     var uploadFolder = FileManager.default.temporaryDirectory
         .appending(path: "Yardlet-uploads-\(ProcessInfo.processInfo.processIdentifier)", directoryHint: .isDirectory)
-    /// Chromium on macOS needs editing commands with key events (see `BrowserAgentKeyPress`).
     private let usesMacEditingCommands: Bool
-    /// How often text waits look again.
     var pollInterval: Duration = .milliseconds(200)
     var commandTimeout: Duration = .seconds(15)
     var loadTimeout: Duration = .seconds(30)
-    /// The vault `browser_fill_credential` asks (design docs/BROWSER_VAULT_DESIGN.md); nil leaves the tool refusing.
     var vault: VaultCenter?
-    /// Just before the task's agent signs in to a site itself, or runs a page script on a page with a password or
-    /// one-time code field: the task takes a browser profile of its own and its tabs open again there, so the sign-in
-    /// changes no other task's (docs/BROWSER_SESSION_ISOLATION.md 3). Given the task, the page's host and what the agent
-    /// was about to do; true when it did. Nil (tests) takes none.
     var takesOwnProfile: (@MainActor (UUID, String, String) -> Bool)?
-    /// The two-factor setups the QR codes in a picture hold (Vision on macOS): a screenshot does not hand over a
-    /// picture of one while the vault is on, and a code fill on a page showing one asks the person to keep it; nil
-    /// reads no picture (tests).
     var setupsPictured: (@Sendable (Data) async -> [OneTimeCodeSetup])?
-    /// Whether the clipboard holds what a password manager copied (`org.nspasteboard.ConcealedType`), which the
-    /// agent's paste does not put into a page.
+    var marksPicture: (@Sendable (Data, String, [BrowserAgentMark], Double) async -> Data?)?
     var clipboardIsConcealed: () -> Bool = { false }
-    /// Values the vault filled lately, which no result may carry back.
     var vaultScrub = VaultScrubList()
-    /// Counts armed passkeys, so a passkey's timer leaves alone one armed after it.
     var passkeyGeneration = 0
-    /// Pages holding an armed passkey (weakly).
     var pagesWithPasskeys: [ObjectIdentifier: () -> BrowserAgentPage?] = [:]
-    /// The app, which shows a handed-over tab and tells the person; nil (tests) hands over without telling anyone.
     weak var handoffs: (any BrowserHandoffPresenting)?
-    /// How long `browser_handoff` waits when the call does not say.
     static let handoffDefaultWait: Duration = .seconds(600)
-    /// How long `browser_file_upload` waits for the file chooser a click is opening.
     var fileChooserWait: Duration = .seconds(2)
-    /// How often a screenshot or wheel event that waits on the tab's drawing asks the tab for a frame (`askingForFrames`).
     var frameAskInterval: Duration = .seconds(3)
-    /// A page that holds a password or code refuses the tools that could read it out, until it goes to another page.
     static let vaultBoundary = AgentToolFailure(.refused, retry: .no)
-    /// The notifications of each task's handoffs not ended yet, which go when its turn ends.
     var handoffNotices: [UUID: Set<String>] = [:]
 
-    /// Tools that still work while a JavaScript dialog pauses the page.
     private static let usableDuringDialog: Set<String> = [
-        AgentToolCatalog.handleDialog, AgentToolCatalog.fileUpload, AgentToolCatalog.consoleMessages
+        AgentToolCatalog.handleDialog, AgentToolCatalog.fileUpload, AgentToolCatalog.consoleMessages,
+        AgentToolCatalog.networkRequests
     ]
-    /// Tools that send the page input events (CDP `Input.*`), which Chromium drops while a window of its own is over
-    /// the tab, as Chrome does under a tab's dialog: what each sends.
     private static let inputTools: [String: String] = [
         AgentToolCatalog.click: "click", AgentToolCatalog.type: "typing", AgentToolCatalog.pressKey: "key press",
         AgentToolCatalog.scroll: "scroll"
     ]
 
-    /// The tools that act on the page rather than read it: what the page downloads after one is the agent's.
+    private static let cues: [String: BrowserAgentCue.Action] = [
+        AgentToolCatalog.click: .click, AgentToolCatalog.type: .type, AgentToolCatalog.pressKey: .key,
+        AgentToolCatalog.scroll: .scroll, AgentToolCatalog.navigate: .navigate, AgentToolCatalog.selectOption: .select,
+        AgentToolCatalog.fileUpload: .upload, VaultToolCatalog.fillCredential: .fill
+    ]
+
     private static let actingTools: Set<String> = Set(inputTools.keys).union([
         AgentToolCatalog.navigate, AgentToolCatalog.selectOption, AgentToolCatalog.fileUpload, AgentToolCatalog.handleDialog,
         AgentToolCatalog.evaluate, VaultToolCatalog.fillCredential
     ])
 
-    /// The tools over a task's tab directory (the app's `BrowserAgentTabs`).
     init(
         usesMacEditingCommands: Bool,
         tabs: any BrowserAgentTabDirectory,
@@ -164,7 +120,6 @@ final class BrowserAgentTools {
         self.workspaceRoots = workspaceRoots
     }
 
-    /// The tools over one page per task, without the tab tools (tests and stand-ins).
     init(
         usesMacEditingCommands: Bool,
         pages: @escaping @MainActor (UUID) async throws -> BrowserAgentPage,
@@ -183,13 +138,22 @@ final class BrowserAgentTools {
         openedOutsideFolders.removeValue(forKey: sessionID)
     }
 
-    /// The task's turn ended: what the agent set on its tabs for the turn goes (screen sizes, color schemes).
-    func taskTurnEnded(_ sessionID: UUID) async {
-        for notice in handoffNotices.removeValue(forKey: sessionID) ?? [] { handoffs?.handoffEnded(notice: notice) }
+    func taskTurnEnded(_ sessionID: UUID, keepsHandoffs: Bool) async {
+        endTurn(sessionID, keepsHandoffs: keepsHandoffs)
+        await endTurnEmulation(sessionID)
+    }
+
+    func endTurn(_ sessionID: UUID, keepsHandoffs: Bool) {
+        let notices = handoffNotices.removeValue(forKey: sessionID) ?? []
+        let kept = directory?.endAgentTurn(for: sessionID, keepsHandoffs: keepsHandoffs) ?? []
+        let keptNotices = Set(kept.map(Self.handoffNotice))
+        for notice in notices where !keptNotices.contains(notice) { handoffs?.handoffEnded(notice: notice) }
+    }
+
+    func endTurnEmulation(_ sessionID: UUID) async {
         await directory?.endAgentEmulation(for: sessionID)
     }
 
-    /// The notification of a handoff, by its id.
     static func handoffNotice(_ id: UUID) -> String { "yardlet-handoff-\(id.uuidString)" }
 
     func run(tool: String, arguments: JSONValue, sessionID: UUID) async -> AgentToolResult {
@@ -205,21 +169,18 @@ final class BrowserAgentTools {
         return await resultScrub.result(result)
     }
 
-    /// What no result may carry: the values the vault filled lately, and text shaped like a key or token
-    /// (`CredentialText`) unless the person turned that off. A tool that cuts a page's text scrubs it first, since a cut
-    /// could leave part of one.
     func scrub(_ text: String) -> String {
         resultScrub(text)
     }
 
-    /// `scrub(_:)` as it stands now, for a text that can be long.
+    func scrubMessage(_ text: String) -> String {
+        VaultSetupText.scrub(scrub(text))
+    }
+
     var resultScrub: BrowserAgentScrub { BrowserAgentScrub(vault: vaultScrub, hidesCredentials: hidesCredentials) }
 
-    /// Whether keys and tokens stay out of results and pictures: unless the person turned that off in Settings.
     var hidesCredentials: Bool { vault?.hidesCredentials ?? true }
 
-    /// A tab tool or a page tool, on the tab its `tabId` names now (`BrowserAgentTabDirectory.resolve`): a tab opened
-    /// again in its place under another id is that one, and the result begins by saying so.
     private func runNamingTab(_ tool: String, _ arguments: JSONValue, sessionID: UUID) async
         -> (result: AgentToolResult, page: BrowserAgentPage?) {
         var arguments = arguments
@@ -246,9 +207,6 @@ final class BrowserAgentTools {
         return ran
     }
 
-    /// A page tool on the tab it names. browser_navigate on a tab whose page does not respond, or that the
-    /// host could not open, opens the tab in its place first (`BrowserAgentTabDirectory.replace`), since
-    /// that page cannot move.
     private func runOnPage(_ tool: String, _ arguments: JSONValue, sessionID: UUID) async
         -> (result: AgentToolResult, page: BrowserAgentPage?) {
         switch await page(for: sessionID, arguments) {
@@ -261,10 +219,10 @@ final class BrowserAgentTools {
                     page = try directory.replace(String(old), for: sessionID)
                     page.workspaceRoots = workspaceRoots(sessionID)
                     replaced = (stuck.map {
-                        "Tab \(old)'s page was not responding (\(Self.describe($0))); the tab was opened again in its "
+                        "The page of tabId \"\(old)\" was not responding (\(Self.describe($0))); the tab was opened again in its "
                             + "place as tabId \"\(page.tabID)\", and the address loaded there."
-                    } ?? "Tab \(old) could not open (\(unopened?.message ?? "")); the tab was opened again in its place as "
-                        + "tabId \"\(page.tabID)\".") + " Calls that name tab \(old) go to tab \(page.tabID)."
+                    } ?? "tabId \"\(old)\" could not open (\(unopened?.message ?? "")); the tab was opened again in its place as "
+                        + "tabId \"\(page.tabID)\".") + " Calls that name tabId \"\(old)\" go to tabId \"\(page.tabID)\"."
                 } catch let error as BrowserAgentToolError {
                     return (error.result(), page)
                 } catch {
@@ -278,12 +236,10 @@ final class BrowserAgentTools {
         }
     }
 
-    /// The page a tool's `tabId` names, or the task's active page.
     private func page(for sessionID: UUID, _ arguments: JSONValue) async -> Result<BrowserAgentPage, BrowserAgentToolError> {
         do {
             let page = try await pages(sessionID, arguments["tabId"]?.stringValue)
             page.workspaceRoots = workspaceRoots(sessionID)
-            // A tab the memory saver discarded loads its page again as the tool reaches it.
             await page.untilRestored()
             return .success(page)
         } catch let error as BrowserAgentToolError {
@@ -293,15 +249,13 @@ final class BrowserAgentTools {
         }
     }
 
-    // MARK: - Tabs
-
     private func runTabTool(_ tool: String, _ arguments: JSONValue, sessionID: UUID) -> AgentToolResult {
         guard let directory else { return .error("This browser keeps one tab per task.") }
         do {
             switch tool {
             case AgentToolCatalog.tabList:
                 let (tabs, panelOpen) = try directory.tabs(for: sessionID)
-                let listing = JSONValue.object([
+                var listing: [String: JSONValue] = [
                     "panelOpen": .bool(panelOpen),
                     "tabs": .array(tabs.map { tab in
                         var fields: [String: JSONValue] = ["tabId": .string(tab.id), "origin": .string(tab.origin),
@@ -310,49 +264,55 @@ final class BrowserAgentTools {
                         if tab.personUse != nil { fields["personUsing"] = .bool(true) }
                         return .object(fields)
                     })
-                ])
+                ]
+                if let profile = directory.profile(for: sessionID) {
+                    var fields: [String: JSONValue] = ["kind": .string(profile.kind.rawValue)]
+                    if let name = profile.name { fields["name"] = .string(name) }
+                    listing["profile"] = .object(fields)
+                }
                 let shown = tabs.first(where: \.isShown)
                 var note = tabs.isEmpty
                     ? "This task has no browser tab yet; browser_navigate or browser_tab_new opens one."
                     : panelOpen
-                    ? "The task's browser panel is open and shows " + (shown.map { "tab \($0.id)" } ?? "a tab")
+                    ? "The task's browser panel is open and shows " + (shown.map { "tabId \"\($0.id)\"" } ?? "a tab")
                         + "; other tabs run in the background."
                     : "The task's browser panel is closed: the pages still work, as background pages, so timing and "
                         + "animation can be off. Prefer browser_snapshot to screenshots for reading them."
                 if let active = tabs.first(where: \.isActive), let shown, active.id != shown.id {
-                    note += " Tools without a tabId act on tab \(active.id), your active tab."
+                    note += " Tools without a tabId act on tabId \"\(active.id)\", your active tab."
                 }
                 if let used = tabs.first(where: { $0.personUse != nil }), let use = used.personUse {
-                    note += " The person is using tab \(used.id) there (\(Self.describe(use)))."
+                    note += " The person is using tabId \"\(used.id)\" there (\(Self.describe(use)))."
                 }
                 let stuck = tabs.filter { !$0.isResponding && $0.crash == nil && $0.openFailure == nil }.map(\.id)
-                let stuckNote = stuck.isEmpty ? "" : "\nNot responding: tab " + stuck.joined(separator: ", tab ")
+                let stuckNote = stuck.isEmpty ? "" : "\nNot responding: " + stuck.map { "tabId \"\($0)\"" }.joined(separator: ", ")
                     + " (its page's renderer does not answer; browser_navigate opens a page again in its place, "
                     + "browser_tab_close closes it)."
-                let crashed = tabs.compactMap { tab in tab.crash.map { "tab \(tab.id) (\($0))" } }
+                let crashed = tabs.compactMap { tab in tab.crash.map { "tabId \"\(tab.id)\" (\($0))" } }
                 let crashNote = crashed.isEmpty ? "" : "\nCrashed: " + crashed.joined(separator: ", ")
                     + " (its page's renderer ended; browser_navigate opens a page again in its place, browser_tab_close closes it)."
-                let unopened = tabs.compactMap { tab in tab.openFailure.map { "tab \(tab.id) (\($0))" } }
+                let unopened = tabs.compactMap { tab in tab.openFailure.map { "tabId \"\(tab.id)\" (\($0))" } }
                 let unopenedNote = unopened.isEmpty ? "" : "\nCould not open: " + unopened.joined(separator: ", ")
                     + " (it has no page; browser_navigate opens it again in its place, browser_tab_close closes it)."
-                return .text(Self.json(listing) + "\n" + note + stuckNote + crashNote + unopenedNote)
+                return .text(Self.json(.object(listing)) + "\n" + note + stuckNote + crashNote + unopenedNote
+                    + (tabs.isEmpty ? "" : "\n" + Self.tabIDNote))
             case AgentToolCatalog.tabNew:
                 let foreground = arguments["foreground"]?.boolValue ?? false
                 let tab = try directory.newTab(for: sessionID, foreground: foreground)
                 let where_ = tab.isActive ? Self.activeTabText(directory.personTab(for: sessionID), besides: tab.id, opened: true)
                     : "It opened behind the active tab."
                 return .text(Self.json(.object(["tabId": .string(tab.id), "isActive": .bool(tab.isActive)]))
-                    + "\nOpened a blank tab. \(where_) Load a page with browser_navigate and tabId \"\(tab.id)\".")
+                    + "\nOpened a blank tab. \(where_) Load a page with browser_navigate and tabId \"\(tab.id)\".\n" + Self.tabIDNote)
             case AgentToolCatalog.tabSelect:
                 guard let id = arguments["tabId"]?.stringValue else { throw BrowserAgentToolError("browser_tab_select needs a tabId.") }
                 let tab = try directory.select(id, for: sessionID)
-                return .text("Tab \(tab.id) (\(tab.origin)) "
+                return .text("tabId \"\(tab.id)\" (\(tab.origin)) "
                     + Self.activeTabText(directory.personTab(for: sessionID), besides: tab.id, opened: false))
             case AgentToolCatalog.tabClose:
                 guard let id = arguments["tabId"]?.stringValue else { throw BrowserAgentToolError("browser_tab_close needs a tabId.") }
                 let (closed, active) = try directory.close(id, for: sessionID)
-                let tab = "tab \(closed.id) (\(closed.origin))"
-                return .text(active.map { "Closed \(tab). Tab \($0.id) (\($0.origin)) is now the active tab." }
+                let tab = "tabId \"\(closed.id)\" (\(closed.origin))"
+                return .text(active.map { "Closed \(tab). tabId \"\($0.id)\" (\($0.origin)) is now the active tab." }
                     ?? "Closed \(tab), the task's last tab.")
             default:
                 throw BrowserAgentToolError("Unknown Yardlet tool: \(tool)")
@@ -364,22 +324,21 @@ final class BrowserAgentTools {
         }
     }
 
-    /// Where the agent's active tab stands: shown in the panel, or behind the tab the person keeps there.
+    static let tabIDNote = AgentToolCatalog.tabIDNote
+
     private static func activeTabText(_ person: BrowserAgentTabInfo?, besides id: String, opened: Bool) -> String {
         let subject = opened ? "It is" : "is now"
         guard let person, person.id != id, let use = person.personUse else { return "\(subject) the active tab." }
-        return "\(subject) your active tab: tools without a tabId act on it. The browser panel stays on tab \(person.id) "
+        return "\(subject) your active tab: tools without a tabId act on it. The browser panel stays on tabId \"\(person.id)\" "
             + "(\(person.origin)), which the person is using (\(describe(use)))."
     }
 
-    /// How the person is using a tab, as a fact.
     static func describe(_ use: BrowserPersonUse) -> String {
         if use.hasKeyboard { return "the page has their keyboard" }
         guard let seconds = use.secondsSinceInput else { return "they are on it" }
         return seconds < 2 ? "their last input to it was just now" : "their last input to it was \(seconds) seconds ago"
     }
 
-    /// A tool on the tab the person is using says so: the fact and the ways to a tab of the agent's own.
     private func personNote(_ page: BrowserAgentPage, sessionID: UUID?) -> String? {
         guard let sessionID, let person = directory?.personTab(for: sessionID), person.id == String(page.tabID),
               let use = person.personUse else { return nil }
@@ -398,20 +357,17 @@ final class BrowserAgentTools {
         if let dialog = page.dialog, !Self.usableDuringDialog.contains(tool) {
             return .error("\(Self.describe(dialog)) The page is paused until you answer it with browser_handle_dialog.")
         }
-        // Input the tab would drop is not sent and does not read as done; reading the page and moving it still work.
         if let input = Self.inputTools[tool] {
             let over = browserDialogs(sessionID).own.filter { $0.tab == page.tabID }
             if !over.isEmpty {
-                return .error("The \(input) was not sent to tab \(page.tabID). " + Self.describeBrowserDialog(over)
+                return .error("The \(input) was not sent to tabId \"\(page.tabID)\". " + Self.describeBrowserDialog(over)
                     + " browser_handle_dialog with accept false closes it; " + Self.closeOutcome(over) + ".")
             }
         }
         do {
-            // Answering a dialog or a file chooser needs no CDP, and CDP waits while a dialog is open.
             if page.dialog == nil, tool != AgentToolCatalog.handleDialog, tool != AgentToolCatalog.fileUpload {
                 try await enableDomains(page)
             }
-            // A file a link, a script or an iframe brought into the page is let in as browser_navigate lets it.
             if tool != AgentToolCatalog.navigate, tool != AgentToolCatalog.handleDialog {
                 if page.needsFrameTreeRefreshForShownFiles {
                     let mark = page.cdp.eventLogMark
@@ -424,11 +380,10 @@ final class BrowserAgentTools {
                     try await allowFile(address, on: page, sessionID: sessionID, shown: true)
                 }
             }
-            // What the page downloads after an act is the agent's: told before the act goes, and taken back when the act
-            // failed (a stale reference, a path not allowed, a locked vault), which may have sent nothing.
             let acts = Self.actingTools.contains(tool)
             var acted = false
             if acts { page.agentActs() }
+            if let cue = Self.cues[tool] { page.showsCue(BrowserAgentCue(action: cue)) }
             defer { if acts, !acted { page.agentActFailed() } }
             let mark = page.cdp.eventLogMark
             var result = try await perform(tool, arguments, on: page, sessionID: sessionID)
@@ -448,9 +403,6 @@ final class BrowserAgentTools {
         }
     }
 
-    /// A page tool's failure, with what is known of the tab. A tab the host could not open failed for that
-    /// alone: its calls are refused, which would otherwise read as a browser that is not running. A call to the tab
-    /// that ran out of time (`late`) also says where the tab stands (`whereTheTabIs`).
     private func failure(_ error: BrowserAgentToolError, after tool: String, on page: BrowserAgentPage,
                          sessionID: UUID?) async -> AgentToolResult {
         if page.openFailure() != nil, let note = unresponsiveNote(page) { return .error(note) }
@@ -462,13 +414,8 @@ final class BrowserAgentTools {
             + waits(after: tool, on: page).map { "\n" + $0 }.joined() + (unresponsiveNote(page).map { "\n" + $0 } ?? ""))
     }
 
-    /// How long reading where a tab stands may take after one of its calls ran out of time.
     private static let tabStateTimeout: Duration = .seconds(3)
 
-    /// Where a tab stands after one of its calls ran out of time: the page it shows, from the browser's own history
-    /// (`Page.getNavigationHistory`, which the browser answers itself, also while it holds calls to the page), whether
-    /// that page has loaded (a `Page.loadEventFired` after its commit in the log), and a navigation Chromium started there
-    /// that has neither shown its page nor ended (`BrowserAgentPage.pendingNavigation`).
     private func whereTheTabIs(_ page: BrowserAgentPage) async -> [String] {
         var lines: [String] = []
         if let history = try? await page.cdp.send("Page.getNavigationHistory", [:],
@@ -503,8 +450,6 @@ final class BrowserAgentTools {
         return lines
     }
 
-    /// What is known when the tab's page does not respond, its renderer ended, or the host could not open
-    /// it: a fact, with the tools that act on the tab.
     private func unresponsiveNote(_ page: BrowserAgentPage) -> String? {
         if let unopened = page.openFailure() {
             return "This tab could not open: \(unopened.message). It has no page. browser_navigate opens it again in its "
@@ -529,10 +474,6 @@ final class BrowserAgentTools {
         }
     }
 
-    /// A call that timed out, with what the check after it found (`BrowserAgentPage.rendererAnswered`): a renderer that
-    /// answered it is not stuck, and a function that awaits the page waits on something of the page's own. Input, or a
-    /// function that may still finish, may have taken effect; a page whose renderer does not answer is not called again
-    /// as it is.
     static func late(_ method: String, after wait: Duration, awaitsPage: Bool, inFrame: Bool, answered: Bool?)
         -> BrowserAgentToolError {
         let seconds = format(Double(wait.components.seconds) + Double(wait.components.attoseconds) / 1e18)
@@ -554,14 +495,11 @@ final class BrowserAgentTools {
             + "another call right after, so its renderer is not stuck.", failure)
     }
 
-    /// Chromium's windows over the task's tabs, and those whose tab is not known; none without a task (tests).
     private func browserDialogs(_ sessionID: UUID?) -> (own: [BrowserChromiumWindow], unknownTab: [BrowserChromiumWindow]) {
         guard let sessionID, let directory else { return ([], []) }
         return directory.browserDialogs(for: sessionID)
     }
 
-    /// A failed tool still says that a window of Chromium's own waits over one of the task's tabs: it is often why
-    /// a page stopped. So may one whose tab is not known (the print dialog), which may be another task's.
     private func browserDialogNote(after tool: String, sessionID: UUID?) -> String {
         guard tool != AgentToolCatalog.handleDialog else { return "" }
         let (own, unknownTab) = browserDialogs(sessionID)
@@ -571,14 +509,12 @@ final class BrowserAgentTools {
         return notes.map { "\n" + $0 }.joined()
     }
 
-    /// What the page did besides the tool's own result: a dialog or file chooser now waiting, an
-    /// address the policy refused, or a navigation that ended the snapshot's references.
     private func notices(after tool: String, on page: BrowserAgentPage, sessionID: UUID?, since mark: Int) -> [String] {
         var notices: [String] = []
         if tool != AgentToolCatalog.navigate, tool != AgentToolCatalog.snapshot, page.snapshotCount > 0,
            let url = page.mainFrameNavigation(since: mark) {
             notices.append("The page went to \(url.isEmpty ? "another document" : url) during this \(tool), so the references of "
-                + "snapshot \(page.snapshotCount) of tab \(page.tabID) no longer apply; browser_snapshot gives new ones.")
+                + "snapshot \(page.snapshotCount) of tabId \"\(page.tabID)\" no longer apply; browser_snapshot gives new ones.")
         }
         let blocked = page.takeBlockedNavigations()
         if !blocked.isEmpty {
@@ -603,7 +539,6 @@ final class BrowserAgentTools {
         for request in page.takeExternalApps() {
             notices.append(Self.describe(request))
         }
-        // Only the task's own: another task's window is over that task's tab, not this one's.
         let own = browserDialogs(sessionID).own
         if !own.isEmpty, tool != AgentToolCatalog.handleDialog {
             notices.append(Self.describeBrowserDialog(own) + " browser_handle_dialog with accept false closes it; "
@@ -612,8 +547,6 @@ final class BrowserAgentTools {
         return notices + waits(after: tool, on: page)
     }
 
-    /// What the page waits on now, which a result says whether the tool worked or failed: a JavaScript dialog, a
-    /// permission it asks the person for, a file chooser.
     private func waits(after tool: String, on page: BrowserAgentPage) -> [String] {
         var waits: [String] = []
         if let dialog = page.dialog, tool != AgentToolCatalog.handleDialog {
@@ -632,9 +565,6 @@ final class BrowserAgentTools {
         return waits
     }
 
-    /// Chromium's own windows over the task's tabs, which wait for the person: the passkey dialog, a site's sign-in
-    /// window (HTTP authentication). Chromium ties each to its tab, as Chrome does: the person sees it over the tab
-    /// where a panel shows the tab, and the tab takes no input meanwhile.
     static func describeBrowserDialog(_ windows: [BrowserChromiumWindow]) -> String {
         let described = kinds(of: windows).map { kind in
             let named = name(of: kind, in: windows)
@@ -658,31 +588,26 @@ final class BrowserAgentTools {
             + "browser panel shows that tab; browser_handoff shows the tab to the person."] : [])).joined(separator: " ")
     }
 
-    /// "over tab 32", "over tabs 32 and 39".
     private static func over(_ windows: [BrowserChromiumWindow]) -> String {
-        let tabs = Array(Set(windows.compactMap(\.tab))).sorted().map(String.init)
+        let tabs = Array(Set(windows.compactMap(\.tab))).sorted().map { "\"\($0)\"" }
         return switch tabs.count {
         case 0: "over the browser"
-        case 1: "over tab \(tabs[0])"
-        default: "over tabs \(tabs.dropLast().joined(separator: ", ")) and \(tabs.last!)"
+        case 1: "over tabId \(tabs[0])"
+        default: "over tabIds \(tabs.dropLast().joined(separator: ", ")) and \(tabs.last!)"
         }
     }
 
-    /// Chromium's windows whose tab the browser does not know (the print dialog runs without one): they may be
-    /// another task's, and only the person closes them.
     static func describeUnknownTabDialog(_ windows: [BrowserChromiumWindow]) -> String {
         let names = kinds(of: windows).map { name(of: $0, in: windows) }.joined(separator: " and ")
         return names.prefix(1).uppercased() + names.dropFirst() + " is open in the browser, and which tab opened it is not known, "
             + "so it may be another task's. It waits for the person at this Mac, who alone can close it."
     }
 
-    /// "The page (https://example.com) asks permission for notifications. Only the person can allow it, …"
     static func describe(_ prompt: BrowserPermissionPrompt) -> String {
         "The page (\(prompt.origin)) asks permission for \(prompt.permissions.joined(separator: ", ")). Only the person can "
             + "allow it, in the bar above the page in the browser panel."
     }
 
-    /// What closing those windows does to the page.
     static func closeOutcome(_ windows: [BrowserChromiumWindow]) -> String {
         kinds(of: windows).map { kind in
             switch kind {
@@ -698,7 +623,6 @@ final class BrowserAgentTools {
         windows.reduce(into: []) { if !$0.contains($1.kind) { $0.append($1.kind) } }
     }
 
-    /// "Chromium's passkey dialog “…”", "Chromium's sign-in window for the site's HTTP authentication", …
     private static func name(of kind: BrowserChromiumWindow.Kind, in windows: [BrowserChromiumWindow]) -> String {
         let named = windows.filter { $0.kind == kind && !$0.title.isEmpty }.map(\.title)
         let title = named.isEmpty ? "" : " “\(named.joined(separator: "”, “"))”"
@@ -710,7 +634,6 @@ final class BrowserAgentTools {
         }
     }
 
-    /// What came of the page's request to open another app's address.
     static func describe(_ request: (url: String, app: String?, outcome: BrowserExternalAppOutcome)) -> String {
         let app = request.app ?? "another app"
         switch request.outcome {
@@ -729,12 +652,12 @@ final class BrowserAgentTools {
 
     static func describe(_ dialog: BrowserJavaScriptDialog) -> String {
         let kind = dialog.kind == .beforeUnload ? "leave-page" : dialog.kind.rawValue
-        var text = "A JavaScript \(kind) dialog from \(dialog.origin) is open: “\(dialog.message)”."
+        let trimmedOrigin = dialog.origin.trimmingCharacters(in: .whitespacesAndNewlines)
+        let originClause = trimmedOrigin.isEmpty ? "" : " from \(trimmedOrigin)"
+        var text = "A JavaScript \(kind) dialog\(originClause) is open: “\(dialog.message)”."
         if dialog.kind == .prompt, !dialog.defaultPrompt.isEmpty { text += " Default text: “\(dialog.defaultPrompt)”." }
         return text
     }
-
-    // MARK: - Dispatch
 
     private func perform(_ tool: String, _ arguments: JSONValue, on page: BrowserAgentPage,
                          sessionID: UUID?) async throws -> AgentToolResult {
@@ -750,6 +673,7 @@ final class BrowserAgentTools {
         case AgentToolCatalog.waitFor: try await waitFor(arguments, on: page)
         case AgentToolCatalog.screenshot: try await screenshot(arguments, on: page)
         case AgentToolCatalog.consoleMessages: await consoleMessages(arguments, on: page)
+        case AgentToolCatalog.networkRequests: try await networkRequests(arguments, on: page)
         case AgentToolCatalog.evaluate: try await evaluate(arguments, on: page, sessionID: sessionID)
         case AgentToolCatalog.handleDialog: try handleDialog(arguments, on: page, sessionID: sessionID)
         case AgentToolCatalog.fileUpload: try await fileUpload(arguments, on: page)
@@ -761,21 +685,20 @@ final class BrowserAgentTools {
 
     private func enableDomains(_ page: BrowserAgentPage) async throws {
         guard !page.domainsEnabled else { return }
-        // Runtime replays the console messages logged before it was enabled; Log replays its buffer.
         for domain in ["Page", "Runtime", "Log"] {
             _ = try await send(page, "\(domain).enable")
         }
-        // Frames from other sites (a payment form, an embedded sign-in) answer on sessions of their own.
+        if page.cdp.networkLog != nil {
+            _ = try? await send(page, "Network.enable", [
+                "maxTotalBufferSize": .integer(0), "maxResourceBufferSize": .integer(0), "maxPostDataSize": .integer(1)
+            ])
+        }
         try? await page.cdp.attachFrames()
-        // The files the page shows already; the frame navigations logged since Page.enable follow.
         let mark = page.cdp.eventLogMark
         page.seedFrames(try await send(page, "Page.getFrameTree"), eventMark: mark)
         page.domainsEnabled = true
     }
 
-    /// Lets a `file:` address through when its real path is in the task's folders, the task was let open it
-    /// before, or `allowsFileOutsideFolders` says yes; throws otherwise. `shown` is for a file the page
-    /// already shows.
     private func allowFile(_ address: String, on page: BrowserAgentPage, sessionID: UUID?, shown: Bool = false) async throws {
         guard let path = BrowserAgentWorkspaceFile.realPath(ofFileAddress: address),
               !BrowserAgentWorkspaceFile.isInside(path, roots: page.workspaceRoots) else { return }
@@ -788,13 +711,10 @@ final class BrowserAgentTools {
         openedOutsideFolders[sessionID, default: []].insert(path)
     }
 
-    // MARK: - Tools
-
     private func navigate(_ arguments: JSONValue, on page: BrowserAgentPage, sessionID: UUID?) async throws -> AgentToolResult {
         guard let input = arguments["url"]?.stringValue else {
             throw BrowserAgentToolError("browser_navigate needs a url.")
         }
-        // The panel's address rule, which the host enforces again on every navigation.
         let url: String
         do {
             url = try BrowserURLPolicy.resolve(input)
@@ -804,16 +724,12 @@ final class BrowserAgentTools {
         } catch {
             throw BrowserAgentToolError("\(input) is not an address the browser can open.")
         }
-        // A file outside the task's folders, after `..` and symbolic links, opens only as the task's shell could read it.
         try await allowFile(url, on: page, sessionID: sessionID)
-        // Any other place by its site: a site not allowed for the task asks first.
         let target = BrowserNavigationTarget(url)
         if let sessionID, let allowsNavigation, await !allowsNavigation(sessionID, url, nil) {
             throw BrowserAgentToolError("The person did not allow this task to open \(target.cardText), so the tab did "
                 + "not go there. Do not open it again unless they ask for it.", AgentToolFailure(.refused, retry: .no))
         }
-        // A file the agent opens here, the person allowing it where it lies outside the task's folders, is one a remote
-        // device may see in this tab.
         page.agentOpens(url)
         let mark = page.cdp.eventLogMark
         let blockedMark = page.blockedNavigations.count
@@ -821,10 +737,6 @@ final class BrowserAgentTools {
         do {
             result = try await send(page, "Page.navigate", ["url": .string(url)], timeout: loadTimeout)
         } catch var late as BrowserAgentToolError where late.failure?.kind == .timedOut {
-            // Chromium answers once the navigation is ready to commit or has ended (`PageHandler::Navigate`). With
-            // DevTools attached, as it is on every tab the tools use, it does not stop waiting for a beforeunload handler
-            // that does not return (`ShouldIgnoreUnresponsiveRenderer`), where Chrome goes on after half a second. What
-            // the tab shows and whether the navigation still goes on follow (`failure`).
             late.message = "The browser did not answer Page.navigate to \(url) within "
                 + "\(Self.format(Double(loadTimeout.components.seconds))) seconds. Chromium answers once the response is in "
                 + "and the tab can begin to show the page, or once the navigation fails or another replaces it. Until then "
@@ -834,12 +746,10 @@ final class BrowserAgentTools {
         }
         page.clearRefs()
         if let failure = result["errorText"]?.stringValue, !failure.isEmpty {
-            // The host refuses in its own navigation hook, which Chromium reports as an abort.
             for _ in 0..<10 where page.blockedNavigations.count == blockedMark {
                 try? await Task.sleep(for: .milliseconds(50))
             }
             if page.blockedNavigations.count > blockedMark {
-                // Name what was refused: a redirect can lead somewhere other than `url`.
                 throw BrowserAgentToolError("The browser's address policy blocked "
                     + page.takeBlockedNavigations().joined(separator: ", ") + ".")
             }
@@ -850,7 +760,6 @@ final class BrowserAgentTools {
                 + page.takeBlockedNavigations().joined(separator: ", ") + ".")
         }
         var note = ""
-        // A same-document navigation (a fragment change) has no loader and fires no load event.
         if result["loaderId"]?.stringValue != nil {
             let loaded = await waitForEvent(on: page, after: mark, timeout: loadTimeout) { method, _ in
                 method == "Page.loadEventFired"
@@ -861,8 +770,6 @@ final class BrowserAgentTools {
                 throw BrowserAgentToolError("The browser's address policy blocked "
                     + page.takeBlockedNavigations().joined(separator: ", ") + ".")
             }
-            // Where the page landed is weighed before anything else, a dialog it opened included: the browser reads its
-            // history while a dialog holds the page.
             var weighed: Set<BrowserNavigationTarget> = [target]
             try await weighLanding(await committedAddress(page), of: url, weighed: &weighed, on: page, sessionID: sessionID)
             if page.dialog != nil { throw BrowserAgentDialogOpened() }
@@ -875,8 +782,6 @@ final class BrowserAgentTools {
         return .text("Loaded \(location.url)\nTitle: \(location.title)\(note)")
     }
 
-    /// The address the tab's page committed at, from the browser's own history, which it answers while a dialog holds
-    /// the page; nil when it does not say.
     private func committedAddress(_ page: BrowserAgentPage) async -> String? {
         guard let history = try? await page.cdp.send("Page.getNavigationHistory", [:],
                                                      timeout: min(commandTimeout, Self.tabStateTimeout)),
@@ -885,17 +790,11 @@ final class BrowserAgentTools {
         return entries[Int(index)]["url"]?.stringValue
     }
 
-    /// A navigation that landed somewhere other than where it was allowed to go (a redirect, a script of the page) is
-    /// weighed as one there: a site or a `data:` address by `allowsNavigation`, a file by the task's folders. Declined,
-    /// the page goes: a dialog it opened is dismissed and the tab shows a blank page. `weighed` holds what this call
-    /// already let through.
     private func weighLanding(_ address: String?, of url: String, weighed: inout Set<BrowserNavigationTarget>,
                               on page: BrowserAgentPage, sessionID: UUID?) async throws {
         guard let address, !address.isEmpty, let sessionID else { return }
         let landed = BrowserNavigationTarget(address)
-        // Every file is weighed by its own path: one file in the task's folders allows no other.
         guard landed != .blank, landed == .file || !weighed.contains(landed) else { return }
-        // Chromium's own error page (`chrome-error:`) is no place the page went; any address the browser may open is.
         if case .other = landed,
            BrowserURLPolicy.scheme(of: address).map({ !BrowserURLPolicy.allowedSchemes.contains($0) }) ?? true { return }
         let allowed: Bool
@@ -917,28 +816,22 @@ final class BrowserAgentTools {
             + "so the tab now shows a blank page.", AgentToolFailure(.refused, retry: .no))
     }
 
-    /// The page as an accessibility tree, or with a reference the part of it under that element. A part reads the whole
-    /// page as well, so the references everywhere are what a full snapshot gives. When `query` is set, the tree is
-    /// rendered past the normal display cap and filtered to matching lines with their ancestor containers and nearby
-    /// context, keeping the same `@eN` references.
     private func snapshot(_ arguments: JSONValue, on page: BrowserAgentPage) async throws -> AgentToolResult {
         let scopeRef = arguments["ref"]?.stringValue.map { $0.hasPrefix("@") ? $0 : "@" + $0 }
-        let scope = try scopeRef.map { try element($0, on: page, scopingSnapshot: true) }
-        let query: String?
-        if let rawQueryValue = arguments["query"], rawQueryValue != .null {
-            guard case let .string(rawQuery) = rawQueryValue else {
-                throw BrowserAgentToolError("browser_snapshot query must be a string.",
-                                            AgentToolFailure(.invalidArguments, retry: .withChanges))
-            }
-            let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else {
-                throw BrowserAgentToolError("browser_snapshot query cannot be empty.",
-                                            AgentToolFailure(.invalidArguments, retry: .withChanges))
-            }
-            query = trimmed
-        } else {
-            query = nil
+        let selector = try Self.snapshotText(arguments, "selector")
+        if scopeRef != nil, selector != nil {
+            throw BrowserAgentToolError("browser_snapshot takes ref or selector, not both: pass one of them.",
+                                        AgentToolFailure(.invalidArguments, retry: .withChanges))
         }
+        let interactiveOnly = try Self.snapshotFlag(arguments, "interactiveOnly")
+        let viewportOnly = try Self.snapshotFlag(arguments, "viewportOnly")
+        let wantsDiff = try Self.snapshotFlag(arguments, "diff")
+        let query = try Self.snapshotText(arguments, "query")
+        if wantsDiff, query != nil {
+            throw BrowserAgentToolError("browser_snapshot takes diff or query, not both: diff compares whole snapshots.",
+                                        AgentToolFailure(.invalidArguments, retry: .withChanges))
+        }
+        var scope = try scopeRef.map { try element($0, on: page, scopingSnapshot: true) }
         let maxResults: Int
         if let rawMax = arguments["maxResults"], rawMax != .null {
             let parsed: Int?
@@ -958,43 +851,62 @@ final class BrowserAgentTools {
             maxResults = BrowserAgentSnapshot.defaultMaxSearchResults
         }
         let mark = page.cdp.eventLogMark
-        // On a filled page, the fields that took a value and the text that shows one are left out by node: a code split
-        // over one-digit boxes, or a part of a value, matches no scrubbed string.
         guard let hidden = await vaultSecretNodes(on: page) else {
             throw BrowserAgentToolError("This page holds a password or code, and Yardlet could not tell which parts of it "
                 + "show one, so it does not read the page. Reload it (browser_navigate to its address) or go to another page.",
                 Self.vaultBoundary)
         }
         let read = try await readFrames(page)
+        if let selector { scope = try await selectorElement(selector, on: page) }
+        let scopeName = scopeRef ?? selector.map { "the element matching \"\($0)\"" }
+        let layout = viewportOnly ? try await readLayout(page, owners: read.owners) : nil
+        let viewport = layout.map { BrowserAgentSnapshot.Viewport(offscreen: $0.offscreen, boxed: Set($0.boxes.keys)) }
         let names = page.referenceNames()
         let scrub: (String) -> String = { [unowned self] in VaultSetupText.scrub(self.scrub($0)) }
-        let renderLimit = query == nil ? 60_000 : BrowserAgentSnapshot.searchMaximumRenderLength
+        let renderLimit = query == nil && !interactiveOnly ? 60_000 : BrowserAgentSnapshot.searchMaximumRenderLength
         var rendered = BrowserAgentSnapshot.render(frames: read.frames, maximumLength: renderLimit,
-                                                   hidden: hidden, scrub: scrub, named: names.named,
+                                                   hidden: hidden, viewport: viewport, scrub: scrub, named: names.named,
                                                    nextNumber: names.next)
         var part = ""
         var sourceTruncated = rendered.isTruncated
         var isEmptyContent = rendered.isEmpty
-        if let scope, let scopeRef {
+        if let scope, let scopeName {
             var named = names.named
             for (name, element) in rendered.refs { named[element] = name }
             guard let scoped = BrowserAgentSnapshot.render(scope, in: read.frames, maximumLength: renderLimit,
-                                                           hidden: hidden, scrub: scrub, named: named,
+                                                           hidden: hidden, viewport: viewport, scrub: scrub, named: named,
                                                            nextNumber: rendered.nextNumber) else {
-                throw BrowserAgentToolError("\(scopeRef) has left the page since snapshot \(page.snapshotCount) of tab "
-                    + "\(page.tabID). browser_snapshot without ref gives the current references.",
-                    Self.missingReference(scopeRef, on: page))
+                if let scopeRef {
+                    throw BrowserAgentToolError("\(scopeRef) has left the page since snapshot \(page.snapshotCount) of "
+                        + "tabId \"\(page.tabID)\". browser_snapshot without ref gives the current references.",
+                        Self.missingReference(scopeRef, on: page))
+                }
+                throw BrowserAgentToolError("\(scopeName.prefix(1).uppercased() + scopeName.dropFirst()) is not in the "
+                    + "page's accessibility tree: it is hidden from it, or holds nothing readable. Choose its container, "
+                    + "or browser_snapshot without selector.", AgentToolFailure(.notFound, retry: .withChanges))
             }
             rendered.refs.merge(scoped.refs) { _, inPart in inPart }
             rendered.nextNumber = scoped.nextNumber
             sourceTruncated = scoped.isTruncated
             isEmptyContent = scoped.isEmpty
-            rendered.text = scoped.isEmpty ? "(\(scopeRef) shows nothing readable now: it may be hidden or empty.)" : scoped.text
-            part = ", only \(scopeRef) and what it holds"
+            rendered.text = scoped.isEmpty
+                ? (layout?.offscreen.contains(scope) == true ? "(\(scopeName) is outside the viewport now.)"
+                    : "(\(scopeName) shows nothing readable now: it may be hidden or empty.)")
+                : scoped.text
+            part = ", only \(scopeName) and what it holds"
+        }
+        if viewportOnly { part += ", only what the viewport shows" }
+        if interactiveOnly {
+            part += ", interactive elements only"
+            if !isEmptyContent {
+                let kept = BrowserAgentSnapshot.interactive(rendered.text)
+                isEmptyContent = kept.isEmpty
+                rendered.text = kept.isEmpty
+                    ? "(No interactive elements" + (viewportOnly ? " in the viewport" : "") + ".)"
+                    : query == nil ? Self.cappedInteractive(kept) : kept
+            }
         }
         if let query {
-            // Scrub the assembled tree (including joined text and setup URIs) before matching so
-            // query cannot act as an oracle against redacted credentials or vault values.
             let searchable = isEmptyContent ? "" : await resultScrub.outputText(rendered.text)
             let filtered = BrowserAgentSnapshot.filter(searchable, query: query, maxResults: maxResults,
                                                        sourceTruncated: sourceTruncated)
@@ -1007,19 +919,126 @@ final class BrowserAgentTools {
                 part += ", \(filtered.matchCount) \(filtered.matchCount == 1 ? "match" : "matches") for \"\(query)\""
             }
         }
+        let previous = page.lastSnapshot
+        let navigated = page.navigatedSinceSnapshot || page.refsEndedByNavigation
         page.replaceRefs(rendered.refs, frameOwners: read.owners, eventMark: mark, nextNumber: rendered.nextNumber)
+        let key = Self.snapshotKey(scope: scope, interactiveOnly: interactiveOnly, viewportOnly: viewportOnly)
+        let lines = rendered.text.components(separatedBy: "\n")
+        page.lastSnapshot = query == nil ? BrowserAgentPage.KeptSnapshot(key: key, lines: lines, number: page.snapshotCount) : nil
+        if wantsDiff {
+            let earlier = page.snapshotCount - 1
+            if earlier == 0 {
+                part += ", in full: there is no earlier snapshot of this tab to compare"
+            } else if navigated {
+                part += ", in full: the page navigated since snapshot \(earlier)"
+            } else if let previous, previous.number == earlier, previous.key == key {
+                let difference = BrowserAgentSnapshot.difference(from: previous.lines, to: lines)
+                part += ", changes since snapshot \(earlier)"
+                rendered.text = difference.text.isEmpty ? "(Nothing changed since snapshot \(earlier).)"
+                    : "\(difference.added) added, \(difference.removed) removed, \(difference.changed) changed "
+                        + "(+ added, - removed, ~ changed):\n" + difference.text
+            } else if let previous, previous.number == earlier {
+                part += ", in full: snapshot \(earlier) read another part or with other options"
+            } else {
+                part += ", in full: snapshot \(earlier) was a search, which is not kept for comparing"
+            }
+        }
         let location = try await pageLocation(page)
-        return .text("Page URL: \(location.url)\nPage title: \(location.title)\nSnapshot \(page.snapshotCount) of tab \(page.tabID)"
+        return .text("Page URL: \(location.url)\nPage title: \(location.title)\nSnapshot \(page.snapshotCount) of tabId \"\(page.tabID)\""
             + "\(part)\n\n\(rendered.text)")
     }
 
-    /// How long one frame's tree may take; a frame that does not answer in time is left out of the snapshot.
+    private static func cappedInteractive(_ text: String) -> String {
+        BrowserAgentSnapshot.capped(text, maximumLength: 60_000, note: "… The page has more interactive elements than one "
+            + "snapshot holds; the rest was left out. Scroll and use viewportOnly, or read a part with ref.")
+    }
+
+    private static func snapshotKey(scope: BrowserAgentSnapshot.Ref?, interactiveOnly: Bool, viewportOnly: Bool) -> String {
+        let part = scope.map { "\($0.session ?? "")#\($0.node)" } ?? "page"
+        return "\(part)|\(interactiveOnly ? "interactive" : "all")|\(viewportOnly ? "viewport" : "page")"
+    }
+
+    private static func snapshotFlag(_ arguments: JSONValue, _ name: String) throws -> Bool {
+        guard let value = arguments[name], value != .null else { return false }
+        guard case let .bool(flag) = value else {
+            throw BrowserAgentToolError("browser_snapshot \(name) must be true or false.",
+                                        AgentToolFailure(.invalidArguments, retry: .withChanges))
+        }
+        return flag
+    }
+
+    private static func snapshotText(_ arguments: JSONValue, _ name: String) throws -> String? {
+        guard let value = arguments[name], value != .null else { return nil }
+        guard case let .string(raw) = value else {
+            throw BrowserAgentToolError("browser_snapshot \(name) must be a string.",
+                                        AgentToolFailure(.invalidArguments, retry: .withChanges))
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw BrowserAgentToolError("browser_snapshot \(name) cannot be empty.",
+                                        AgentToolFailure(.invalidArguments, retry: .withChanges))
+        }
+        return trimmed
+    }
+
+    private func selectorElement(_ selector: String, on page: BrowserAgentPage) async throws -> BrowserAgentSnapshot.Ref {
+        let document = try await send(page, "DOM.getDocument", ["depth": .integer(0)])
+        guard let root = document["root"]?["nodeId"]?.integerValue else {
+            throw BrowserAgentToolError("The page has no document to search for \"\(selector)\" yet.",
+                                        AgentToolFailure(.notFound, retry: .later))
+        }
+        let found: JSONValue
+        do {
+            found = try await send(page, "DOM.querySelector", ["nodeId": .integer(root), "selector": .string(selector)])
+        } catch let error as BrowserAgentToolError where error.message.hasPrefix("The browser refused DOM.querySelector") {
+            throw BrowserAgentToolError("browser_snapshot selector \"\(selector)\" is not a valid CSS selector.",
+                                        AgentToolFailure(.invalidArguments, retry: .withChanges))
+        }
+        guard let node = found["nodeId"]?.integerValue, node != 0 else {
+            throw BrowserAgentToolError("No element on the page matches \"\(selector)\" (the selector reads the top frame "
+                + "only). browser_snapshot with query finds text in every frame.",
+                AgentToolFailure(.notFound, retry: .withChanges, details: ["selector": .string(selector)]))
+        }
+        let described = try await send(page, "DOM.describeNode", ["nodeId": .integer(node)])
+        guard let backend = described["node"]?["backendNodeId"]?.integerValue else {
+            throw BrowserAgentToolError("No element on the page matches \"\(selector)\".",
+                                        AgentToolFailure(.notFound, retry: .withChanges))
+        }
+        return BrowserAgentSnapshot.Ref(node: Int(backend), session: nil)
+    }
+
+    private func readLayout(_ page: BrowserAgentPage, owners: [String: BrowserAgentSnapshot.Ref],
+                            shown: BrowserAgentBox? = nil) async throws -> BrowserAgentLayout {
+        let metrics = try await send(page, "Page.getLayoutMetrics")
+        let viewport = metrics["cssLayoutViewport"] ?? metrics["cssVisualViewport"]
+        let area = shown ?? BrowserAgentBox(x: viewport?["pageX"]?.doubleValue ?? 0, y: viewport?["pageY"]?.doubleValue ?? 0,
+                                            width: viewport?["clientWidth"]?.doubleValue ?? 0,
+                                            height: viewport?["clientHeight"]?.doubleValue ?? 0)
+        let devicePixels = BrowserAgentLayout.devicePixels(in: metrics)
+        var layout = BrowserAgentLayout()
+        layout.owners = Set(owners.values)
+        layout.add(try await send(page, "DOMSnapshot.captureSnapshot", BrowserAgentLayout.captureParameters,
+                                  timeout: loadTimeout), session: nil, shown: area, devicePixels: devicePixels)
+        var pending = page.cdp.frameSessions
+        var placedAny = true
+        while placedAny, !pending.isEmpty {
+            placedAny = false
+            for session in pending {
+                guard let owner = owners[session.id], let frame = layout.frames[owner] else { continue }
+                pending.removeAll { $0.id == session.id }
+                placedAny = true
+                guard !frame.shown.isNone,
+                      let held = try? await send(page, "DOMSnapshot.captureSnapshot", BrowserAgentLayout.captureParameters,
+                                                 session: session.id, timeout: Self.frameTimeout) else { continue }
+                layout.add(held, session: session.id, frameContent: frame.content, shown: frame.shown,
+                           devicePixels: devicePixels)
+            }
+        }
+        return layout
+    }
+
     private static let frameTimeout: Duration = .seconds(5)
 
-    /// The page's accessibility trees, frame by frame (Chromium gives each document its own): the main frame, the
-    /// frames that render in its process (by `frameId`), and each frame from another site on its own session
-    /// (`BrowserFrameSession`) with the frames of its process. Each frame is placed under the iframe that holds it
-    /// (`DOM.getFrameOwner`), and `owners` keeps where each other-site frame's iframe is, for its coordinates.
     private func readFrames(_ page: BrowserAgentPage) async throws
         -> (frames: [BrowserAgentSnapshot.Frame], owners: [String: BrowserAgentSnapshot.Ref]) {
         let main = try await send(page, "Accessibility.getFullAXTree")
@@ -1049,7 +1068,6 @@ final class BrowserAgentTools {
         return (frames, owners)
     }
 
-    /// The frames below `root` that render in the same process as it: each one's tree, under its iframe.
     private func addProcessFrames(of session: String?, root: Int, to frames: inout [BrowserAgentSnapshot.Frame],
                                   skipping remote: Set<String>, on page: BrowserAgentPage) async {
         guard let tree = try? await send(page, "Page.getFrameTree", session: session, timeout: Self.frameTimeout),
@@ -1085,6 +1103,7 @@ final class BrowserAgentTools {
         } else {
             throw BrowserAgentToolError("browser_click needs a ref from browser_snapshot, or x and y.")
         }
+        page.showsCue(BrowserAgentCue(action: .click, x: point.x, y: point.y))
         let button = arguments["button"]?.stringValue ?? "left"
         guard ["left", "right", "middle"].contains(button) else {
             throw BrowserAgentToolError("button must be left, right, or middle.")
@@ -1125,14 +1144,13 @@ final class BrowserAgentTools {
         } catch let error as BrowserAgentToolError where !error.message.contains(" is stale") {
             throw BrowserAgentToolError("\(ref) cannot take keyboard focus, so it is not a text field.")
         }
-        // A password or one-time code field is a sign-in of the task's own.
         let kind = try await call(page, ref: ref, element: element, function: """
             function() {
-              \(VaultPageScripts.codeFieldTests)
+              \(VaultPageScripts.passwordFieldTests)
               if (this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement) {
                 if (this.readOnly || this.disabled) return 'readonly';
                 this.select();
-                return this.type === 'password' || looksLikeCodeField(this) ? 'signIn' : 'field';
+                return isPasswordField(this) || looksLikeCodeField(this) ? 'signIn' : 'field';
               }
               if (this.isContentEditable) {
                 const range = document.createRange();
@@ -1177,7 +1195,6 @@ final class BrowserAgentTools {
             throw BrowserAgentToolError("The clipboard holds what a password manager copied for the person, so Yardlet does not "
                 + "paste it for you. Fill a saved sign-in with browser_fill_credential, or type the text.")
         }
-        // Text going into a password field key by key is a sign-in of the task's own, as `browser_type`'s is.
         if press.insertsText, sessionID != nil, takesOwnProfile != nil,
            await VaultPageScripts.focusMayBePassword(page.cdp, timeout: commandTimeout) {
             try await takeOwnProfile(sessionID, on: page, how: "pressed keys in a password field", undone: "no key was pressed",
@@ -1204,15 +1221,13 @@ final class BrowserAgentTools {
                 let viewport = try await viewport(page)
                 point = (viewport.width / 2, viewport.height / 2)
             }
-            // Chromium answers a wheel event once the tab's compositor has handled it, which a tab that draws no frame
-            // never does, as it never answers a screenshot (`capture`).
+            page.showsCue(BrowserAgentCue(action: .scroll, x: point.x, y: point.y))
             _ = try await askingForFrames(page) {
                 try await self.send(page, "Input.dispatchMouseEvent", [
                     "type": .string("mouseWheel"), "x": .number(point.x), "y": .number(point.y),
                     "deltaX": .number(deltaX), "deltaY": .number(deltaY)
                 ])
             }
-            // Wheel scrolling finishes asynchronously in the compositor.
             try? await Task.sleep(for: .milliseconds(150))
         }
         let position = try await evaluateValue(page, "[Math.round(scrollX), Math.round(scrollY), "
@@ -1261,42 +1276,99 @@ final class BrowserAgentTools {
     private func waitFor(_ arguments: JSONValue, on page: BrowserAgentPage) async throws -> AgentToolResult {
         let appears = arguments["text"]?.stringValue
         let disappears = arguments["textGone"]?.stringValue
-        guard appears != nil || disappears != nil else {
+        let selector = arguments["selector"]?.stringValue
+        let visible = arguments["visible"]?.boolValue == true
+        let networkIdle = arguments["networkIdle"]?.boolValue == true
+        if let selector, selector.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw BrowserAgentToolError("browser_wait_for's selector is empty; give a CSS selector such as \"#results li\".",
+                                        AgentToolFailure(.invalidArguments, retry: .withChanges))
+        }
+        if visible, selector == nil {
+            throw BrowserAgentToolError("browser_wait_for's visible applies to a selector; give one.",
+                                        AgentToolFailure(.invalidArguments, retry: .withChanges))
+        }
+        guard appears != nil || disappears != nil || selector != nil || networkIdle else {
             guard let seconds = arguments["time"]?.doubleValue, seconds >= 0 else {
-                throw BrowserAgentToolError("browser_wait_for needs text, textGone, or time.")
+                throw BrowserAgentToolError("browser_wait_for needs text, textGone, selector, networkIdle, or time.")
             }
             let capped = min(seconds, 30)
-            try? await Task.sleep(for: .milliseconds(Int(capped * 1000)))
+            try await Task.sleep(for: .milliseconds(Int(capped * 1000)))
             return .text("Waited \(Self.format(capped)) seconds.")
+        }
+        var network: BrowserNetworkLog?
+        if networkIdle {
+            guard let log = page.cdp.networkLog else {
+                throw BrowserAgentToolError("This browser does not record the tab's network requests, so it cannot wait for "
+                    + "the network to go idle.")
+            }
+            network = log
         }
         let timeout = min(max(arguments["timeout"]?.doubleValue ?? 10, 0), 60)
         let deadline = ContinuousClock.now + .milliseconds(Int(timeout * 1000))
         let wanted = [appears, disappears].compactMap { $0 }
         var reading: PageTextReading?
         while true {
-            let read = try await readPageText(page, showing: wanted, after: reading)
-            reading = read
-            let appeared = appears == nil || read.shown.first == true
-            let gone = disappears == nil || read.shown.last == false
-            if appeared && gone {
-                let parts = [appears.map { "\"\($0)\" appeared" }, disappears.map { "\"\($0)\" is gone" }].compactMap { $0 }
-                return .text(parts.joined(separator: " and ") + ".")
+            var appeared = true, gone = true
+            if !wanted.isEmpty {
+                let read = try await readPageText(page, showing: wanted, after: reading)
+                reading = read
+                appeared = appears == nil || read.shown.first == true
+                gone = disappears == nil || read.shown.last == false
+            }
+            var matched = true
+            if let selector { matched = try await selectorMatches(selector, visible: visible, on: page) }
+            let idle = network.map(networkIsIdle) ?? true
+            if appeared && gone && matched && idle {
+                let parts = [
+                    appears.map { "\"\($0)\" appeared" }, disappears.map { "\"\($0)\" is gone" },
+                    selector.map { "\"\($0)\" \(visible ? "is visible" : "is on the page")" },
+                    networkIdle ? "the network is idle" : nil
+                ].compactMap { $0 }
+                return .text(parts.joined(separator: " and ").prefix(1).uppercased()
+                    + parts.joined(separator: " and ").dropFirst() + ".")
             }
             guard ContinuousClock.now < deadline else {
-                throw await unmetWait(appears: appeared ? nil : appears, disappears: gone ? nil : disappears, after: timeout,
-                                      text: read.text, on: page)
+                throw await unmetWait(appears: appeared ? nil : appears, disappears: gone ? nil : disappears,
+                                      selector: matched ? nil : selector, visible: visible,
+                                      network: idle ? nil : network, after: timeout, text: reading?.text, on: page)
             }
-            try? await Task.sleep(for: pollInterval)
+            try Task.checkCancellation()
+            try await Task.sleep(for: pollInterval)
         }
     }
 
-    /// What `browser_wait_for` and `browser_handoff` watch: the visible text (`innerText`) of the page and of the frames
-    /// in it from its own origin, which a script of the page can read. A frame from another origin is not in it.
-    ///
-    /// Called with the signature the page gave at the last look (`seen`, null at the first), it answers
-    /// `[signature, text]`, or `[signature]` when the text is the same: a wait looks every fraction of a second, and
-    /// sending, decoding and matching a long page's text at each look kept Yardlet's main thread busy. The signature
-    /// is the text's length and a 53-bit hash of it (cyrb53).
+    var networkQuietWindow: Duration = .milliseconds(500)
+
+    private func networkIsIdle(_ log: BrowserNetworkLog) -> Bool {
+        guard log.inFlightCount == 0, let since = log.idleSince else { return false }
+        return ContinuousClock.now - since >= networkQuietWindow
+    }
+
+    static let selectorFunction = """
+        (selector, visible) => {
+          let element;
+          try { element = document.querySelector(selector); } catch (error) { return { invalid: String(error && error.message || error) }; }
+          if (!element) return { found: false };
+          if (!visible) return { found: true, visible: true };
+          const box = element.getBoundingClientRect();
+          const style = getComputedStyle(element);
+          const shown = box.width > 0 && box.height > 0 && style.visibility !== 'hidden' && style.visibility !== 'collapse'
+            && style.display !== 'none'
+            && (typeof element.checkVisibility !== 'function' || element.checkVisibility({ visibilityProperty: true }));
+          return { found: true, visible: shown };
+        }
+        """
+
+    private func selectorMatches(_ selector: String, visible: Bool, on page: BrowserAgentPage) async throws -> Bool {
+        let literal = (try? JSONEncoder().encode(selector)).map { String(decoding: $0, as: UTF8.self) } ?? "\"\""
+        let value = try await evaluateValue(page, "(\(Self.selectorFunction))(\(literal), \(visible))")
+        if let invalid = value["invalid"]?.stringValue {
+            throw BrowserAgentToolError("“\(selector)” is not a valid CSS selector: \(invalid)",
+                                        AgentToolFailure(.invalidArguments, retry: .withChanges))
+        }
+        return value["found"]?.boolValue == true && value["visible"]?.boolValue == true
+    }
+
     static let pageTextFunction = """
         (seen) => {
           const texts = [];
@@ -1325,21 +1397,15 @@ final class BrowserAgentTools {
         }
         """
 
-    /// How the text waits read the page, for their results and the tool's description.
     static let pageTextRule = "the visible text of the page and of its frames from the same origin, ignoring case and "
         + "runs of spaces"
 
-    /// The page's text as a text wait matches it, each run of whitespace one space, and which of the texts the wait
-    /// looks for it shows (`shows(_:in:)`), in their order.
     private struct PageTextReading: Sendable {
-        /// The page's signature of the text (`pageTextFunction`); nil when the page gave none.
         let signature: String?
         let text: String
         let shown: [Bool]
     }
 
-    /// Reads the page's text (`pageTextFunction`) and which of `wanted` it shows. The page sends the text only when it
-    /// changed since `last`, and a changed text is matched off the main actor.
     private func readPageText(_ page: BrowserAgentPage, showing wanted: [String],
                               after last: PageTextReading?) async throws -> PageTextReading {
         let seen = last?.signature.flatMap { try? JSONEncoder().encode($0) }.map { String(decoding: $0, as: UTF8.self) }
@@ -1359,39 +1425,36 @@ final class BrowserAgentTools {
         text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
-    /// Whether the page's text shows `wanted`, as Playwright's text matching reads it: a part of the text, ignoring case
-    /// and runs of whitespace.
     nonisolated static func shows(_ wanted: String, in pageText: String) -> Bool {
         let wanted = collapsed(wanted)
         return wanted.isEmpty || pageText.range(of: wanted, options: .caseInsensitive) != nil
     }
 
-    /// A text wait that ran out, with what the page shows now: its address and whether it loaded, its text (scrubbed
-    /// (`scrub(_:)`), cut, and left out on a page that holds a password or code), and a frame from another origin
-    /// that shows the text, which the wait does not read.
-    private func unmetWait(appears: String?, disappears: String?, after timeout: Double, text: String,
+    private func unmetWait(appears: String?, disappears: String?, selector: String? = nil, visible: Bool = false,
+                           network: BrowserNetworkLog? = nil, after timeout: Double, text: String?,
                            on page: BrowserAgentPage) async -> BrowserAgentToolError {
-        let wanted = [appears.map { "“\($0)” to appear" }, disappears.map { "“\($0)” to disappear" }].compactMap { $0 }
-        var lines = ["Waited \(Self.format(timeout)) seconds for \(wanted.joined(separator: " and ")) in \(Self.pageTextRule); "
-            + (wanted.count > 1 ? "neither happened." : "it did not.")]
+        let textWanted = [appears.map { "“\($0)” to appear" }, disappears.map { "“\($0)” to disappear" }].compactMap { $0 }
+        let wanted = (textWanted.isEmpty ? [] : [textWanted.joined(separator: " and ") + " in \(Self.pageTextRule)"])
+            + [selector.map { "an element matching “\($0)”" + (visible ? " to be visible" : " to be on the page") },
+               network.map { _ in "the network to go idle (no XHR or fetch request in flight for "
+                + "\(Int(networkQuietWindow / .milliseconds(1))) ms)" }]
+                .compactMap { $0 }
+        let count = textWanted.count + (selector == nil ? 0 : 1) + (network == nil ? 0 : 1)
+        var lines = ["Waited \(Self.format(timeout)) seconds for \(wanted.joined(separator: " and ")); "
+            + (count == 1 ? "it did not." : count == 2 ? "neither happened." : "none of them happened.")]
+        if let network {
+            let urls = network.inFlightURLs
+            lines.append("\(urls.count) XHR or fetch request" + (urls.count == 1 ? " is" : "s are") + " still in flight"
+                + (urls.isEmpty ? "." : ": " + urls.prefix(5).joined(separator: ", ") + (urls.count > 5 ? ", …" : "") + "."))
+        }
         var loaded = true
         if let state = try? await evaluateValue(page, "[location.href, document.title, document.readyState]").arrayValue?
             .compactMap(\.stringValue), state.count == 3 {
             loaded = state[2] == "complete"
             lines.append("The page is at \(state[0]) (“\(state[1])”)" + (loaded ? " and has loaded." : ", still loading."))
         }
-        let shown = await resultScrub.text(text)
-        if vaultObservationRefusal(page, AgentToolCatalog.waitFor) != nil {
-            lines.append("The page holds a password or code, so its text is not shown here.")
-        } else if let disappears, let range = shown.range(of: Self.collapsed(disappears), options: .caseInsensitive) {
-            let start = shown.index(range.lowerBound, offsetBy: -150, limitedBy: shown.startIndex) ?? shown.startIndex
-            let end = shown.index(range.upperBound, offsetBy: 150, limitedBy: shown.endIndex) ?? shown.endIndex
-            lines.append("It is still in the page's text: “\(start == shown.startIndex ? "" : "…")\(shown[start..<end])"
-                + "\(end == shown.endIndex ? "" : "…")”")
-        } else {
-            lines.append(shown.isEmpty ? "The page shows no text."
-                : shown.count > 1_000 ? "Its text now, the first 1,000 of \(shown.count) characters: “\(shown.prefix(1_000))…”"
-                : "Its text now: “\(shown)”")
+        if let text {
+            await describeText(text, disappears: disappears, on: page, into: &lines)
         }
         if let appears {
             for session in page.cdp.frameSessions.prefix(10) {
@@ -1405,14 +1468,38 @@ final class BrowserAgentTools {
                 break
             }
         }
-        // A page still loading can show the text in a moment; on a loaded page, the same wait is no likelier to.
         return BrowserAgentToolError(lines.joined(separator: "\n"), AgentToolFailure(.timedOut, retry: loaded ? .withChanges : .later,
             details: ["seconds": .number(timeout), "loaded": .bool(loaded)]))
+    }
+
+    private func describeText(_ text: String, disappears: String?, on page: BrowserAgentPage,
+                              into lines: inout [String]) async {
+        let shown = await resultScrub.text(text)
+        if vaultObservationRefusal(page, AgentToolCatalog.waitFor) != nil {
+            lines.append("The page holds a password or code, so its text is not shown here.")
+        } else if let disappears, let range = shown.range(of: Self.collapsed(disappears), options: .caseInsensitive) {
+            let start = shown.index(range.lowerBound, offsetBy: -150, limitedBy: shown.startIndex) ?? shown.startIndex
+            let end = shown.index(range.upperBound, offsetBy: 150, limitedBy: shown.endIndex) ?? shown.endIndex
+            lines.append("It is still in the page's text: “\(start == shown.startIndex ? "" : "…")\(shown[start..<end])"
+                + "\(end == shown.endIndex ? "" : "…")”")
+        } else {
+            lines.append(shown.isEmpty ? "The page shows no text."
+                : shown.count > 1_000 ? "Its text now, the first 1,000 of \(shown.count) characters: “\(shown.prefix(1_000))…”"
+                : "Its text now: “\(shown)”")
+        }
     }
 
     private func screenshot(_ arguments: JSONValue, on page: BrowserAgentPage) async throws -> AgentToolResult {
         let format = arguments["format"]?.stringValue ?? "png"
         guard ["png", "jpeg"].contains(format) else { throw BrowserAgentToolError("format must be png or jpeg.") }
+        let annotate: Bool
+        switch arguments["annotate"] {
+        case nil, .null?: annotate = false
+        case .bool(let flag)?: annotate = flag
+        default:
+            throw BrowserAgentToolError("browser_screenshot annotate must be true or false.",
+                                        AgentToolFailure(.invalidArguments, retry: .withChanges))
+        }
         if let refusal = vaultObservationRefusal(page, AgentToolCatalog.screenshot, linked: false) {
             throw BrowserAgentToolError(refusal, Self.vaultBoundary)
         }
@@ -1420,7 +1507,6 @@ final class BrowserAgentTools {
         let visual = metrics["cssVisualViewport"]
         let pageX = visual?["pageX"]?.doubleValue ?? 0
         let pageY = visual?["pageY"]?.doubleValue ?? 0
-        // Images are made at one pixel per CSS pixel, whatever the display scale.
         let pixelRatio = try await evaluateValue(page, "devicePixelRatio").doubleValue ?? 1
         let scale = 1 / max(pixelRatio, 0.1)
         var params: [String: JSONValue] = ["format": .string(format)]
@@ -1438,7 +1524,6 @@ final class BrowserAgentTools {
         } else if fullPage {
             let content = metrics["cssContentSize"]
             pageHeight = content?["height"]?.doubleValue ?? 0
-            // The view drawn for the capture is a GPU texture, at most 16,384 device pixels a side.
             let most = ((16_384 - 4) / max(pixelRatio, 0.1)).rounded(.down)
             clip = (0, 0, min(content?["width"]?.doubleValue ?? 0, most), min(pageHeight, most))
             params["captureBeyondViewport"] = .bool(true)
@@ -1452,9 +1537,10 @@ final class BrowserAgentTools {
             "x": .number(clip.x), "y": .number(clip.y), "width": .number(clip.width),
             "height": .number(clip.height), "scale": .number(scale)
         ])
+        let marking = annotate ? try await annotationMarks(on: page, in: BrowserAgentBox(x: clip.x, y: clip.y,
+                                                                                         width: clip.width, height: clip.height))
+            : nil
         let shot = try await CredentialText.covering(page.cdp, when: hidesCredentials, wait: loadTimeout * 2) {
-            // A picture of a filled page can show a value however the page draws it again (a field of its own, a canvas,
-            // a code in boxes), which no cover of the filled fields reaches; asked again in case it was filled meanwhile.
             if let refusal = vaultObservationRefusal(page, AgentToolCatalog.screenshot, linked: false) {
                 throw BrowserAgentToolError(refusal, Self.vaultBoundary)
             }
@@ -1462,8 +1548,6 @@ final class BrowserAgentTools {
             return fullPage ? try await drawn(atLeast: (clip.width, clip.height), pixelRatio: pixelRatio, on: page, capture)
                 : try await capture()
         }
-        // Capturing beyond the viewport lays the page out for the moment as Chromium likes, which drops an emulated
-        // phone's touch points; the emulation goes back as it was.
         if fullPage, let emulation = page.emulation() { try? await page.emulate(emulation) }
         guard let data = shot["data"]?.stringValue else { throw BrowserAgentToolError("The browser returned no image.") }
         if let read = setupsPictured, let vault, vault.isAllowedBuild, vault.isEnabled, let image = Data(base64Encoded: data) {
@@ -1478,17 +1562,107 @@ final class BrowserAgentTools {
                     + "manager and then fills its first code, without showing you the key.")
             }
         }
+        var marked = 0
+        if let marking {
+            page.replaceRefs(marking.refs, frameOwners: marking.owners, eventMark: marking.eventMark,
+                             nextNumber: marking.nextNumber)
+            page.lastSnapshot = BrowserAgentPage.KeptSnapshot(
+                key: Self.snapshotKey(scope: nil, interactiveOnly: true, viewportOnly: false), lines: marking.lines,
+                number: page.snapshotCount)
+            marked = page.snapshotCount
+        }
         let location = try? await pageLocation(page)
         var text = "Screenshot of \(location?.url ?? "the page"), \(Self.format(clip.width))×\(Self.format(clip.height)) CSS pixels."
         if pageHeight > clip.height { text += " The page is \(Self.format(pageHeight)) CSS pixels tall; this is its top." }
-        return AgentToolResult(content: [.image(data: data, mimeType: "image/\(format)"), .text(text)])
+        var picture = data
+        if let marking {
+            let drawn: Data?
+            if marking.marks.isEmpty {
+                drawn = nil
+            } else if let marksPicture, let image = Data(base64Encoded: data) {
+                drawn = await marksPicture(image, format, marking.marks, clip.width)
+            } else {
+                drawn = nil
+            }
+            if let drawn { picture = drawn.base64EncodedString() }
+            text += "\n" + Self.legend(marking.marks, names: marking.names, snapshot: marked, tabID: page.tabID,
+                                       drawn: drawn != nil, dropped: marking.dropped)
+        }
+        return AgentToolResult(content: [.image(data: picture, mimeType: "image/\(format)"), .text(text)])
     }
 
-    /// `Page.captureScreenshot`, which Chromium answers from the next frame the tab's view presents; it keeps a hidden
-    /// tab drawing while it captures, and answers in a few milliseconds. A capture that waits longer asks the tab for
-    /// frames (`askingForFrames`). One that times out
-    /// while the page answers other calls says the tab drew no picture, and whether frames of the page came
-    /// meanwhile, rather than that the browser did not answer.
+    static let maximumMarks = 150
+
+    struct Marking {
+        var marks: [BrowserAgentMark]
+        var names: [String]
+        var dropped: Int
+        var refs: [String: BrowserAgentSnapshot.Ref]
+        var owners: [String: BrowserAgentSnapshot.Ref]
+        var eventMark: Int
+        var nextNumber: Int
+        var lines: [String]
+    }
+
+    private func annotationMarks(on page: BrowserAgentPage, in clip: BrowserAgentBox) async throws -> Marking {
+        let mark = page.cdp.eventLogMark
+        guard let hidden = await vaultSecretNodes(on: page) else {
+            throw BrowserAgentToolError("This page holds a password or code, and Yardlet could not tell which parts of it "
+                + "show one, so it does not mark the picture. Take the screenshot without annotate, or reload the page.",
+                Self.vaultBoundary)
+        }
+        let read = try await readFrames(page)
+        let names = page.referenceNames()
+        let scrub: (String) -> String = { [unowned self] in VaultSetupText.scrub(self.scrub($0)) }
+        let rendered = BrowserAgentSnapshot.render(frames: read.frames, maximumLength: BrowserAgentSnapshot.searchMaximumRenderLength,
+                                                   hidden: hidden, scrub: scrub, named: names.named, nextNumber: names.next)
+        let layout = try await readLayout(page, owners: read.owners, shown: clip)
+        let interactive = BrowserAgentSnapshot.interactive(rendered.text)
+        var marking = Marking(marks: [], names: [], dropped: 0, refs: rendered.refs, owners: read.owners, eventMark: mark,
+                              nextNumber: rendered.nextNumber,
+                              lines: interactive.isEmpty ? ["(No interactive elements.)"]
+                                  : Self.cappedInteractive(interactive).components(separatedBy: "\n"))
+        for line in interactive.split(separator: "\n") {
+            guard let ref = BrowserAgentSnapshot.reference(in: line), let target = BrowserAgentSnapshot.target(of: line),
+                  BrowserAgentSnapshot.isMarkable(target.role), let element = rendered.refs[String(ref)],
+                  let box = layout.boxes[element] else { continue }
+            let shown = box.intersection(clip)
+            guard !shown.isNone, shown.width >= 2, shown.height >= 2 else { continue }
+            guard marking.marks.count < Self.maximumMarks else {
+                marking.dropped += 1
+                continue
+            }
+            marking.marks.append(BrowserAgentMark(label: String(ref), box: shown.moved(-clip.x, -clip.y)))
+            let name = target.name.map { " " + BrowserAgentSnapshot.quotedName(String($0.prefix(80))) } ?? ""
+            marking.names.append("\(ref) \(target.role)\(name)")
+        }
+        return marking
+    }
+
+    private static func legend(_ marks: [BrowserAgentMark], names: [String], snapshot: Int, tabID: BrowserTabID, drawn: Bool,
+                               dropped: Int) -> String {
+        guard !marks.isEmpty else {
+            return "No element you can act on shows in this picture, so nothing is marked. Its references are those of "
+                + "snapshot \(snapshot) of tabId \"\(tabID)\"."
+        }
+        var lines: [String]
+        if drawn {
+            lines = ["Yardlet marked \(marks.count) \(marks.count == 1 ? "element" : "elements") you can act on with a box and "
+                + "its reference, drawn on this picture only (the page is unchanged). The references are those of snapshot "
+                + "\(snapshot) of tabId \"\(tabID)\", which this screenshot took:"]
+            lines += names
+        } else {
+            lines = ["Yardlet could not draw on this picture; these are the elements you can act on in it, with their boxes "
+                + "in the picture's CSS pixels (x, y, width, height). The references are those of snapshot \(snapshot) of "
+                + "tabId \"\(tabID)\", which this screenshot took:"]
+            lines += zip(names, marks).map { name, mark in
+                "\(name) at \(format(mark.box.x)), \(format(mark.box.y)), \(format(mark.box.width)), \(format(mark.box.height))"
+            }
+        }
+        if dropped > 0 { lines.append("… \(dropped) more were left unmarked; capture one part with ref to mark fewer.") }
+        return lines.joined(separator: "\n")
+    }
+
     private func capture(_ page: BrowserAgentPage, _ params: [String: JSONValue]) async throws -> JSONValue {
         let started = ContinuousClock.now
         do {
@@ -1511,10 +1685,6 @@ final class BrowserAgentTools {
         }
     }
 
-    /// Runs `command` while asking the tab for a frame every `frameAskInterval`, as a panel coming on screen asks
-    /// (`BrowserHostClient.askForFrame`): Chromium answers some commands only once the tab's compositor draws (a
-    /// screenshot) or has handled the input (a wheel event), and a page that does not change draws nothing of its own.
-    /// A command answered at once asks nothing.
     private func askingForFrames<T>(_ page: BrowserAgentPage, _ command: () async throws -> T) async throws -> T {
         let asking = Task { @MainActor in
             while !Task.isCancelled {
@@ -1526,37 +1696,24 @@ final class BrowserAgentTools {
         return try await command()
     }
 
-    /// Chromium captures beyond the viewport by drawing the view at the capture's size for the moment
-    /// (`PageHandler::CaptureScreenshot` sets the view's size), but CEF's windowless view keeps the size
-    /// Yardlet gives it, so the page's first screen repeated down the image. The tab is drawn at the
-    /// capture's size here instead, with the page's layout viewport held at its size by device metrics
-    /// emulation as Chromium's capture holds it, so the page lays out as before; then both go back.
     private func drawn<T>(atLeast size: (width: Double, height: Double), pixelRatio: Double, on page: BrowserAgentPage,
                           _ capture: () async throws -> T) async throws -> T {
         guard let viewport = page.viewport() else { return try await capture() }
-        // An emulated screen size already holds the layout viewport at the view's size (one CSS pixel a point).
         let emulated = page.emulation() != nil
-        // CSS pixels to the view's points (the page's zoom); the host's view has whole points.
         let points = emulated ? 1 : pixelRatio / max(viewport.scale, 0.1)
         var drawn = viewport
         drawn.width = max(viewport.width, (size.width * points).rounded(.up))
         drawn.height = max(viewport.height, (size.height * points).rounded(.up))
         guard drawn != viewport else { return try await capture() }
-        // The tab's own hold, outside the page's dialogs and in the order of its emulation changes: an end that does not
-        // go through is owed and applied when the tab is next shown or used, so the override never stays behind.
         if !emulated { try await page.holdLayout(width: viewport.width, height: viewport.height) }
         page.resize(to: drawn)
         let result: Result<T, any Error>
         do { result = .success(try await capture()) } catch { result = .failure(error) }
-        // The panel's size again, unless the panel resized the tab meanwhile; the view first, so the page
-        // is never laid out at the drawn size.
         if page.viewport() == drawn { page.resize(to: viewport) }
         if !emulated { await page.releaseLayout() }
         return try result.get()
     }
 
-    /// The Claude app's `resize_window` in the Browser pane: a preset or a custom size, and the color scheme, on the
-    /// tab, which the agent's turn end clears (`taskTurnEnded`).
     private func resize(_ arguments: JSONValue, on page: BrowserAgentPage) async throws -> AgentToolResult {
         let preset = arguments["preset"]?.stringValue
         let width = arguments["width"]?.doubleValue
@@ -1606,8 +1763,6 @@ final class BrowserAgentTools {
         return .text(parts.joined(separator: ". ") + ".")
     }
 
-    /// Hands the tab to the person and waits: for their Done or Decline in the panel's bar, for `text` on the page,
-    /// for the end of the agent's turn, or for the timeout, after which the tab stays theirs and a call waits again.
     private func handOff(_ arguments: JSONValue, on page: BrowserAgentPage, sessionID: UUID?) async throws -> AgentToolResult {
         guard let reason = arguments["reason"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty else {
             throw BrowserAgentToolError("browser_handoff needs a reason: what the person is to do in the tab.")
@@ -1620,9 +1775,16 @@ final class BrowserAgentTools {
             throw BrowserAgentToolError("This browser cannot hand a tab to the person.")
         }
         let notice = Self.handoffNotice(started.handoff.id)
-        if started.isNew, let sessionID {
+        if let sessionID {
             handoffNotices[sessionID, default: []].insert(notice)
-            handoffs?.handoffStarted(session: sessionID, tabKey: page.tabKey, reason: started.handoff.reason, notice: notice)
+            if started.isNew {
+                let code = await BrowserHandoffCode.probe(page.cdp)
+                if !page.isClosed(), let current = page.handoff(), current.id == started.handoff.id, current.answer == nil,
+                   handoffNotices[sessionID]?.contains(notice) == true {
+                    handoffs?.handoffStarted(session: sessionID, tabKey: page.tabKey, reason: current.reason, notice: notice,
+                                             code: code)
+                }
+            }
         }
         let start = ContinuousClock.now
         var reading: PageTextReading?
@@ -1638,7 +1800,15 @@ final class BrowserAgentTools {
                 handoffs?.handoffEnded(notice: notice)
                 throw BrowserAgentToolError("The tab closed before the person answered.")
             }
-            switch page.handoff()?.answer {
+            guard let current = page.handoff(), current.id == started.handoff.id else {
+                if let sessionID { handoffNotices[sessionID]?.remove(notice) }
+                return .text("Your turn ended before the person answered, after \(waited()); the handoff has ended since.")
+            }
+            if current.outlivedTurn {
+                return .text("Your turn ended before the person answered, after \(waited()). The tab stays handed to them, "
+                    + "with its bar in the panel; when they press Done or Decline, Yardlet tells you in a message.")
+            }
+            switch current.answer {
             case .done?:
                 end()
                 let location = try? await pageLocation(page)
@@ -1654,6 +1824,9 @@ final class BrowserAgentTools {
             case .turnEnded?:
                 end()
                 return .text("The task's turn ended before the person answered; the tab is no longer handed to them.")
+            case .codeEntered(let site)?:
+                end()
+                return .text(BrowserHandoffCode.enteredLine(site) + " " + BrowserHandoffCode.enteredNote)
             case nil:
                 break
             }
@@ -1667,7 +1840,8 @@ final class BrowserAgentTools {
             }
             if ContinuousClock.now - start >= timeout {
                 return .text("The person has not answered after \(waited()). The tab stays handed to them, with its bar in "
-                    + "the panel, until they answer or your turn ends; browser_handoff on this tab waits again.")
+                    + "the panel, until they answer; browser_handoff on this tab waits again. If your turn ends first, "
+                    + "Yardlet tells you their answer in a message.")
             }
             try? await Task.sleep(for: max(pollInterval, .milliseconds(250)))
         }
@@ -1676,8 +1850,6 @@ final class BrowserAgentTools {
     private func consoleMessages(_ arguments: JSONValue, on page: BrowserAgentPage) async -> AgentToolResult {
         let onlyErrors = arguments["onlyErrors"]?.boolValue == true
         var lines: [String] = []
-        // What a document the vault filled logged stays out: its scripts had the values, in whatever form they log
-        // them, and a later document's messages are no safer for them once the values' scrub has lapsed.
         let log = page.cdp.eventLog
         let documents = page.vaultFills.documents
         var inFilled = page.vaultFills.holdsFirstDocument(
@@ -1722,6 +1894,51 @@ final class BrowserAgentTools {
         return .text(header + recent.joined(separator: "\n") + note)
     }
 
+    private func networkRequests(_ arguments: JSONValue, on page: BrowserAgentPage) async throws -> AgentToolResult {
+        guard let log = page.cdp.networkLog else {
+            throw BrowserAgentToolError("This browser does not record the tab's network requests.")
+        }
+        let sinceNavigation = arguments["sinceNavigation"]?.boolValue ?? true
+        let failedOnly = arguments["failedOnly"]?.boolValue == true
+        let filter = arguments["filter"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let recorded = log.requests(sinceNavigation: sinceNavigation)
+        let shown = recorded.filter { request in
+            (!failedOnly || request.failed) && (filter.isEmpty
+                || request.url.range(of: filter, options: .caseInsensitive) != nil
+                || request.resourceType.range(of: filter, options: .caseInsensitive) != nil)
+        }
+        let total = log.count
+        if arguments["clear"]?.boolValue == true { log.clear() }
+        let scope = sinceNavigation ? "since the page's latest navigation" : "recorded for this tab"
+        let matching = filter.isEmpty ? "" : " matching “\(filter)”"
+        func requests(_ count: Int) -> String { (failedOnly ? "failed " : "") + (count == 1 ? "request" : "requests") + matching }
+        guard !shown.isEmpty else {
+            return .text("No \(requests(0)) \(scope)." + (recorded.isEmpty && !sinceNavigation ? " Requests are recorded "
+                + "from the first browser tool call on this tab, the latest \(BrowserNetworkLog.capacity)." : ""))
+        }
+        let lines = await resultScrub.texts(shown.map(Self.describe)).map {
+            $0.count > 600 ? String($0.prefix(600)) + "…" : $0
+        }
+        let header = "\(shown.count) \(requests(shown.count)) \(scope) (of the latest \(total) recorded, at most "
+            + "\(BrowserNetworkLog.capacity)):"
+        return .text(([header] + lines).joined(separator: "\n"))
+    }
+
+    nonisolated static func describe(_ request: BrowserNetworkLog.Request) -> String {
+        let outcome: String
+        if let failure = request.failure {
+            outcome = "failed: \(failure)"
+        } else if let status = request.status {
+            outcome = String(status)
+        } else {
+            outcome = request.finished ? "finished" : "pending"
+        }
+        var line = "\(request.method) \(request.url) → \(outcome), \(request.resourceType)"
+        if request.fromCache { line += ", from cache" }
+        if let duration = request.duration { line += ", \(Int(duration.rounded())) ms" }
+        return line
+    }
+
     private func evaluate(_ arguments: JSONValue, on page: BrowserAgentPage, sessionID: UUID?) async throws -> AgentToolResult {
         guard let function = arguments["function"]?.stringValue, !function.trimmingCharacters(in: .whitespaces).isEmpty else {
             throw BrowserAgentToolError("browser_evaluate needs a function.")
@@ -1729,15 +1946,11 @@ final class BrowserAgentTools {
         if let refusal = vaultObservationRefusal(page, AgentToolCatalog.evaluate) {
             throw BrowserAgentToolError(refusal, Self.vaultBoundary)
         }
-        // A script can sign in too, without typing into a field: a task in the default profile takes one of its own
-        // before a script runs on a page that may be signing in, by a password or code field in any of its frames.
         if sessionID != nil, takesOwnProfile != nil,
            await VaultPageScripts.holdsSignInField(page.cdp, timeout: commandTimeout) {
             try await takeOwnProfile(sessionID, on: page, what: "what its page scripts do", how: "page script",
                                      undone: "the function did not run", again: "call browser_evaluate again")
         }
-        // A later fill of this document, of one a linked tab shows, or of one they load while either shows such a
-        // document, asks the person first.
         let document = try? await send(page, "Page.getFrameTree")["frameTree"]?["frame"]?["loaderId"]?.stringValue
         page.vaultFills.noteScript(in: document)
         await page.noteScriptInLinkedTabs()
@@ -1751,7 +1964,6 @@ final class BrowserAgentTools {
                 "returnByValue": .bool(true), "awaitPromise": .bool(true), "userGesture": .bool(true)
             ], session: element.session, ref: ref)
         } else {
-            // A function is called; any other expression is returned as it is.
             let expression = "(async () => { const value = (\n\(function)\n); "
                 + "return typeof value === 'function' ? await value() : await value; })()"
             result = try await send(page, "Runtime.evaluate", [
@@ -1767,7 +1979,6 @@ final class BrowserAgentTools {
         return .text(text.count > 50_000 ? String(text.prefix(50_000)) + "\n… (cut at 50,000 characters)" : text)
     }
 
-    /// Each action runs on the tab its own input names, else on the task's active tab at that moment.
     private func batch(_ arguments: JSONValue, sessionID: UUID) async -> AgentToolResult {
         guard let actions = arguments["actions"]?.arrayValue, !actions.isEmpty else {
             return .error("browser_batch needs a non-empty actions list.")
@@ -1781,15 +1992,19 @@ final class BrowserAgentTools {
             let result: AgentToolResult
             var page: BrowserAgentPage?
             if !AgentToolCatalog.batchableNames.contains(name) {
-                result = name == AgentToolCatalog.batch
-                    ? .failure("A batch cannot contain another batch.", .invalidArguments, retry: .withChanges)
-                    : .failure("Unknown browser tool \"\(name)\". A batch runs these: "
-                        + AgentToolCatalog.batchableNames.joined(separator: ", ") + ".", .unknownTool, retry: .withChanges,
-                        details: ["tool": .string(name)])
+                let runs = "A batch runs these: " + AgentToolCatalog.batchableNames.joined(separator: ", ") + "."
+                if name == AgentToolCatalog.batch {
+                    result = .failure("A batch cannot contain another batch.", .invalidArguments, retry: .withChanges)
+                } else if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    result = .failure("Missing action \"name\" (each action uses {\"name\": \"...\", \"input\": {...}}). "
+                        + runs, .invalidArguments, retry: .withChanges)
+                } else {
+                    result = .failure("Unknown browser tool \"\(name)\". " + runs, .unknownTool, retry: .withChanges,
+                                      details: ["tool": .string(name)])
+                }
             } else if case .object = input, let definition = AgentToolCatalog.definition(named: name),
                       let invalid = AgentToolArgumentCheck.failure(tool: name, arguments: ToolJSON(input),
                                                                    schema: definition.inputSchema) {
-                // Each action's input is checked against its tool's schema, as a call of its own is.
                 result = invalid
             } else if case .object = input {
                 let ran = await runNamingTab(name, input, sessionID: sessionID)
@@ -1800,7 +2015,7 @@ final class BrowserAgentTools {
             }
             for part in result.content {
                 if case .text(let text) = part {
-                    content.append(.text("\(number). \(name)\(result.isError ? " failed" : ""): \(text)"))
+                    content.append(.text("\(number). \(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "action" : name)\(result.isError ? " failed" : ""): \(text)"))
                 } else {
                     content.append(part)
                 }
@@ -1809,8 +2024,6 @@ final class BrowserAgentTools {
             let skippedText = "\(skipped) later action\(skipped == 1 ? " was" : "s were") not run."
             if result.isError {
                 if skipped > 0 { content.append(.text("Stopped at action \(number); \(skippedText)")) }
-                // The failed action's failure is the batch's, with what ran before it as its message. A batch that holds a
-                // picture keeps to its content, which a harness shows in place of structured content.
                 guard var failure = result.failure,
                       content.allSatisfy({ if case .text = $0 { true } else { false } }) else {
                     return AgentToolResult(content: content, isError: true)
@@ -1820,7 +2033,6 @@ final class BrowserAgentTools {
                 return .failure(content.compactMap { if case .text(let text) = $0 { text } else { nil } }.joined(separator: "\n"),
                                 failure)
             }
-            // A dialog pauses the page, so the rest would only fail; the agent answers it first.
             if page?.dialog != nil, skipped > 0 {
                 content.append(.text("Stopped after action \(number) because a dialog is open; \(skippedText)"))
                 return AgentToolResult(content: content)
@@ -1835,7 +2047,6 @@ final class BrowserAgentTools {
         }
         let (windows, unknownTab) = browserDialogs(sessionID)
         if page.dialog == nil, let sessionID, !windows.isEmpty {
-            // Only the person can finish a passkey request, a sign-in or printing; the agent can only let it go.
             guard !accept else {
                 throw BrowserAgentToolError(Self.describeBrowserDialog(windows) + " Only the person at this Mac can complete it; "
                     + "browser_handle_dialog with accept false closes it.")
@@ -1848,7 +2059,6 @@ final class BrowserAgentTools {
             return .text("Closed \(names); " + Self.closeOutcome(windows) + "." + passkey)
         }
         if page.dialog == nil, let prompt = page.permissionPrompt {
-            // A permission is the person's to allow; the agent can only let the request go, as the bar's Close does.
             guard !accept else {
                 throw BrowserAgentToolError(Self.describe(prompt) + " browser_handoff asks the person; browser_handle_dialog "
                     + "with accept false closes the request.", AgentToolFailure(.refused, retry: .withChanges))
@@ -1859,8 +2069,7 @@ final class BrowserAgentTools {
                 + "requests are closed three times in a row is refused for a while without asking.")
         }
         guard let dialog = page.answerDialog(accept: accept, text: arguments["promptText"]?.stringValue) else {
-            // Another task's window, or one whose tab is not known, is not this task's to close.
-            throw BrowserAgentToolError("No JavaScript dialog is open in tab \(page.tabID)." + (unknownTab.isEmpty ? ""
+            throw BrowserAgentToolError("No JavaScript dialog is open in tabId \"\(page.tabID)\"." + (unknownTab.isEmpty ? ""
                 : " " + Self.describeUnknownTabDialog(unknownTab) + " browser_handle_dialog does not close it."),
                 AgentToolFailure(.notFound, retry: .withChanges, details: ["tabId": .string(String(page.tabID))]))
         }
@@ -1869,14 +2078,12 @@ final class BrowserAgentTools {
     }
 
     private func fileUpload(_ arguments: JSONValue, on page: BrowserAgentPage) async throws -> AgentToolResult {
-        // The chooser a click on a file input opens reaches Yardlet a moment after the click's result: in a batch, the
-        // upload right after the click waits for it.
         let deadline = ContinuousClock.now + fileChooserWait
         while page.fileDialog == nil, page.dialog == nil, ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(50))
         }
         guard let chooser = page.fileDialog else {
-            throw BrowserAgentToolError("No file chooser is open in tab \(page.tabID), and none opened within "
+            throw BrowserAgentToolError("No file chooser is open in tabId \"\(page.tabID)\", and none opened within "
                 + "\(Self.format(Double(fileChooserWait.components.seconds))) seconds. A click on the page's file input (or "
                 + "the button that opens it) opens one, and that click's result says so; browser_file_upload then answers it.",
                 AgentToolFailure(.notFound, retry: .withChanges, details: ["tabId": .string(String(page.tabID))]))
@@ -1890,8 +2097,6 @@ final class BrowserAgentTools {
             throw BrowserAgentToolError("This file chooser takes one \(chooser.mode == .openFolder ? "folder" : "file").")
         }
         var paths = try requested.map { try BrowserAgentWorkspaceFile.resolve($0, roots: page.workspaceRoots, mode: chooser.mode) }
-        // A file goes as a copy read from the path just checked; a folder or a place to save stays a path, a
-        // folder only when no link in it leads out of the task's folders.
         if chooser.mode == .open || chooser.mode == .openMultiple {
             let checked = paths, roots = page.workspaceRoots, folder = uploadFolder
             paths = try await Task.detached(priority: .userInitiated) {
@@ -1914,20 +2119,15 @@ final class BrowserAgentTools {
             .joined(separator: ", ") + ".")
     }
 
-    // MARK: - Helpers
-
     func dispatch(_ press: BrowserAgentKeyPress, on page: BrowserAgentPage) async throws {
         for event in press.keyEvents(macEditingCommands: usesMacEditingCommands) {
             _ = try await send(page, "Input.dispatchKeyEvent", event)
         }
     }
 
-    /// The element a reference names in the tab's latest snapshot. An element keeps its reference in later snapshots
-    /// while it is on the page, and a navigation ends them all; the errors say which snapshot is the latest and why the
-    /// reference is not in it. For a snapshot of one element's part, they point to a snapshot of the whole page.
     func element(_ ref: String, on page: BrowserAgentPage, scopingSnapshot: Bool = false) throws -> BrowserAgentSnapshot.Ref {
         let normalized = ref.hasPrefix("@") ? ref : "@" + ref
-        let latest = "snapshot \(page.snapshotCount) of tab \(page.tabID)"
+        let latest = "snapshot \(page.snapshotCount) of tabId \"\(page.tabID)\""
         let missing = Self.missingReference(ref, on: page)
         let retake = scopingSnapshot ? "browser_snapshot without ref" : "browser_snapshot"
         if let node = page.refs[normalized] {
@@ -1939,7 +2139,7 @@ final class BrowserAgentTools {
             return node
         }
         if page.snapshotCount == 0 {
-            throw BrowserAgentToolError("There is no snapshot of tab \(page.tabID) yet, so \(ref) means nothing. Call "
+            throw BrowserAgentToolError("There is no snapshot of tabId \"\(page.tabID)\" yet, so \(ref) means nothing. Call "
                 + "\(retake) first and use its references.", missing)
         }
         if page.refsEndedByNavigation {
@@ -1950,12 +2150,11 @@ final class BrowserAgentTools {
             throw BrowserAgentToolError("\(ref) is not in \(latest), the latest: an earlier snapshot gave it to an element "
                 + "that has left the page or is no longer shown. \(retake) gives the current references.", missing)
         }
-        throw BrowserAgentToolError("No snapshot of tab \(page.tabID) gave \(ref): they gave @e1 to @e\(page.nextRefNumber - 1) "
+        throw BrowserAgentToolError("No snapshot of tabId \"\(page.tabID)\" gave \(ref): they gave @e1 to @e\(page.nextRefNumber - 1) "
             + "so far, and \(latest) is the latest." + (scopingSnapshot ? " \(retake) gives the current references." : ""),
             missing)
     }
 
-    /// A reference that names nothing on the page now: a new snapshot gives the current ones.
     static func missingReference(_ ref: String, on page: BrowserAgentPage) -> AgentToolFailure {
         AgentToolFailure(.notFound, retry: .withChanges, details: [
             "ref": .string(ref), "tabId": .string(String(page.tabID)), "latestSnapshot": .integer(Int64(page.snapshotCount))
@@ -1969,7 +2168,6 @@ final class BrowserAgentTools {
         return (box.x + box.width / 2, box.y + box.height / 2)
     }
 
-    /// Brings the element into view: in a frame from another site, each iframe that holds it first, outermost first.
     private func scrollIntoView(_ ref: String, _ element: BrowserAgentSnapshot.Ref, on page: BrowserAgentPage) async throws {
         for owner in try frameOwners(of: element, ref: ref, on: page).reversed() {
             _ = try await send(page, "DOM.scrollIntoViewIfNeeded", ["backendNodeId": .integer(Int64(owner.node))],
@@ -1979,7 +2177,6 @@ final class BrowserAgentTools {
                            session: element.session, ref: ref)
     }
 
-    /// The iframes that hold an element of a frame from another site, innermost first.
     private func frameOwners(of element: BrowserAgentSnapshot.Ref, ref: String, on page: BrowserAgentPage) throws
         -> [BrowserAgentSnapshot.Ref] {
         var owners: [BrowserAgentSnapshot.Ref] = []
@@ -1994,8 +2191,6 @@ final class BrowserAgentTools {
         return owners
     }
 
-    /// The element's box in the tab's viewport CSS pixels. A frame from another site gives its elements' boxes in its
-    /// own viewport, which starts at the content box of the iframe that holds it.
     private func bounds(of ref: String, element: BrowserAgentSnapshot.Ref, on page: BrowserAgentPage) async throws
         -> (x: Double, y: Double, width: Double, height: Double) {
         let quads = try await send(page, "DOM.getContentQuads", ["backendNodeId": .integer(Int64(element.node))],
@@ -2029,7 +2224,6 @@ final class BrowserAgentTools {
         return id
     }
 
-    /// Calls a function with the element as `this` and returns its JSON result.
     private func call(_ page: BrowserAgentPage, ref: String, element: BrowserAgentSnapshot.Ref, arguments: [JSONValue] = [],
                       function: String) async throws -> JSONValue {
         let objectID = try await objectID(ref: ref, element: element, on: page)
@@ -2080,9 +2274,6 @@ final class BrowserAgentTools {
         }
     }
 
-    /// Sends a CDP command. With a ref, a missing node reads as a stale reference. A JavaScript
-    /// dialog that opens meanwhile pauses the page, and with it the command's answer, so the wait
-    /// ends there (`BrowserAgentDialogOpened`) instead of at the command's time limit.
     func send(
         _ page: BrowserAgentPage, _ method: String, _ params: [String: JSONValue] = [:], session: String? = nil,
         timeout: Duration? = nil, ref: String? = nil
@@ -2096,13 +2287,10 @@ final class BrowserAgentTools {
                             answered: answered)
         } catch BrowserDevToolsError.protocolError(_, let error) {
             let message = error["message"]?.stringValue ?? error.readableText ?? "unknown error"
-            // A node that is gone, or the frame session it was in (the frame navigated or closed).
             if let ref, message.localizedCaseInsensitiveContains("node") || message.localizedCaseInsensitiveContains("session") {
                 throw BrowserAgentToolError("\(ref) is stale: the page changed since the last snapshot. Call "
                     + "browser_snapshot again.", Self.missingReference(ref, on: page))
             }
-            // The document the command ran in is gone: the page went to another one meanwhile, which ends the
-            // execution contexts (and the objects) the command named.
             if Self.endsWithItsDocument(message) {
                 if let ref {
                     throw BrowserAgentToolError("\(ref) is stale: the page went to another document while \(method) ran. "
@@ -2116,7 +2304,6 @@ final class BrowserAgentTools {
         }
     }
 
-    /// The errors Chromium gives a command whose execution context, or an object in it, went with its document.
     static func endsWithItsDocument(_ message: String) -> Bool {
         ["Cannot find context with specified id", "Execution context was destroyed",
          "Cannot find default execution context", "Could not find object with given id"]
@@ -2165,7 +2352,6 @@ final class BrowserAgentTools {
             ?? object["type"]?.stringValue ?? ""
     }
 
-    /// A `Runtime.RemoteObject` returned by value, as text.
     private static func valueText(_ object: JSONValue?) -> String {
         guard let object else { return "undefined" }
         if let value = object["value"] {

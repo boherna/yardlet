@@ -1,17 +1,6 @@
 import Foundation
 
-/// A shared transcript's activity (`HarnessActivity`) as the card it converges on (plan M12b):
-/// - Claude Code's Bash call is the command line, also while the CLI tracks it as a task
-///   (`local_bash`): the line stops the task while it runs (2026-10-16);
-/// - any other provider subtask is the subagent card, opened and stopped by the provider's own
-///   route (B8);
-/// - a call that carries the file change it made (Claude Code's Edit and Write, an ACP or Pi edit)
-///   is the file change card, its lines in the Codex diff box (B11);
-/// - every other call is the tool card.
-/// The card reads only what is projected here, not the activity itself.
 enum ConversationActivityProjection {
-    /// Claude Code's shell tool. Its call names the command (`HarnessActivity.detail`) apart from
-    /// its other arguments.
     static let claudeShellTools: Set<String> = ["Bash"]
 
     static func kind(
@@ -31,9 +20,9 @@ enum ConversationActivityProjection {
                 isBackground: activity.isBackground == true, model: subtask.model
             ))
         }
-        if let diff = activity.diff {
+        if activity.diff != nil {
             return .fileChange(ConversationFileChange(
-                rows: [ConversationFileChangeProjection.row(for: diff, phase: phase, workspaceURL: nil)],
+                rows: activity.diffs.map { ConversationFileChangeProjection.row(for: $0, phase: phase, workspaceURL: nil) },
                 handoffs: [],
                 errorMessage: phase == .failed ? activity.output : nil,
                 isApproved: isApproved,
@@ -52,27 +41,25 @@ enum ConversationActivityProjection {
         if let run = ConversationAgentRunProjection.subagent(from: activity, phase: phase, isApproved: isApproved) {
             return .subagent(run)
         }
-        // Claude Code names a connector's tool in the call's kind, Antigravity in its kind or title.
         let allowsBarePrefix = activity.kind.isEmpty || activity.kind.lowercased() == "other"
         let connector = ConnectorToolLabels.shared.label(forHarnessTool: activity.kind)
             ?? ConnectorToolLabels.shared.label(forHarnessTool: activity.title,
                                                 allowsBareServerPrefix: allowsBarePrefix)
+        let widget = phase == .completed && connector == nil ? ConversationWidget.of(activity) : nil
         return .tool(ConversationTool(
             kind: .activity(activity.kind), name: activity.title, input: activity.input,
             output: activity.output, isBackground: activity.isBackground == true, isApproved: isApproved,
-            detail: legacyDetail(activity), images: activity.images ?? [],
+            detail: legacyDetail(activity), images: widget == nil ? activity.images ?? [] : [],
             connector: connector?.label,
             view: phase == .completed ? connector.flatMap { connector in
                 ConversationConnectorView.of(tool: connector.name, label: connector.label,
                                              arguments: MCPAppArguments.parse(activity.input),
                                              harnessResult: ConversationConnectorView.textResult(activity.output))
             } : nil,
-            widget: phase == .completed && connector == nil ? ConversationWidget.of(activity) : nil
+            widget: widget
         ))
     }
 
-    /// Claude Code's Bash call, and a shell task the CLI reported without the call that started it
-    /// (its description is all it names), as a command; nil for any other activity.
     private static func claudeShellCommand(
         _ activity: HarnessActivity, phase: ConversationItemPhase, isApproved: Bool
     ) -> ConversationCommand? {
@@ -95,8 +82,6 @@ enum ConversationActivityProjection {
         )
     }
 
-    /// What "Copy item details" copies for an activity: its title, what it was given, what it
-    /// returned and the file it changed.
     static func copyDetails(_ activity: HarnessActivity) -> String? {
         let parts = [activity.title, activity.input ?? activity.detail, activity.output, activity.diff?.path]
             .compactMap { $0 }
@@ -104,12 +89,10 @@ enum ConversationActivityProjection {
         return parts.isEmpty ? nil : parts.joined(separator: "\n")
     }
 
-    /// The one text an activity without separate input and output carries.
     private static func legacyDetail(_ activity: HarnessActivity) -> String? {
         activity.hasSeparatedContent ? nil : activity.detail
     }
 
-    /// The command card reads a status word, as Codex sends one.
     private static func statusWord(_ phase: ConversationItemPhase) -> String {
         switch phase {
         case .running: "inProgress"

@@ -3,193 +3,114 @@ import Observation
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// The pane of one of a task's side-panel browser tabs. It shows that tab of the shared browser host
-/// (see `BrowserHostClient` for when the tab and the host live and end), opening it when the host has
-/// none for it yet, and routes the tab's dialogs, downloads and find results to native UI. The pane
-/// stays while the panel goes from one browser tab to another, and shows the next (`followPanel(_:)`).
 @MainActor
 @Observable
 final class BrowserHostPaneController {
     let session: UUID
-    /// The task's workspace, whose side panel holds the tab and which opens it in the host.
     @ObservationIgnored let workspace: TaskWorkspaceState
-    /// The side-panel tab this pane shows.
     private(set) var key: UUID
     var addressInput = ""
     var isEditingAddress = false
-    /// What the pane last put in the address field; while the field still holds it, the person has
-    /// not typed there.
+    var preparedVault: VaultCenter?
+    @ObservationIgnored var vaultIfPrepared: @MainActor () -> VaultCenter? = { MacAgentToolService.ifPrepared?.vault }
+    @ObservationIgnored var vaultOncePrepared: @MainActor () async -> VaultCenter = { await MacAgentToolService.prepared().vault }
+    @ObservationIgnored var vaultAdoptionWhenPrepared: Task<Void, Never>?
     @ObservationIgnored private var placedAddress = ""
-    /// The address field's suggestions while the person types (`BrowserAddressAutocomplete`).
     @ObservationIgnored private(set) lazy var autocomplete = BrowserAddressAutocomplete(
         history: { MacBrowserHost.shared.addressHistory }, service: MacBrowserHost.shared.searchSuggest)
-    /// The text the pane itself last put in the address field for a suggestion, which is no typing.
     @ObservationIgnored private var placedFieldText: String?
-    /// The address field's selection before its last edit, which tells a deletion from typing.
     @ObservationIgnored private var selectionBeforeEdit: NSRange?
     private(set) var title = ""
     private(set) var isLoading = false
-    /// The tab shows no page and the person has not asked for one: its start page lies over it (`showsStartPage`).
     private(set) var isBlankPage = true
     private(set) var canGoBack = false
     private(set) var canGoForward = false
-    /// What the error card and "Unavailable" say: the shown tab's page failed to load (it shows the
-    /// failed address), its renderer crashed, or the tab could not be created.
     private(set) var errorMessage: String?
-    /// The address `errorMessage` failed at; a page committing at another address clears it.
     @ObservationIgnored private var errorAddress: String?
-    /// A load error whose page has not committed yet: it becomes the card when the failed address
-    /// commits, and a notice when loading ends with the earlier page still shown.
     @ObservationIgnored private var pendingError: (address: String, message: String)?
     private(set) var notice: String?
-    /// The tab's page does not respond (`BrowserTab.unresponsive`): Chrome's "Page Unresponsive" with
-    /// Wait and Reload.
     private(set) var isUnresponsive = false
-    /// The tab's renderer ended (`BrowserTab.crash`): the Codex app's "This page crashed" with Chrome's
-    /// error code, until the page loads again.
     private(set) var crash: BrowserTabCrash?
     private(set) var isAgentDriving = false
-    /// The agent holds the shown tab (`BrowserTab.isAgentHolding`): the page keeps the person's clicks, keys and
-    /// scrolls out, and a glow and a Take control pill lie over it (`BrowserAgentHoldOverlay`).
     private(set) var isAgentHolding = false
-    /// Counts the person's presses and keys the hold kept from the page, for the pill to answer them.
     private(set) var heldPresses = 0
-    /// The screen size the shown tab's page is emulated at, and who chose it (`BrowserTab.emulation`), for the
-    /// Viewport menu.
     private(set) var emulation: BrowserViewportEmulation?
-    /// The agent handed the shown tab to the person and waits for their answer (`BrowserTab.handoff`): a bar above
-    /// the page with its reason, Done and Decline.
     private(set) var handoff: BrowserHandoff?
-    /// What the shown tab's page asks permission for (`BrowserTab.permissionPrompt`): Chrome's permission
-    /// bubble, as a bar above the page.
     private(set) var permissionPrompt: BrowserPermissionPrompt?
-    /// Another app's address the page asked to open (`BrowserTab.externalAppQuestion`): Chrome's "Open ‹app›?",
-    /// as a bar above the page, with its "Always allow" box.
     private(set) var externalAppQuestion: BrowserExternalAppQuestion?
     var alwaysAllowExternalApp = false
-    /// The shown tab's JavaScript dialog (`BrowserTab.javaScriptDialog`), drawn over the page as Chrome draws a tab's
-    /// dialog over its tab: only this tab waits on it, the rest of the window stays the person's, and it stays with the
-    /// tab while another is shown.
     private(set) var javaScriptDialog: BrowserJavaScriptDialog?
-    /// What a prompt's field holds.
     var dialogText = ""
-    /// The dialog takes the keyboard: the page had it when the dialog came, as a tab's dialog takes its page's focus.
     private(set) var dialogTakesKeyboard = false
-    /// The shown tab's file chooser (`BrowserTab.fileDialog`). One the person's input opened opens over the panel;
-    /// one the agent's input opened waits in a bar, for the agent (`browser_file_upload`) or for the person to open,
-    /// so it takes no keyboard from what the person is doing.
     private(set) var fileDialog: BrowserFileDialog?
     private(set) var fileDialogByAgent = false
-    /// Shows a file chooser over the panel (the system's open and save panels; QA fixtures put their own).
     @ObservationIgnored var fileChooser: any BrowserFileChooserPresenting = BrowserFileChooserPanel()
-    /// Pop-ups the page opened without a click, which the browser blocked (`BrowserTab.blockedPopups`): Chrome's
-    /// "Pop-ups blocked" in the address field, from which the person opens one.
     private(set) var blockedPopupRequests: [BrowserBlockedPopup] = []
     var blockedPopups: [String] { blockedPopupRequests.map(\.url) }
     private(set) var popupsAllowed = false
-    /// The vault (docs/BROWSER_VAULT_DESIGN.md §8): what the person signed in with, offered for saving;
-    /// the vault filling this tab for an agent (the header says so); a passkey being made; a new item's draft.
     var vaultOffer: BrowserVaultSaveOffer?
     var isVaultFilling = false
     var isMakingPasskey = false
     var vaultDraft: BrowserVaultDraft?
-    /// "Import from Another Browser…" from the page's menu, while its sheet is open.
     var loginImport: BrowserLoginImportRequest?
-    /// Two-factor codes (§14): a code field to fill the current code into; a setup QR code to save.
     var vaultCodeOffer: BrowserVaultCodeOffer?
     var vaultSetupOffer: BrowserVaultSetupOffer?
-    /// Strong passwords (§15): an empty new-password field to suggest one for; the page whose password field
-    /// has the focus (the page menu offers one there); the pages the bar showed on, where it does not show
-    /// again; the item a password made in a tab was presaved in, which submitting the form completes.
     var vaultPasswordOffer: BrowserVaultPasswordOffer?
     @ObservationIgnored var focusedPasswordPage: String?
     @ObservationIgnored var offeredPasswordPages: Set<String> = []
-    /// Sign-in focus (§6.1): a bar beside the page offering a saved account at an empty username or password field,
-    /// as Chrome's and Safari's at-the-field suggestion does. Clicking Fill is what fills; focus alone never fills.
-    /// The pages the person dismissed with Not Now, so the bar does not keep reappearing on the same page.
     var vaultSignInOffer: BrowserVaultSignInOffer?
     @ObservationIgnored var dismissedSignInPages: Set<String> = []
     @ObservationIgnored var madePassword: BrowserVaultMadePassword?
-    /// A sign-in's earlier step in a tab (§17): the username typed or the item filled there, for the password step.
     @ObservationIgnored var signInStep: BrowserVaultSignInStep?
-    /// The account a password step's page names, which the key button's list puts first on that page.
     @ObservationIgnored var signInPageAccount: BrowserVaultPageAccount?
-    /// Addresses and cards (§18): the saved ones offered at an empty field of their form, the pages where the person
-    /// said not now, and one the person sent, offered for saving.
     var walletFillOffer: BrowserWalletFillOffer?
     @ObservationIgnored var dismissedWalletPages: Set<String> = []
     var walletSaveOffer: BrowserWalletSaveOffer?
     @ObservationIgnored var isScanningForCodes = false
-    /// The key button's list (§16): whether it is open, what it offers (the page's field's kind, or codes from the code
-    /// bar), and what its search holds; and an item it filled on a site it is not saved for, offered that site.
     var isVaultPickerShown = false
     var vaultPickerKind: VaultPickerKind?
     var vaultPickerQuery = ""
     var vaultLinkOffer: BrowserVaultLinkOffer?
-    /// The pasteboard for passwords and codes copied from the picker. QA supplies its own.
     @ObservationIgnored var vaultPasteboard: NSPasteboard = .general
-    /// Setup codes the person said no to, not offered again while the tab is shown.
     @ObservationIgnored var dismissedSetups: Set<Data> = []
     @ObservationIgnored var vaultWatch: (tab: BrowserTabID, token: UUID)?
     @ObservationIgnored var vaultFillObserver: (any NSObjectProtocol)?
     @ObservationIgnored var vaultIndicatorTask: Task<Void, Never>?
     @ObservationIgnored var passkeyTask: Task<Void, Never>?
-    /// The person's sign-in with a passkey from the vault, while its authenticator waits for the page's request.
     @ObservationIgnored var passkeySignInTask: Task<Void, Never>?
     @ObservationIgnored let passkeySignIn = VaultPersonPasskeySignIn()
-    /// The panel picks an element of the page for the task's next message (`BrowserElementPicker`):
-    /// the toolbar's button turns it on and off, Escape and a pick end it.
     private(set) var isPickingElement = false
     @ObservationIgnored private var picker: BrowserElementPicker?
-    /// Where a picked element goes: the task's composer. Nil leaves the panel without the button.
     @ObservationIgnored var onPickElement: ((BrowserComment) -> Void)?
     var isFindVisible = false
     var findText = ""
-    /// The address field or the find bar has the keyboard (the panel's SwiftUI focus), for `BrowserHostView`'s keys.
     @ObservationIgnored var isPanelControlFocused = false
-    /// The find bar's "Match Case", off by default as in Chrome and Safari.
     var findMatchesCase = false
     private(set) var findResult: BrowserFindResult?
-    /// The address of the link under the pointer (Chromium's status text), shown at the page's lower left.
     private(set) var statusText: String?
-    /// The shown tab's page zoom as a percentage (`BrowserTab.zoomPercent`); the address field shows it when it is not 100.
     private(set) var zoomPercent = 100
+    private(set) var hasDevToolsWindow = false
     private(set) var downloads: [BrowserDownload] = []
-    /// The host's tab for `key`, once it is open.
     @ObservationIgnored private(set) var tab: BrowserTab?
     @ObservationIgnored private var tabsObserver: UUID?
-    /// While attached, the pane follows the browser tab the panel shows (`followPanel(_:)`); each attach
-    /// starts its own follow, and detaching ends it.
     @ObservationIgnored private var panelFollow: UUID?
-    /// The side panel's own actions for the page's keys: a new tab (⌘T), closing this one (⌘W), and
-    /// showing another of the task's browser tabs (⌃Tab, ⌘1…⌘9).
     @ObservationIgnored var onNewTab: (() -> Void)?
     @ObservationIgnored var onCloseTab: ((UUID) -> Void)?
     @ObservationIgnored var onShowTab: ((UUID) -> Void)?
-    /// The page's accessibility for VoiceOver; exists while a tab is shown.
     @ObservationIgnored private(set) var accessibility: BrowserAccessibilityBridge?
     @ObservationIgnored private(set) weak var view: BrowserHostView?
-    /// The panel told the lifetime manager it is off screen (`BrowserHostClient.setPanelOccluded`).
     @ObservationIgnored private var isPanelOccluded = false
-    /// The view is in no window: its task's views are kept while another task, or a split view's pane with this task,
-    /// shows (`TaskSurfaceHostings`). The panel keeps its tab but does not show it, leaving the tab's frames and events
-    /// to a panel in a window, until the view is in a window again (`panelWindowChanged`).
     @ObservationIgnored private var isPanelParked = false
     @ObservationIgnored private var agentIndicatorTask: Task<Void, Never>?
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
-    /// Called for every event of the attached tab (QA fixtures record them).
     @ObservationIgnored var eventObserver: ((BrowserHostEvent) -> Void)?
-    /// Called for every page frame placed on screen, on the thread that placed it, with its
-    /// paint-to-display latency in milliseconds.
     @ObservationIgnored var frameObserver: (@Sendable (BrowserFrame, Double) -> Void)? {
         didSet { view?.frameDisplay.setObserver(frameObserver) }
     }
 #if DEBUG
-    /// QA fixtures answer file dialogs themselves instead of showing the open panel.
     @ObservationIgnored var fileDialogOverride = false
 #endif
 
-    /// The most recently attached controller, for DEBUG QA fixtures.
     @ObservationIgnored static weak var current: BrowserHostPaneController?
 
     let client: BrowserHostClient
@@ -205,8 +126,6 @@ final class BrowserHostPaneController {
 
     var hasTab: Bool { tab != nil }
 
-    /// A new tab's start page (`BrowserStartPage`), drawn over the tab's blank page until the person or the agent
-    /// opens a page in it, or the page fails.
     var showsStartPage: Bool { isBlankPage && errorMessage == nil && crash == nil && !isUnresponsive }
 
     static func isBlank(_ address: String?) -> Bool {
@@ -214,10 +133,7 @@ final class BrowserHostPaneController {
         return address == "about:blank"
     }
 
-    /// The page's icon, as its side-panel tab shows it.
     var favicon: Data? { workspace.browserTabs.tab(key)?.favicon }
-
-    // MARK: Lifecycle
 
     func attach(_ view: BrowserHostView) {
         self.view = view
@@ -232,13 +148,10 @@ final class BrowserHostPaneController {
             self.stopPickingElement()
             return true
         }
-        // Whether the person is using the shown tab: their keyboard is in its page (`BrowserHostClient.personUse`).
         view.onKeyboardChange = { [weak self] hasKeyboard in
             guard let self, let tab = self.tab, tab.panel === self else { return }
             self.client.setPanelKeyboard(hasKeyboard, on: tab)
         }
-        // Back in a window, the panel shows its tab again, or opens it when it has none (the host ended meanwhile, or
-        // the panel followed a tab while out of the window); a chooser the person asked for opens then.
         view.onWindowChange = { [weak self, weak view] in
             guard let self, let view else { return }
             guard let tab = self.tab else {
@@ -248,7 +161,6 @@ final class BrowserHostPaneController {
             self.panelWindowChanged(tab)
             if !self.isPanelParked { self.showFileDialog(of: tab) }
         }
-        // The pane follows its tab whoever opens, fronts or closes tabs.
         if tabsObserver == nil {
             tabsObserver = client.addTabsObserver(forSession: session) { [weak self] in self?.tabsChanged() }
         }
@@ -258,22 +170,16 @@ final class BrowserHostPaneController {
         followPanel(follow)
     }
 
-    /// Shows the browser tab the side panel shows, now and whenever the panel changes, until the pane
-    /// detaches. The pane follows the workspace itself: SwiftUI runs an `onChange(of:)` action once a
-    /// frame, so the panel changing tabs twice before the window drew again (the agent fronting and
-    /// closing a tab, ⌘W twice, a busy main thread, a window not drawn at all) left the pane on a tab the
-    /// panel no longer showed.
     private func followPanel(_ follow: UUID) {
         guard panelFollow == follow else { return }
         let shown = withObservationTracking {
-            TaskSurfaceNavigationProjection.browserKey(inTab: workspace.panels.trailingSurfaceID)
+            BrowserPopOutWindows.shownKey(in: workspace)
         } onChange: { [weak self] in
             Task { @MainActor in self?.followPanel(follow) }
         }
         if let shown { show(shown) }
     }
 
-    /// The panel went to another of the task's browser tabs.
     private func show(_ key: UUID) {
         guard key != self.key else { return }
         self.key = key
@@ -286,17 +192,10 @@ final class BrowserHostPaneController {
         open()
     }
 
-    /// Shows the host's tab for `key`, opening it when the host has none: a tab saved before Yardlet
-    /// restarted or lost with the host opens at its page (with the task's other such tabs), a new tab at
-    /// its address or blank, with the address field ready.
     private func open() {
         guard let view else { return }
-        // Out of every window the panel opens nothing: another panel of the task in a window opens the tab at its size,
-        // with its address field ready, and this one takes the tab once it is in a window.
         guard view.window != nil else { return tabsChanged() }
         do {
-            // Only a blank tab opened here waits for an address; a tab the agent or a page opened is
-            // already on its way to its page.
             let existed = client.tab(key: key, forSession: session) != nil
             let opened = try workspace.openBrowserEngineTab(key, viewport: view.viewport)
             if !existed, let opened, opened.lastPageURL == nil, workspace.browserTabs.tab(key)?.address.isEmpty ?? true {
@@ -311,7 +210,6 @@ final class BrowserHostPaneController {
         tabsChanged()
     }
 
-    /// The task's tabs changed: the pane shows the host's tab for its key, and lets go of one closed.
     private func tabsChanged() {
         let current = client.tab(key: key, forSession: session)
         let unresponsive = current?.unresponsive != nil
@@ -319,12 +217,9 @@ final class BrowserHostPaneController {
         if current?.crash != crash { crash = current?.crash }
         guard current !== tab else { return }
         if let tab { release(tab) }
-        // The next tab's first frame replaces the last one shown; with none, the page area empties.
         if let current { adopt(current) } else { view?.clear() }
     }
 
-    /// The panel left the screen. The tabs stay for the agent and for a quick return, until they are
-    /// closed.
     func detach() {
         if let tabsObserver { client.removeTabsObserver(tabsObserver, forSession: session) }
         tabsObserver = nil
@@ -333,43 +228,41 @@ final class BrowserHostPaneController {
         agentIndicatorTask?.cancel()
     }
 
-    /// Lets go of a tab: stops showing it, and the panel's own state of it is cleared.
     private func release(_ tab: BrowserTab) {
         stopShowing(tab)
         isPanelParked = false
         self.tab = nil
         title = ""
         isLoading = false
+        hasDevToolsWindow = false
         permissionPrompt = nil
         externalAppQuestion = nil
         blockedPopupRequests = []
         popupsAllowed = false
     }
 
-    /// Stops showing the tab: its dialogs, accessibility, frames and events go back to nobody, unless another panel
-    /// took them since (`BrowserTab.panel`).
     private func stopShowing(_ tab: BrowserTab) {
         statusText = nil
         guard !isPanelParked else { return }
         stopPickingElement()
-        // The tab's dialog and file chooser stay with it, waiting for the next panel that shows it.
         javaScriptDialog = nil
         fileDialog = nil
         fileChooser.dismiss()
         let owns = tab.panel === self
         if owns {
             client.setPanelKeyboard(false, on: tab)
-            // The keyboard focus stays with the view for the next tab; this page no longer has it.
             if view?.hasKeyboardFocus == true { tab.send(.focus(tab: tab.id, isFocused: false)) }
             tab.panel = nil
             tab.eventHandler = nil
             tab.onAgentActivity = nil
+            tab.onAgentCue = nil
             tab.onEmulationChange = nil
             tab.onHandoffChange = nil
             tab.onVaultSetupAskChange = nil
             tab.onHoldChange = nil
         }
         stopAccessibility(sendingDisable: owns)
+        view?.agentCursor?.hide()
         if let view {
             MacBrowserHost.shared.stopShowingFrames(of: tab.id, in: view.frameDisplay)
             MacBrowserHost.shared.panelStopsShowing(tab.id, in: view)
@@ -378,11 +271,8 @@ final class BrowserHostPaneController {
         showHold(false)
         emulation = nil
         handoff = nil
-        releaseVault(tab)
+        releaseVault(tab, owns: owns)
         isPanelOccluded = false
-        // Disconnect the view from this tab before clearing emulation so `emulatedSize`'s `didSet` cannot send a
-        // host-panel resize that overwrites an active remote or agent viewport; a view coming back to a window
-        // reports its size before the panel shows the tab again.
         view?.tabID = nil
         view?.sendCommand = nil
         view?.setEmulation(size: nil, scale: nil)
@@ -392,13 +282,11 @@ final class BrowserHostPaneController {
     func retry() {
         clearError()
         if let tab, tab.openFailure != nil {
-            // The host could not open the tab: it opens again in its place.
             reopen(tab)
         } else if let tab {
             tab.send(.navigation(tab: tab.id, action: .reload))
         } else {
             view?.clear()
-            // The tabs the host lost come back together, this one in front.
             open()
         }
     }
@@ -414,18 +302,15 @@ final class BrowserHostPaneController {
         if !isPanelParked { present(tab, in: view) }
     }
 
-    /// Shows the tab in the view, in a window: the tab's frames, events and Chromium's windows over it come to this
-    /// panel, also from another panel that showed it before (`BrowserTab.panel`).
     private func present(_ tab: BrowserTab, in view: BrowserHostView) {
         tab.panel = self
-        // A tab the host could not open says why, though it failed before this panel showed it.
         if let failure = tab.openFailure { errorMessage = Self.message(for: failure) }
-        // What the header and toolbar show come from the tab, which kept them while another was shown.
         title = tab.title
         isLoading = tab.isLoading
         canGoBack = tab.canGoBack
         canGoForward = tab.canGoForward
         zoomPercent = tab.zoomPercent
+        hasDevToolsWindow = tab.hasDevToolsWindow
         statusText = nil
         permissionPrompt = tab.permissionPrompt
         externalAppQuestion = tab.externalAppQuestion
@@ -433,6 +318,10 @@ final class BrowserHostPaneController {
         popupsAllowed = tab.popupsAllowed
         tab.eventHandler = { [weak self] event in self?.handle(event) }
         tab.onAgentActivity = { [weak self] in self?.agentUsedBrowser() }
+        tab.onAgentCue = { [weak self, weak tab] cue in
+            guard let self, let tab, self.tab === tab else { return }
+            self.view?.showAgentCue(cue, zoom: Double(self.zoomPercent) / 100)
+        }
         tab.onEmulationChange = { [weak self, weak tab] in
             guard let self, let tab, self.tab === tab else { return }
             self.showEmulation(of: tab)
@@ -466,61 +355,40 @@ final class BrowserHostPaneController {
             tab.send(command)
         }
         MacBrowserHost.shared.showFrames(of: tab.id, in: view.frameDisplay)
-        // Attaching shows the tab to its engine and asks for a fresh frame, so a tab adopted from an
-        // earlier panel (or opened by the agent) paints again now. A panel off screen attaches as one:
-        // the tab neither paints nor counts as seen by the person (the memory saver).
         isPanelOccluded = view.isOccluded
         client.attachPanel(to: tab, occluded: isPanelOccluded)
-        // A tab shown in a view that has the keyboard focus (another browser tab, one opened again or
-        // replaced) gets it, as when the view becomes first responder; before, only that sent it.
         if view.hasKeyboardFocus { tab.send(.focus(tab: tab.id, isFocused: true)) }
         startAccessibility(tab: tab, view: view)
-        // Chromium's window over this tab (a passkey dialog) shows over this panel.
         MacBrowserHost.shared.panelShows(tab.id, in: view)
         view.resendViewport()
         client.setPanelKeyboard(view.hasKeyboardFocus && view.window?.isKeyWindow == true, on: tab)
-        // A tab opened again shows the page it opens before the page reports its address.
         showAddress(tab.currentURL ?? workspace.browserTabs.tab(key)?.address ?? "")
         isBlankPage = Self.isBlank(tab.currentURL ?? workspace.browserTabs.tab(key)?.address)
-        // What the page waits on shows now, also what it asked while another tab or task was shown (a "Leave site?"
-        // the person's close brought this tab forward for, among them).
         showJavaScriptDialog(tab.javaScriptDialog)
         showFileDialog(of: tab)
     }
 
-    // MARK: Screen sizes
-
-    /// The view draws the tab at its emulated size, or at the view's own.
     private func showEmulation(of tab: BrowserTab) {
         emulation = tab.emulation
         view?.setEmulation(size: tab.emulation.map { CGSize(width: $0.width, height: $0.height) },
                            scale: tab.emulation?.mobile == true ? 2 : nil)
     }
 
-    /// The person's Viewport menu: a size the page is shown at until they or the agent change it, or the panel's own
-    /// size again (Responsive, nil).
     func setViewport(_ preset: BrowserViewportEmulation.Preset?) {
         guard let tab else { return }
         Task { try? await tab.emulate(preset.map { BrowserViewportEmulation($0, owner: .person) }) }
     }
 
-    // MARK: Handing the tab to the person
-
     private func showHandoff(of tab: BrowserTab) {
         handoff = tab.handoff?.answer == nil ? tab.handoff : nil
     }
 
-    /// The person's Done or Decline in the handoff bar: the agent's wait reads it, and the notification goes.
     func answerHandoff(_ answer: BrowserHandoff.Answer) {
         guard let tab, let handoff = tab.handoff else { return }
         tab.answerHandoff(answer)
         MacAgentToolService.shared.broker.handoffs?.handoffEnded(notice: BrowserAgentTools.handoffNotice(handoff.id))
     }
 
-    // MARK: The tab the agent holds
-
-    /// The person's own input to the page, which a tab the agent holds keeps out: pointer, wheel, keys, text, drags,
-    /// edits but Copy, and a choice from the page's context menu. Focus, size, zoom and the toolbar's commands pass.
     static func isPageInput(_ command: BrowserHostCommand) -> Bool {
         switch command {
         case .mouse, .wheel, .key, .composition, .drag, .contextMenuResult: true
@@ -529,32 +397,22 @@ final class BrowserHostPaneController {
         }
     }
 
-    /// A press the hold kept from the page; a key press arrives through the view's `onHeldKey`, so a modifier held
-    /// for a shortcut is none.
     private func heldInput(_ command: BrowserHostCommand) {
         if case .mouse(_, let input) = command, input.kind == .down { heldPresses &+= 1 }
     }
 
-    /// The hold starts or ends on the shown tab; presses counted while it lasted go with it, so the pill does not
-    /// answer them when it shows again.
     private func showHold(_ held: Bool) {
         if isAgentHolding != held { isAgentHolding = held }
         view?.isInputHeld = held
         if !held, heldPresses != 0 { heldPresses = 0 }
     }
 
-    /// The pill's Take control: the page takes the person's input again, with the keyboard in it, and the agent's tools
-    /// say the person is using the tab.
     func takeControl() {
         guard let tab, tab.isAgentHolding else { return }
         tab.takeControl()
         if let view { view.window?.makeFirstResponder(view) }
     }
 
-    // MARK: A page that does not respond
-
-    /// The header's one line for the tab's state, the first that holds: not responding (the renderer
-    /// is there but busy), crashed (the renderer ended), unavailable (a move that failed), loading, ready.
     static func status(isUnresponsive: Bool, isCrashed: Bool = false, hasError: Bool, isLoading: Bool,
                        hasTab: Bool) -> String? {
         if isUnresponsive { return L10n.string("Not responding") }
@@ -564,20 +422,16 @@ final class BrowserHostPaneController {
         return hasTab ? L10n.string("Ready") : nil
     }
 
-    /// Waits for the page, as Chrome's Wait does.
     func waitForUnresponsivePage() {
         guard let tab else { return }
         client.waitForPage(tab)
     }
 
-    /// Opens the page again in place of the stuck one (its renderer ended first when Chromium holds it).
     func reloadUnresponsivePage() {
         guard let tab else { return }
         reopen(tab)
     }
 
-    /// Opens the tab again in its place, under the same side-panel tab, at `url` or its page: a stuck page,
-    /// or a tab the host could not open.
     private func reopen(_ tab: BrowserTab, at url: String? = nil) {
         let address = url ?? tab.lastPageURL ?? workspace.browserTabs.tab(key)?.address ?? "about:blank"
         do {
@@ -587,19 +441,14 @@ final class BrowserHostPaneController {
         }
     }
 
-    // MARK: The task's other browser tabs (keys on the page)
-
-    /// The task's browser tabs in the panel's order, which is the host's.
     private var browserKeys: [UUID] { TaskSurfaceNavigationProjection.browserKeys(in: workspace.panels) }
 
-    /// The next or previous of the task's browser tabs, wrapping around (⌃Tab, ⌃⇧Tab).
     func showAdjacentTab(_ offset: Int) {
         let keys = browserKeys
         guard keys.count > 1, let index = keys.firstIndex(of: key) else { return }
         onShowTab?(keys[(index + offset + keys.count) % keys.count])
     }
 
-    /// ⌘1…⌘8 show that browser tab; ⌘9 the last, as browsers do.
     func showTab(atShortcut number: Int) {
         let keys = browserKeys
         guard !keys.isEmpty else { return }
@@ -618,22 +467,14 @@ final class BrowserHostPaneController {
         }
     }
 
-    /// The panel left or came back on screen (window miniaturized, covered, on another space, app
-    /// hidden). Off screen, the tab stops painting like a panel-less one.
     private func panelOcclusionChanged(_ occluded: Bool) {
         guard let tab, occluded != isPanelOccluded else { return }
         isPanelOccluded = occluded
         if !isPanelParked { client.setPanelOccluded(occluded, on: tab) }
         MacBrowserHost.shared.chromiumWindows.present()
-        // A chooser the person asked for opens once the panel is on screen (a window that was not drawn yet).
         if !occluded { showFileDialog(of: tab) }
     }
 
-    /// The view left every window, its task's views kept while another task shows, or is in one again. Out of every
-    /// window the panel shows nothing, as when its task's views were let go: the tab goes on as one no panel shows,
-    /// hidden and discarded in the memory saver's time (an off-screen panel in a window keeps it, as Chrome keeps a
-    /// window's front tab), or another panel of the task shows it; back in a window the panel takes it again, its page
-    /// loading again if it was discarded.
     private func panelWindowChanged(_ tab: BrowserTab) {
         guard let view, (view.window == nil) != isPanelParked else { return }
         if isPanelParked {
@@ -645,10 +486,7 @@ final class BrowserHostPaneController {
         }
     }
 
-    // MARK: Navigation
-
     func submitAddress() {
-        // Return opens the selected suggestion, as in Chrome; the first row only when it can be first.
         let chosen = autocomplete.selected.flatMap { autocomplete.selection > 0 || $0.canBeDefault ? $0 : nil }
         autocomplete.close()
         isEditingAddress = false
@@ -663,24 +501,15 @@ final class BrowserHostPaneController {
                 tab.noteTypedNavigation()
                 tab.send(.navigate(tab: tab.id, url: url))
             } else {
-                // The host could not open the tab before; it opens at the address.
                 workspace.browserTabs.setAddress(url, for: key)
                 open()
             }
-            // As in Chrome (`SetInitialFocus` after a navigation the person starts), the page takes the
-            // keyboard from the address field, so its autofocused field shows the caret and takes typing.
             if let view { view.window?.makeFirstResponder(view) }
         } catch {
             showNotice(Self.message(for: error))
         }
     }
 
-    // MARK: Address suggestions (docs/BROWSER_HOST.md, "Address suggestions")
-
-    /// The address field's text changed. What the person types updates the suggestions, and while they type at the
-    /// end, not right after deleting and not while an input method composes, the first row's completion follows the
-    /// caret, selected (Chrome's inline autocompletion). Deleting is Chrome's `just_deleted_text`: the text got
-    /// shorter and the caret is not past where the selection before the edit began.
     func addressTextChanged(from old: String, to text: String) {
         if text == placedFieldText { return }
         placedFieldText = nil
@@ -696,21 +525,17 @@ final class BrowserHostPaneController {
         selectionBeforeEdit = editor?.selectedRange()
     }
 
-    /// A text view's selection changed: the address field's, while it still holds the text the pane knows (not in the
-    /// middle of an edit), is the selection the next edit starts from.
     func addressSelectionChanged(in textView: Any?) {
         guard let editor = addressEditor, (textView as AnyObject?) === editor, editor.string == addressInput else { return }
         selectionBeforeEdit = editor.selectedRange()
     }
 
-    /// The address field gained or lost the keyboard; the suggestions close with it.
     func addressFocusChanged(_ focused: Bool) {
         isEditingAddress = focused
         selectionBeforeEdit = nil
         if !focused { autocomplete.close() }
     }
 
-    /// ↑ ↓ Tab ⇧Tab while the suggestions are open: the next or previous row, wrapping around.
     func moveSuggestion(by offset: Int) -> Bool {
         guard autocomplete.isOpen, addressEditor?.hasMarkedText() != true else { return false }
         autocomplete.move(by: offset)
@@ -718,9 +543,6 @@ final class BrowserHostPaneController {
         return true
     }
 
-    /// Escape, as Chrome's `OnEscapeKeyPressed`: a row the person moved to goes back to the first, open
-    /// suggestions close, then the field shows the page's address again all selected, and once it does the page
-    /// takes the keyboard.
     func escapeAddress() {
         if autocomplete.isOpen, autocomplete.selection != 0 {
             autocomplete.select(0)
@@ -736,7 +558,6 @@ final class BrowserHostPaneController {
         }
     }
 
-    /// Shift-Delete (⇧fn⌫) on a row from the history, or its remove button: Chrome deletes the page or search.
     @discardableResult
     func removeSuggestion(at index: Int? = nil) -> Bool {
         guard autocomplete.isOpen else { return false }
@@ -746,14 +567,11 @@ final class BrowserHostPaneController {
         return true
     }
 
-    /// A click on a row opens it.
     func openSuggestion(at index: Int) {
         autocomplete.select(index)
         submitAddress()
     }
 
-    /// A page or site chosen on the start page opens in this tab, as a Chrome tile opens in its tab, and the page takes
-    /// the keyboard as after an address the person entered.
     func openStartPage(_ address: String) {
         autocomplete.close()
         isEditingAddress = false
@@ -772,8 +590,6 @@ final class BrowserHostPaneController {
         if let view { view.window?.makeFirstResponder(view) }
     }
 
-    /// The field shows the selected row: what was typed and the first row's completion selected after the caret,
-    /// or another row's text with the caret at its end (Chrome's temporary text).
     private func showSelectedSuggestion() {
         guard let row = autocomplete.selected else { return }
         if autocomplete.selection == 0 {
@@ -785,8 +601,6 @@ final class BrowserHostPaneController {
         }
     }
 
-    /// Puts `text` in the address field through its field editor, changing only what differs, so the caret and
-    /// selection land where `range` says (the end when nil).
     private func setFieldText(_ text: String, selecting range: NSRange?) {
         placedFieldText = text
         if let editor = addressEditor {
@@ -806,7 +620,6 @@ final class BrowserHostPaneController {
         selectionBeforeEdit = range ?? NSRange(location: (text as NSString).length, length: 0)
     }
 
-    /// The address field's field editor while the field has the keyboard.
     private var addressEditor: NSTextView? {
         guard isEditingAddress, let editor = view?.window?.firstResponder as? NSTextView, editor.isFieldEditor else { return nil }
         return editor
@@ -821,14 +634,30 @@ final class BrowserHostPaneController {
         tab.send(.navigation(tab: tab.id, action: action))
     }
 
-    /// The system's print dialog for the page (⌘P), as Chrome's File > Print.
+    func toggleDevTools() {
+        guard let tab else { return }
+        if tab.hasDevToolsWindow { closeDevTools() } else { openDevTools(inspecting: nil) }
+    }
+
+    func openDevTools(inspecting point: BrowserPoint?) {
+        guard let tab, tab.openFailure == nil, tab.pendingAddress == nil else { return }
+        let over = view?.window.map { window in
+            BrowserRect(x: window.frame.minX, y: window.frame.minY, width: window.frame.width, height: window.frame.height)
+        }
+        tab.send(.showDevTools(tab: tab.id, inspect: point, over: over))
+    }
+
+    func closeDevTools() {
+        guard let tab else { return }
+        tab.send(.closeDevTools(tab: tab.id))
+    }
+
     func printPage() {
         guard let tab else { return }
         tab.notePersonInput()
         tab.send(.print(tab: tab.id))
     }
 
-    /// The address field's zoom button: the page goes back to 100%.
     func resetZoom() {
         guard let tab else { return }
         tab.send(.zoom(tab: tab.id, action: .reset))
@@ -839,20 +668,13 @@ final class BrowserHostPaneController {
         OutsideBrowser.open(url)
     }
 
-    /// The longest link address the status bubble shows; the bubble cuts it to one line anyway.
     static let statusTextLength = 2048
 
-    /// What the status bubble shows of the host's status text: nothing for one that carries a value the vault filled,
-    /// as a title that carries one is not kept (`BrowserTab`), and at most `statusTextLength` characters.
     static func statusText(_ text: String?, carriesFilledValue: (String) -> Bool) -> String? {
         guard let text, !text.isEmpty, !carriesFilledValue(text) else { return nil }
         return String(text.prefix(statusTextLength))
     }
 
-    // MARK: The page's context menu
-
-    /// Chrome's items for what the menu is on (`BrowserHostView.contextMenuItems`): a link's and an image's before the
-    /// page's own items, and a search for the selected text after them.
     func pageMenuItems(for menu: BrowserContextMenu) -> BrowserPanelMenuItems {
         var items = BrowserPanelMenuItems()
         for action in BrowserPageMenuAction.actions(for: menu, pageURL: tab?.currentURL) {
@@ -863,8 +685,6 @@ final class BrowserHostPaneController {
     }
 
     private func perform(_ action: BrowserPageMenuAction) {
-        // The page may have moved since the menu opened: the action runs only where it is still offered, and nothing
-        // that carries a value the vault filled leaves the page (a link or a search that holds the password).
         guard let tab, action.mayRun(from: tab.currentURL) else { return }
         guard !client.carriesFilledValue(action.value) else {
             return showNotice(L10n.string("The page tried to put the filled password in its address. Yardlet stopped it, so the page did not move."))
@@ -872,7 +692,6 @@ final class BrowserHostPaneController {
         tab.notePersonInput()
         switch action {
         case .openLinkInNewTab(let url), .openImageInNewTab(let url):
-            // Behind, as Chrome opens a link from its menu.
             client.openFromPage(url, in: tab, background: true)
         case .copyLinkAddress(let url):
             NSPasteboard.general.declareTypes([.string, .URL], owner: nil)
@@ -883,7 +702,6 @@ final class BrowserHostPaneController {
         case .saveImage(let url):
             tab.send(.saveURL(tab: tab.id, url: url))
         case .searchWeb(let text):
-            // In front, as Chrome opens its "Search Google for …".
             guard let url = try? BrowserURLPolicy.search(text) else { return }
             client.openFromPage(url, in: tab, background: false)
         }
@@ -900,6 +718,7 @@ final class BrowserHostPaneController {
         case .findPrevious: findAgain(backward: true)
         case .reloadIgnoringCache: navigate(.reloadIgnoringCache)
         case .print: printPage()
+        case .devTools: toggleDevTools()
         case .focusAddress: isEditingAddress = true
         case .reload: navigate(.reload)
         case .back: navigate(.back)
@@ -913,10 +732,6 @@ final class BrowserHostPaneController {
         }
     }
 
-    // MARK: Picking an element
-
-    /// The toolbar's button: picking starts (the page takes the keyboard, so Escape reaches the panel)
-    /// or stops.
     func togglePickingElement() {
         if isPickingElement { return stopPickingElement() }
         guard let tab, onPickElement != nil else { return }
@@ -948,15 +763,11 @@ final class BrowserHostPaneController {
         Task { await picker.stop() }
     }
 
-    /// One pick a time, as DevTools' "Select an element": the mode ends, then the element's context
-    /// and capture go to the task's composer.
     private func picked(_ node: Int64, on tab: BrowserTab, by picker: BrowserElementPicker) {
-        // A second click before the mode is off (a double click) picks nothing more.
         guard self.picker === picker else { return }
         self.picker = nil
         isPickingElement = false
         Task { @MainActor [weak self] in
-            // The outline leaves the page before the capture.
             await picker.stop()
             do {
                 let found = try await BrowserElementPicker.describe(
@@ -976,15 +787,11 @@ final class BrowserHostPaneController {
         }
     }
 
-    // MARK: Find
-
     func find(backward: Bool = false) {
         guard let tab, !findText.isEmpty else { return }
         tab.send(.find(tab: tab.id, text: findText, forward: !backward, matchCase: findMatchesCase, findNext: findResult != nil))
     }
 
-    /// ⌘G and ⇧⌘G, as in Chrome and Safari: the next or previous match of the find bar's text, opening the bar again
-    /// (or for the first search) where it is closed.
     func findAgain(backward: Bool) {
         isFindVisible = true
         find(backward: backward)
@@ -1012,8 +819,6 @@ final class BrowserHostPaneController {
         }
     }
 
-    // MARK: Downloads
-
     func cancelDownload(_ download: BrowserDownload) {
         tab?.send(.cancelDownload(tab: tab?.id ?? 0, download: download.id))
     }
@@ -1026,10 +831,10 @@ final class BrowserHostPaneController {
         NSWorkspace.shared.activateFileViewerSelecting([URL(filePath: download.path)])
     }
 
-    // MARK: Events
-
     private func handle(_ event: BrowserHostEvent) {
         switch event {
+        case .devToolsWindow(_, let isOpen):
+            hasDevToolsWindow = isOpen
         case .frame(_, let frame):
             view?.show(frame)
         case .popup(_, let rect):
@@ -1059,7 +864,6 @@ final class BrowserHostPaneController {
                 pendingError = nil
                 showError(pending.message, at: url)
             } else if let errorAddress, !BrowserURLPolicy.sameAddress(url, errorAddress), !url.hasPrefix("chrome-error:") {
-                // A page committed (a move, history.pushState): the failure was another page's.
                 clearError()
             }
         case .title(_, let title):
@@ -1068,36 +872,25 @@ final class BrowserHostPaneController {
             self.isLoading = isLoading
             self.canGoBack = canGoBack
             self.canGoForward = canGoForward
-            // An address that opened no page (a download, a refused scheme) leaves the start page over the blank tab.
             if !isLoading, let url = tab?.currentURL { isBlankPage = Self.isBlank(url) }
             if isLoading {
-                // A failure is only another move's once a page commits (below): the error page's own
-                // follow-up load (`loading` → -3 → done) keeps it. What waited of an earlier move goes.
                 pendingError = nil
             } else if let pending = pendingError {
-                // The move failed before it committed and the earlier page is still shown (a 204, a
-                // download, a refused scheme): no card over a page that works.
                 pendingError = nil
                 showNotice(L10n.format("Could not open %@.", Self.shortAddress(pending.address)))
             }
         case .loadError(_, let url, let code, let message) where code != -3 && !Self.isCertificateError(code):
-            // A certificate error is left to Chromium's own warning page, as in Chrome: it says what is
-            // wrong and, where the error allows, lets the person go on (Advanced, then Proceed).
             let text = "\(message) (\(code))\n\(url)"
             if BrowserURLPolicy.sameAddress(tab?.currentURL, url) {
                 showError(text, at: url)
             } else if isLoading {
                 pendingError = (url, text)
             }
-            // A failure reported once nothing loads belongs to a move already replaced: it is dropped.
         case .loadEnd(_, let url, let status):
             if status == 0, let pending = pendingError, BrowserURLPolicy.sameAddress(url, pending.address) {
-                // Chromium committed its error page for the failed address (it reports no address
-                // change for it, only this load end with no HTTP status).
                 pendingError = nil
                 showError(pending.message, at: url)
             } else if status > 0 || (errorAddress.map { !BrowserURLPolicy.sameAddress(url, $0) } ?? false && !url.hasPrefix("chrome-error:")) {
-                // A page answered (a reload that worked, another page): it is no longer unavailable.
                 clearError()
             }
         case .navigationBlocked(_, let url):
@@ -1107,7 +900,6 @@ final class BrowserHostPaneController {
         case .pageCrashed:
             statusText = nil
             blockedPopupRequests = []
-            // The crash shows instead (`crash`); a load error before it was the ended page's.
             clearError()
         case .discarded:
             statusText = nil
@@ -1136,7 +928,6 @@ final class BrowserHostPaneController {
         case .accessibilityTree, .accessibilityLocations, .scrollOffset:
             accessibility?.handle(event)
         case .failed(let message, let failed, let limit):
-            // The tab could not open (Try again opens it again in its place), or the host failed as a whole.
             errorMessage = failed == nil ? message : Self.message(for: BrowserTabOpenFailure(message: message, limit: limit))
             errorAddress = nil
         case .terminated(let reason):
@@ -1162,8 +953,6 @@ final class BrowserHostPaneController {
         eventObserver?(event)
     }
 
-    // MARK: Accessibility
-
     private func startAccessibility(tab: BrowserTab, view: BrowserHostView) {
         stopAccessibility(sendingDisable: true)
         let bridge = BrowserAccessibilityBridge(tab: tab, view: view, idleTimeout: Self.accessibilityIdleTimeout)
@@ -1178,8 +967,6 @@ final class BrowserHostPaneController {
         accessibility = nil
     }
 
-    /// How long the page's accessibility tree stays on after the last accessibility query while
-    /// VoiceOver is off.
     static var accessibilityIdleTimeout: Duration {
 #if DEBUG
         if let argument = CommandLine.arguments.first(where: { $0.hasPrefix("--ui-fixture-browser-accessibility-idle=") }),
@@ -1201,15 +988,12 @@ final class BrowserHostPaneController {
         pendingError = nil
     }
 
-    /// An address as a notice names it: a web page's host, else the whole address.
     static func shortAddress(_ address: String) -> String {
         guard let url = URL(string: address), ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
               let host = url.host(), !host.isEmpty else { return address }
         return host
     }
 
-    /// As Chrome's address field: one the person is typing in keeps what they typed; one only focused
-    /// (a new tab waiting for an address) follows the page.
     private func showAddress(_ url: String) {
         guard !isEditingAddress || addressInput == placedAddress else { return }
         placeAddress(url)
@@ -1228,7 +1012,6 @@ final class BrowserHostPaneController {
         showVaultNotice(text)
     }
 
-    /// The notice above the page, for a while (the vault's words use it too).
     func showVaultNotice(_ text: String, for duration: Duration = .seconds(6)) {
         notice = text
         noticeTask?.cancel()
@@ -1239,7 +1022,6 @@ final class BrowserHostPaneController {
         }
     }
 
-    /// The notice's ✕: it takes the page's room until it goes.
     func closeNotice() {
         noticeTask?.cancel()
         notice = nil
@@ -1249,7 +1031,7 @@ final class BrowserHostPaneController {
         isAgentDriving = true
         agentIndicatorTask?.cancel()
         agentIndicatorTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(4))
+            try? await Task.sleep(for: BrowserTab.agentDrivingWindow)
             guard !Task.isCancelled else { return }
             self?.isAgentDriving = false
         }
@@ -1265,23 +1047,17 @@ final class BrowserHostPaneController {
         MacBrowserHost.shared.downloadFinished(download)
     }
 
-    // MARK: Dialogs
-
-    /// Answers the page's permission prompt: Chromium keeps an allow or a block for the site.
     func answerPermission(_ result: BrowserPermissionResult) {
         tab?.answerPermission(result)
         permissionPrompt = nil
     }
 
-    /// The person's answer to "Open ‹app›?": Open opens the app (and keeps "Always allow" when checked), Cancel
-    /// does nothing.
     func answerExternalApp(open: Bool) {
         tab?.answerExternalApp(open: open, alwaysAllow: alwaysAllowExternalApp)
         externalAppQuestion = nil
         alwaysAllowExternalApp = false
     }
 
-    /// Opens a blocked pop-up from Chrome's list: another tab of the task, in front.
     func openBlockedPopup(_ url: String) {
         guard let tab else { return }
         client.openBlockedPopup(url, from: tab)
@@ -1300,7 +1076,6 @@ final class BrowserHostPaneController {
         client.setPopupsAllowed(allowed, for: tab)
     }
 
-    /// "Open ‹app›?" in Chrome's words: who asks, and what the box would allow.
     static func externalAppText(_ question: BrowserExternalAppQuestion) -> (title: String, message: String, alwaysAllow: String) {
         let site = URL(string: question.origin).map { url in
             (url.scheme == "https" ? "" : (url.scheme ?? "") + "://") + (url.host() ?? question.origin) + (url.port.map { ":\($0)" } ?? "")
@@ -1311,14 +1086,10 @@ final class BrowserHostPaneController {
                 L10n.format("Always allow %@ to open links of this type in the associated app", site))
     }
 
-    /// Chromium's certificate errors (`net::IsCertificateError`: ERR_CERT_COMMON_NAME_INVALID -200 down to
-    /// ERR_CERT_END -220, exclusive, and ERR_SSL_PINNED_KEY_NOT_IN_CERT_CHAIN -150), for which it shows its
-    /// "Your connection is not private" page.
     static func isCertificateError(_ code: Int) -> Bool {
         (code <= -200 && code > -220) || code == -150
     }
 
-    /// Shows the tab's JavaScript dialog over the page, or none.
     private func showJavaScriptDialog(_ dialog: BrowserJavaScriptDialog?) {
         guard dialog != javaScriptDialog else { return }
         javaScriptDialog = dialog
@@ -1326,19 +1097,15 @@ final class BrowserHostPaneController {
         dialogTakesKeyboard = dialog != nil && view?.hasKeyboardFocus == true
     }
 
-    /// The person's answer to the dialog over the page: OK (Leave, Reload), or Cancel.
     func answerJavaScriptDialog(accept: Bool) {
         guard let tab, let dialog = javaScriptDialog else { return }
         let hadKeyboard = dialogTakesKeyboard
         tab.send(.javaScriptDialogResult(tab: tab.id, dialog: dialog.id, accepted: accept,
                                          text: dialog.kind == .prompt ? dialogText : nil))
         showJavaScriptDialog(tab.javaScriptDialog)
-        // The page has the keyboard again, as when Chrome's dialog closes.
         if hadKeyboard, let view { view.window?.makeFirstResponder(view) }
     }
 
-    /// The dialog's title, in Chrome's words, with the asking page's host so a page cannot pose as Yardlet; a page with
-    /// no host (a `data:` or `file:` page) is "This page", as Chrome names it, rather than its whole address.
     static func dialogTitle(_ dialog: BrowserJavaScriptDialog) -> String {
         if dialog.kind == .beforeUnload {
             return dialog.isReload ? L10n.string("Reload site?") : L10n.string("Leave site?")
@@ -1347,7 +1114,6 @@ final class BrowserHostPaneController {
         return host.isEmpty ? L10n.string("This page says") : L10n.format("%@ says", host)
     }
 
-    /// Shows the tab's file chooser: one the person's input opened opens over the panel, one the agent's waits in a bar.
     private func showFileDialog(of tab: BrowserTab) {
         if fileDialog != tab.fileDialog { fileDialog = tab.fileDialog }
         if fileDialogByAgent != tab.fileDialogByAgent { fileDialogByAgent = tab.fileDialogByAgent }
@@ -1355,7 +1121,6 @@ final class BrowserHostPaneController {
         if fileChooser.presented != dialog.id, !tab.fileDialogByAgent { chooseFile() }
     }
 
-    /// Opens the page's waiting file chooser over this panel; the person's files, or Cancel, go back to the page.
     func chooseFile() {
         guard let tab, let dialog = tab.fileDialog, let view, view.window != nil, !isPanelOccluded else { return }
 #if DEBUG
@@ -1368,13 +1133,11 @@ final class BrowserHostPaneController {
         }
     }
 
-    /// The bar's Cancel for a chooser the agent's input opened: the page hears Cancel.
     func cancelFileDialog() {
         guard let tab, let dialog = tab.fileDialog else { return }
         tab.send(.fileDialogResult(tab: tab.id, dialog: dialog.id, paths: nil))
     }
 
-    /// What the error card says of a tab the host could not open.
     static func message(for failure: BrowserTabOpenFailure) -> String {
         failure.limit != nil
             ? L10n.string("The browser has too many tabs open. Close a tab in this or another task, then try again.")
@@ -1391,30 +1154,33 @@ final class BrowserHostPaneController {
     }
 }
 
-/// One of a task's side-panel browser tabs. The pane stays while the panel moves between browser tabs:
-/// its controller shows the next tab in the same view, so the page keeps the keyboard.
 struct BrowserHostPane: View {
     let workspaceURL: URL
-    /// The side panel's actions: a new browser tab, closing one (this tab's ✕ and ⌘W), showing one.
     let onNewTab: () -> Void
     let onCloseTab: (UUID) -> Void
     let onShowTab: (UUID) -> Void
-    /// The task's composer takes a picked element; nil leaves the toolbar without the picking button.
     let onPickElement: ((BrowserComment) -> Void)?
+    let onPopOut: ((BrowserPopOutStyle) -> Void)?
+    let onDock: (() -> Void)?
     @State private var controller: BrowserHostPaneController
     @FocusState private var isAddressFocused: Bool
     @FocusState private var isFindFocused: Bool
-    /// The key button and the save offer follow the vault's items.
-    @ObservedObject private var vault = MacAgentToolService.shared.vault
     @AppStorage(BrowserPageSuggestionPreference.key) private var suggestsPages = true
     @Environment(\.openSettings) private var openSettings
-    /// Changes when the start page removed a site from the history, which it reads again.
+    @Environment(\.yardletInterfaceScale) private var interfaceScale
+    @Environment(\.yardletColorTheme) private var colorTheme
+    @Environment(\.yardletCodeFont) private var codeFont
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var startPageRevision = 0
+    @State private var isCreatingProfile = false
 
     init(session: UUID, key: UUID, workspace: TaskWorkspaceState, client: BrowserHostClient, workspaceURL: URL,
          onNewTab: @escaping () -> Void, onCloseTab: @escaping (UUID) -> Void, onShowTab: @escaping (UUID) -> Void,
-         onPickElement: ((BrowserComment) -> Void)? = nil) {
+         onPickElement: ((BrowserComment) -> Void)? = nil, onPopOut: ((BrowserPopOutStyle) -> Void)? = nil,
+         onDock: (() -> Void)? = nil) {
         self.workspaceURL = workspaceURL
+        self.onPopOut = onPopOut
+        self.onDock = onDock
         self.onNewTab = onNewTab
         self.onCloseTab = onCloseTab
         self.onShowTab = onShowTab
@@ -1437,6 +1203,7 @@ struct BrowserHostPane: View {
                 status: statusText,
                 statusTint: controller.errorMessage == nil && !controller.isUnresponsive && controller.crash == nil
                     ? .secondary : .red,
+                showsPanelControls: onDock == nil,
                 onClose: { onCloseTab(controller.key) }
             ) {
                 if controller.isVaultFilling {
@@ -1452,19 +1219,26 @@ struct BrowserHostPane: View {
                         .help(L10n.string("The agent is using this browser"))
                         .accessibilityLabel(L10n.string("The agent is using this browser"))
                 }
+                if let profiles = controller.taskProfiles, BrowserProfilePill.isShown(profiles, session: controller.session) {
+                    BrowserProfilePill(profiles: profiles, session: controller.session,
+                                       choose: { controller.chooseProfile($0) }, newProfile: { isCreatingProfile = true })
+                }
                 if controller.hasTab {
                     settingsMenu
                     ParityIconButton(systemName: "arrow.up.forward.app", help: L10n.string("Open externally")) {
                         controller.openExternally()
                     }
                 }
+                if let onDock {
+                    ParityIconButton(systemName: "rectangle.righthalf.inset.filled", help: L10n.string("Dock Back into Panel"),
+                                     action: onDock)
+                } else if onPopOut != nil {
+                    ParityIconButton(systemName: "macwindow.on.rectangle", help: L10n.string("Open in Separate Window"),
+                                     action: popOut)
+                }
             }
             toolbar
             if controller.isFindVisible { findBar }
-            // The bars sit above the page and take their room from it, as Chrome's infobars do, so none hides the top of
-            // the page, such as a sign-in button or a dialog's fields (`BrowserPanelBarsLayout`). Loading changes no
-            // size, since each resize lays the page out again: it shows on the tab and the Stop button, as in Chrome and
-            // the Codex app.
             BrowserPanelBarsLayout {
                 ScrollView {
                     VStack(spacing: 0) {
@@ -1491,9 +1265,11 @@ struct BrowserHostPane: View {
                                 controller.walletSaveOffer = nil
                             }
                         }
-                        if let offer = controller.walletFillOffer {
-                            BrowserWalletFillBar(offer: offer, wallet: vault.wallet, fillAddress: controller.fillWallet(address:),
-                                                 fillCard: controller.fillWallet(card:), dismiss: controller.dismissWalletFillOffer)
+                        if let offer = controller.walletFillOffer, let vault = controller.preparedVault {
+                            BrowserObservedVault(vault: vault) { vault in
+                                BrowserWalletFillBar(offer: offer, wallet: vault.wallet, fillAddress: controller.fillWallet(address:),
+                                                     fillCard: controller.fillWallet(card:), dismiss: controller.dismissWalletFillOffer)
+                            }
                         }
                         if let notice = controller.notice { noticeBar(notice) }
                     }
@@ -1507,7 +1283,6 @@ struct BrowserHostPane: View {
                         emptyState
                     }
                     if controller.isUnresponsive {
-                        // Its bar above the page says so; the page stays.
                     } else if let crash = controller.crash {
                         errorState(title: L10n.string("This page crashed"),
                                    message: L10n.format("%@ ended unexpectedly. Error code: %@",
@@ -1542,8 +1317,6 @@ struct BrowserHostPane: View {
         }
         .onChange(of: isFindFocused) { _, focused in controller.isPanelControlFocused = focused || isAddressFocused }
         .overlayPreferenceValue(BrowserAddressFieldBounds.self) { field in
-            // Chrome's dropdown, under the address field and over the page, from the field's start to the panel's
-            // edge so that a narrow panel still shows titles and addresses.
             if let field, isAddressFocused, controller.autocomplete.isOpen {
                 GeometryReader { proxy in
                     let bounds = proxy[field]
@@ -1557,10 +1330,18 @@ struct BrowserHostPane: View {
         }
         .onChange(of: controller.isFindVisible) { _, visible in if visible { isFindFocused = true } }
         .sheet(item: $controller.vaultDraft) { draft in
-            // "Add to Password Manager…" from the page's menu: a new item for this site.
-            VaultItemSheet(vault: vault, item: nil, draftSites: draft.sites, draftUsername: draft.username) {
-                controller.vaultDraft = nil
+            if let vault = controller.preparedVault {
+                VaultItemSheet(vault: vault, item: nil, draftSites: draft.sites, draftUsername: draft.username) {
+                    controller.vaultDraft = nil
+                }
             }
+        }
+        .sheet(isPresented: $isCreatingProfile) {
+            BrowserProfileNameSheet(title: L10n.string("New Browser Profile"), action: L10n.string("Create"), showsPasskeys: true,
+                                    onSave: { name, passkeys in
+                                        controller.createProfile(name: name, passkeys: passkeys)
+                                        isCreatingProfile = false
+                                    }, onCancel: { isCreatingProfile = false })
         }
         .sheet(item: $controller.loginImport) { request in
             BrowserLoginImportSheet(request: request) { profile, sites, history in
@@ -1577,11 +1358,22 @@ struct BrowserHostPane: View {
         }
     }
 
-    /// The Claude app's Browser pane settings menu and its Viewport submenu: the panel's own size (Responsive), two
-    /// desktop sizes, a phone and a tablet, and the size in use when it is none of them; one the agent set says so.
-    /// Then "Import from Another Browser…", where Chrome's and Safari's menus keep their import.
+    private func popOut() {
+        onPopOut?(BrowserPopOutStyle(interfaceScale: interfaceScale, colorTheme: colorTheme, codeFont: codeFont,
+                                     dynamicTypeSize: dynamicTypeSize, openSettings: openSettings))
+    }
+
     private var settingsMenu: some View {
         ParityHeaderMenu(systemName: "ellipsis", help: L10n.string("Browser settings")) {
+            Button(controller.hasDevToolsWindow ? L10n.string("Close Developer Tools") : L10n.string("Open Developer Tools")) {
+                controller.toggleDevTools()
+            }
+            if let onDock {
+                Button(L10n.string("Dock Back into Panel"), action: onDock)
+            } else if onPopOut != nil {
+                Button(L10n.string("Open in Separate Window"), action: popOut)
+            }
+            Divider()
             Menu(L10n.string("Viewport")) {
                 Picker(L10n.string("Viewport"), selection: viewportSelection) {
                     Text(viewportTitle(L10n.string("Responsive"), id: "responsive")).tag("responsive")
@@ -1596,11 +1388,15 @@ struct BrowserHostPane: View {
                 .pickerStyle(.inline)
                 .labelsHidden()
             }
+            if let profiles = controller.taskProfiles, !BrowserProfilePill.isShown(profiles, session: controller.session) {
+                Menu(L10n.string("Profile")) {
+                    BrowserProfileMenuContent(profiles: profiles, session: controller.session,
+                                              choose: { controller.chooseProfile($0) }, newProfile: { isCreatingProfile = true })
+                }
+            }
             Divider()
             Button(L10n.string("Import from Another Browser…")) { controller.startLoginImport() }
             if let openSettings {
-                // The rest of the browser's settings, and the sign-ins agents fill here, as the Claude app's Browser
-                // pane menu leads to its settings.
                 Divider()
                 Button(L10n.string("All Browser Settings…")) { openSettings(SettingsDestination(.browser)) }
                 Button(L10n.string("Passwords…")) { openSettings(SettingsDestination(.vault)) }
@@ -1619,7 +1415,6 @@ struct BrowserHostPane: View {
         L10n.format("%@ × %@", String(width), String(height))
     }
 
-    /// The selected row says when the agent chose it, as the Claude app's "Set by Claude".
     private func viewportTitle(_ title: String, id: String) -> String {
         guard controller.emulation?.owner == .agent, viewportSelection.wrappedValue == id else { return title }
         return L10n.format("%@ · Set by the agent", title)
@@ -1635,13 +1430,11 @@ struct BrowserHostPane: View {
         }
     }
 
-    /// The agent handed this tab to the person (`browser_handoff`): what it asks, and the answers it waits for.
     private func handoffBar(_ handoff: BrowserHandoff) -> some View {
         BrowserHandoffBar(reason: handoff.reason, decline: { controller.answerHandoff(.declined) },
                           done: { controller.answerHandoff(.done) })
     }
 
-    /// Chrome's "Page Unresponsive", with its Wait and a Reload in place of Exit pages.
     private var unresponsiveBar: some View {
         HStack(spacing: 8) {
             Label(L10n.string("Page Unresponsive"), systemImage: "hourglass")
@@ -1660,7 +1453,6 @@ struct BrowserHostPane: View {
         .accessibilityElement(children: .contain)
     }
 
-    /// The panel's notice, for a while or until the person closes it (`showVaultNotice`).
     private func noticeBar(_ notice: String) -> some View {
         HStack(spacing: 8) {
             Label(notice, systemImage: "hand.raised")
@@ -1698,20 +1490,15 @@ struct BrowserHostPane: View {
                     let previous = controller.addressInput
                     guard text != previous else { return }
                     controller.addressInput = text
-                    // Inline completion changes the field too. Handle the edit at its source,
-                    // before SwiftUI observes the completed text in this frame.
                     controller.addressTextChanged(from: previous, to: text)
                 }))
                 .focused($isAddressFocused)
                 .textFieldStyle(.plain)
                 .font(.callout.monospaced())
-                // Submitting gives the page the keyboard (`submitAddress`); a focus change here would take
-                // it back to the window.
                 .onSubmit { controller.submitAddress() }
                 .onReceive(NotificationCenter.default.publisher(for: NSTextView.didChangeSelectionNotification)) { note in
                     controller.addressSelectionChanged(in: note.object)
                 }
-                // Chrome's keys for its dropdown; each passes on to the field while the suggestions are closed.
                 .onMacKeyPress(.addressNext) { controller.moveSuggestion(by: 1) ? .handled : .ignored }
                 .onMacKeyPress(.addressPrevious) { controller.moveSuggestion(by: -1) ? .handled : .ignored }
                 .onKeyPress(phases: [.down, .repeat]) { press in
@@ -1729,8 +1516,6 @@ struct BrowserHostPane: View {
                 .frame(height: 30)
                 .background(ParityTheme.subtleFill, in: RoundedRectangle(cornerRadius: 7))
                 .overlay(alignment: .trailing) {
-                    // Safari's zoom in the address field, as Chrome's magnifier there: the page is not at 100%, and a
-                    // click puts it back.
                     if controller.zoomPercent != 100, !controller.showsStartPage {
                         BrowserZoomButton(percent: controller.zoomPercent) { controller.resetZoom() }
                             .padding(.trailing, 4)
@@ -1741,18 +1526,21 @@ struct BrowserHostPane: View {
             if !controller.blockedPopups.isEmpty || controller.popupsAllowed { blockedPopupsMenu }
             ParityIconButton(systemName: "arrow.right", help: L10n.string("Open")) { controller.submitAddress() }
             .disabled(controller.addressInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            if controller.showsVaultKey(for: controller.tab?.currentURL) { vaultKeyButton }
+            if let vault = controller.preparedVault {
+                BrowserObservedVault(vault: vault) { vault in
+                    if controller.showsVaultKey(for: controller.tab?.currentURL, in: vault) { vaultKeyButton(vault) }
+                }
+            }
             if onPickElement != nil { pickElementButton }
         }
         .padding(.horizontal, 10)
         .frame(height: 40)
         .background(ParityTheme.canvas)
         .overlay(alignment: .bottom) { Rectangle().fill(ParityTheme.separator).frame(height: 1) }
+        .task { await controller.prepareVault() }
     }
 
-    /// Chrome's address-field key, opening a list as Chrome's "Select password" and 1Password's and Bitwarden's toolbar
-    /// buttons do: the site's sign-ins and codes and a search over all of them, filled for the person (design §16).
-    private var vaultKeyButton: some View {
+    private func vaultKeyButton(_ vault: VaultCenter) -> some View {
         ParityIconButton(systemName: "key", help: L10n.string("Fill a saved sign-in")) {
             if controller.isVaultPickerShown { controller.isVaultPickerShown = false } else { controller.openVaultPicker() }
         }
@@ -1765,7 +1553,6 @@ struct BrowserHostPane: View {
         }
     }
 
-    /// DevTools' "Select an element", for the task's next message; lit while the panel picks.
     private var pickElementButton: some View {
         let help = controller.isPickingElement ? L10n.string("Stop selecting (Esc)")
             : L10n.string("Select an element to attach to your message")
@@ -1785,8 +1572,6 @@ struct BrowserHostPane: View {
         .accessibilityAddTraits(controller.isPickingElement ? .isSelected : [])
     }
 
-    /// Chrome's "Open ‹app›?" for another app's address, as a bar above the page like the permission bubble's:
-    /// who asks, Chrome's "Always allow" box where Chrome offers it, Cancel and Open ‹app›.
     private func externalAppBar(_ question: BrowserExternalAppQuestion) -> some View {
         let text = BrowserHostPaneController.externalAppText(question)
         return HStack(alignment: .top, spacing: 10) {
@@ -1816,8 +1601,6 @@ struct BrowserHostPane: View {
         .accessibilityElement(children: .contain)
     }
 
-    /// A file chooser the agent's input opened, waiting in its tab: the agent answers it (`browser_file_upload`), or the
-    /// person opens it here, rather than the system's panel opening over whatever the person is doing.
     private func fileChooserBar(_ chooser: BrowserFileDialog) -> some View {
         HStack(spacing: 10) {
             Image(systemName: "doc.badge.ellipsis").foregroundStyle(.secondary)
@@ -1846,8 +1629,6 @@ struct BrowserHostPane: View {
         .accessibilityElement(children: .contain)
     }
 
-    /// Chrome's "Pop-ups blocked" in the address field: the pop-ups the page opened without a click, each of
-    /// which opens from here.
     private var blockedPopupsMenu: some View {
         Menu {
             BrowserPopupMenuContent(controller: controller)
@@ -1861,8 +1642,6 @@ struct BrowserHostPane: View {
         .accessibilityLabel(L10n.string(controller.popupsAllowed ? "Pop-ups are allowed on this site." : "Pop-ups were blocked on this page."))
     }
 
-    /// Chrome's save bubble, as a bar above the page: the person just signed in with a password the vault
-    /// does not have.
     private func vaultOfferBar(_ offer: BrowserVaultSaveOffer) -> some View {
         BrowserVaultSaveBar(offer: offer, neverSave: controller.neverSaveHere, accept: { choice in
             Task { await controller.acceptVaultOffer(offer, into: choice) }
@@ -1871,9 +1650,6 @@ struct BrowserHostPane: View {
         }
     }
 
-    /// The suggestion at a code field that password managers show, as a bar above the page: the site's
-    /// item has a two-factor code and the page asks for one. A code with no site yet, offered by its name,
-    /// says the site it keeps.
     private func vaultCodeBar(_ offer: BrowserVaultCodeOffer) -> some View {
         vaultBar(systemName: "number") {
             if let site = offer.newSite {
@@ -1888,7 +1664,6 @@ struct BrowserHostPane: View {
         } actions: {
             Button(L10n.string("Not Now")) { controller.vaultCodeOffer = nil }
                 .controlSize(.small)
-            // One code fills at once and its arrow opens the key button's list for another; several are listed first.
             if offer.items.count == 1 {
                 Menu {
                     Button(L10n.string("Choose Another Code…")) { controller.openVaultPicker(codes: true) }
@@ -1901,7 +1676,6 @@ struct BrowserHostPane: View {
                 .fixedSize()
             } else {
                 Menu(L10n.string("Fill Code")) {
-                    // Account first, as the key button's list names them.
                     ForEach(offer.items) { item in
                         Button([item.accountTitle, item.accountDetail].filter { !$0.isEmpty }.joined(separator: " · ")) {
                             controller.fillCodeForPerson(item)
@@ -1916,8 +1690,6 @@ struct BrowserHostPane: View {
         }
     }
 
-    /// An item the person filled from the key button's list on a site it is not saved for (design §16): saving the
-    /// site makes it the site's own, offered there from then on and filled there for agents as its use allows.
     private func vaultLinkBar(_ offer: BrowserVaultLinkOffer) -> some View {
         vaultBar(systemName: "key") {
             Text(offer.item.sites.isEmpty
@@ -1931,9 +1703,6 @@ struct BrowserHostPane: View {
         }
     }
 
-    /// The at-the-field sign-in suggestion password managers show (Chrome's and Safari's dropdown; design §6.1), as
-    /// a bar above the page. The person has to click Fill — focus alone fills nothing — and dismiss keeps the bar
-    /// off that page until a navigation.
     private func vaultSignInBar(_ offer: BrowserVaultSignInOffer) -> some View {
         let host = VaultSite.host(of: offer.origin)
         return vaultBar(systemName: "person.crop.circle") {
@@ -1968,8 +1737,6 @@ struct BrowserHostPane: View {
         }
     }
 
-    /// The strong password suggestion at a new-password field that Chrome and Safari show, as a bar above the
-    /// page. The password is made when the person takes it, so the bar never holds one.
     private func vaultPasswordBar(_ offer: BrowserVaultPasswordOffer) -> some View {
         vaultBar(systemName: "key") {
             Text(L10n.format("Use a strong password for %@? The password manager saves it.", VaultSite.host(of: offer.origin)))
@@ -1981,8 +1748,6 @@ struct BrowserHostPane: View {
         }
     }
 
-    /// A site's two-factor setup QR code (or an authenticator app's export) on the page, offered for the
-    /// vault, as Safari offers setting up a code from a QR code's image.
     private func vaultBar<Message: View, Actions: View>(systemName: String, @ViewBuilder message: () -> Message,
                                                         @ViewBuilder actions: () -> Actions) -> some View {
         HStack(spacing: 10) {
@@ -2007,7 +1772,6 @@ struct BrowserHostPane: View {
                 .focused($isFindFocused)
                 .textFieldStyle(.plain)
                 .onSubmit {
-                    // Shift-Return reaches here too if the key press handler below did not see it.
                     controller.find(backward: !MacShortcut.previousFindMatch.isCustomized
                         && NSApp.currentEvent?.modifierFlags.contains(.shift) == true)
                 }
@@ -2038,7 +1802,6 @@ struct BrowserHostPane: View {
         BrowserStartPage.empty
     }
 
-    /// The start page over a blank tab: this task's pages and the sites visited most, or the empty state without them.
     @ViewBuilder
     private var startPage: some View {
         let _ = startPageRevision
@@ -2136,7 +1899,6 @@ struct BrowserHostViewRepresentable: NSViewRepresentable {
 
     func makeNSView(context: Context) -> BrowserHostView {
         let view = BrowserHostView(frame: .zero)
-        // Attach after the first layout so a new tab starts at the panel's real size.
         DispatchQueue.main.async { controller.attach(view) }
         return view
     }
@@ -2148,8 +1910,6 @@ struct BrowserHostViewRepresentable: NSViewRepresentable {
     }
 }
 
-/// The panel's bars and the page under them: the bars take the height they need, up to half the room, and scroll past
-/// it; the page takes the rest. So no bar lies over the page, and many bars in a short window still leave it half.
 struct BrowserPanelBarsLayout: Layout {
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         proposal.replacingUnspecifiedDimensions()
@@ -2158,7 +1918,6 @@ struct BrowserPanelBarsLayout: Layout {
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         guard subviews.count == 2 else { return }
         let needed = subviews[0].sizeThatFits(ProposedViewSize(width: bounds.width, height: nil)).height
-        // Whole points, so that the page is drawn on the pixel grid.
         let bars = min(needed.rounded(.up), (bounds.height / 2).rounded(.down))
         subviews[0].place(at: bounds.origin, proposal: ProposedViewSize(width: bounds.width, height: bars))
         subviews[1].place(at: CGPoint(x: bounds.minX, y: bounds.minY + bars),
@@ -2166,10 +1925,6 @@ struct BrowserPanelBarsLayout: Layout {
     }
 }
 
-/// The save bar above the page (design §8.3, §15, §17), as Chrome's save and update bubbles: save the sign-in, update a
-/// saved one (naming its account), or add the username or other fields to one; "Not for This Site", or close it for now.
-/// A password sent with no username updates the item the bar names, and the arrow updates another of the site's items
-/// or saves a new one, as Chrome's update bubble offers the site's saved usernames.
 struct BrowserVaultSaveBar: View {
     let offer: BrowserVaultSaveOffer
     let neverSave: () -> Void
@@ -2179,9 +1934,10 @@ struct BrowserVaultSaveBar: View {
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: "key").foregroundStyle(.secondary)
-            // An update names the account, which a site with several tells apart (design §17).
             let host = VaultSite.host(of: offer.origin)
-            Text(offer.updates == nil ? L10n.format("Save the password for %@?", host)
+            Text(offer.updates == nil
+                 ? (offer.username.isEmpty ? L10n.format("Save the password for %@?", host)
+                    : L10n.format("Save the password for %@ on %@?", offer.username, host))
                  : offer.addsAccount ? L10n.format("Add %@ to the saved password for %@?", offer.account, host)
                  : L10n.format("Update the saved password of %@ for %@?", offer.account, host))
                 .font(.callout)
@@ -2218,9 +1974,6 @@ struct BrowserVaultSaveBar: View {
     }
 }
 
-/// The bar offering to keep a two-factor setup (design §14): one the page showed, or one the agent's code fill found and
-/// asks the person to keep (§20), which says so. Not Now, and Save into the default item, whose arrow chooses another
-/// of the site's items or a new one; an authenticator app's export is imported whole.
 struct BrowserVaultSetupBar: View {
     let offer: BrowserVaultSetupOffer
     let dismiss: () -> Void
@@ -2238,8 +1991,7 @@ struct BrowserVaultSetupBar: View {
             if offer.isImport {
                 Button(L10n.string("Import")) { accept(nil) }
                     .controlSize(.small)
-            } else if offer.choices.count > 1 {
-                // Saves into the default target; the arrow chooses another item.
+            } else if !offer.choices.isEmpty {
                 Menu {
                     ForEach(offer.choices) { item in
                         Button(item.username.isEmpty ? item.name : "\(item.name) · \(item.username)") { accept(.item(item)) }
@@ -2273,21 +2025,25 @@ struct BrowserVaultSetupBar: View {
                 : L10n.format("Import %lld two-factor codes?", Int64(offer.setups.count))
         }
         let host = VaultSite.host(of: offer.origin)
+        let account = offer.setups.first?.account ?? ""
         guard let target = offer.target else {
+            if !account.isEmpty {
+                return offer.ask == nil ? L10n.format("Save the two-factor code for %@ on %@?", account, host)
+                    : L10n.format("Save the two-factor code the agent set up for %@ on %@?", account, host)
+            }
             return offer.ask == nil ? L10n.format("Save the two-factor code for %@?", host)
                 : L10n.format("Save the two-factor code the agent set up for %@?", host)
         }
+        let targetLabel = target.username.isEmpty ? target.name : "\(target.name) \u{00B7} \(target.username)"
         if target.hasOneTimeCode {
-            return offer.ask == nil ? L10n.format("Replace the two-factor code in “%@” with this one?", target.name)
-                : L10n.format("Replace the two-factor code in “%@” with the one the agent set up?", target.name)
+            return offer.ask == nil ? L10n.format("Replace the two-factor code in “%@” with this one?", targetLabel)
+                : L10n.format("Replace the two-factor code in “%@” with the one the agent set up?", targetLabel)
         }
-        return offer.ask == nil ? L10n.format("Save the two-factor code for %@ in “%@”?", host, target.name)
-            : L10n.format("Save the two-factor code the agent set up for %@ in “%@”?", host, target.name)
+        return offer.ask == nil ? L10n.format("Save the two-factor code for %@ in “%@”?", host, targetLabel)
+            : L10n.format("Save the two-factor code the agent set up for %@ in “%@”?", host, targetLabel)
     }
 }
 
-/// The bar offering to save an address or a card the person sent (design §18), as Chrome's save bubbles: Save (or
-/// Update a saved card), or close it for now.
 struct BrowserWalletSaveBar: View {
     let offer: BrowserWalletSaveOffer
     let accept: () -> Void
@@ -2315,8 +2071,13 @@ struct BrowserWalletSaveBar: View {
     }
 }
 
-/// The bar offering the saved addresses or cards at an empty field of their form (design §18): one is named and fills
-/// with Fill; several are a menu. A card asks for Touch ID before it goes in.
+private struct BrowserObservedVault<Content: View>: View {
+    @ObservedObject var vault: VaultCenter
+    @ViewBuilder let content: (VaultCenter) -> Content
+
+    var body: some View { content(vault) }
+}
+
 struct BrowserWalletFillBar: View {
     let offer: BrowserWalletFillOffer
     let wallet: VaultWallet
@@ -2361,7 +2122,6 @@ struct BrowserWalletFillBar: View {
     }
 }
 
-/// Shared by the address-field menu and its offscreen rendering check.
 struct BrowserPopupMenuContent: View {
     var controller: BrowserHostPaneController
 
@@ -2381,8 +2141,6 @@ struct BrowserPopupMenuContent: View {
     }
 }
 
-/// Chrome's status bubble: the address of the link under the pointer, at the page's lower left, until the pointer leaves
-/// the link. It takes no clicks, so the page under it stays the person's.
 struct BrowserStatusBubble: View {
     let text: String
 
@@ -2404,7 +2162,6 @@ struct BrowserStatusBubble: View {
     }
 }
 
-/// The find bar's Match Case, as Safari's: lit while the search tells upper from lower case.
 struct BrowserMatchCaseToggle: View {
     let isOn: Bool
     let toggle: () -> Void
@@ -2426,7 +2183,6 @@ struct BrowserMatchCaseToggle: View {
     }
 }
 
-/// The page's zoom in the address field while it is not 100%; a click resets it, as Safari's does.
 struct BrowserZoomButton: View {
     let percent: Int
     let reset: () -> Void

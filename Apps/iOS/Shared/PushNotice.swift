@@ -1,25 +1,20 @@
 import Foundation
 import UserNotifications
+import YardletMobileCore
 import YardletRemote
 
-/// What a push from a Mac says (docs/REMOTE_PROTOCOL.md §16) and how a notification shows it. The app and its
-/// notification service extension both read pushes here: the extension for an alert, the app for a background push
-/// that withdraws one.
 enum PushNotice {
-    /// The Keychain service of the push keys, one item per key, named by its key ID and labeled with its Mac's ID.
     static let keyService = "com.zzunkie.yardlet.remote.push-key"
 
-    /// `userInfo` keys a notification carries for the app.
     static let taskKey = "yardletTask"
     static let hostKey = "yardletHost"
-    /// The request an approval's Allow Once names (`allowOnceRequest`).
     static let requestKey = "yardletRequest"
 
-    /// The action that allows an ordinary approval once from its notification (§4.4), and the category that offers it.
     static let allowOnceAction = "allowOnce"
-    static let allowOnceCategory = "approval.allowOnce"
+    static let denyAction = "deny"
+    static let replyAction = "reply"
+    static let answeredCategory = "answered"
 
-    /// Opens the sealed event a push carries (`v`, `k`, `y`) with the push key it names.
     static func open(_ userInfo: [AnyHashable: Any]) -> (event: RemoteEvent, keyID: String)? {
         guard userInfo["v"] as? String == "1", let keyID = userInfo["k"] as? String, let sealed = userInfo["y"] as? String,
               let key = Keychain.read(service: keyService, account: keyID),
@@ -28,20 +23,19 @@ enum PushNotice {
         return (event, keyID)
     }
 
-    /// The Mac that a push key belongs to, as the app saved it beside the key.
     static func hostID(forKeyID keyID: String) -> String? {
         Keychain.read(service: keyService + ".host", account: keyID).map { String(decoding: $0, as: UTF8.self) }
     }
 
     enum Kind: String, CaseIterable {
-        case approval, question, browser, finished, failed, link
+        case approval, question, browser, code, finished, failed, link
 
-        /// What a locked phone shows in place of the details.
         var placeholder: String {
             switch self {
             case .approval: String(localized: "Approval requested", table: "Push")
             case .question: String(localized: "Question", table: "Push")
             case .browser: String(localized: "Waiting on a browser tab", table: "Push")
+            case .code: String(localized: "Verification code needed", table: "Push")
             case .finished: String(localized: "A task finished", table: "Push")
             case .failed: String(localized: "A task failed", table: "Push")
             case .link: String(localized: "Connection request", table: "Push")
@@ -53,24 +47,30 @@ enum PushNotice {
             case .approval: String(localized: "Approval requested", table: "Push")
             case .question: String(localized: "Question", table: "Push")
             case .browser: String(localized: "Browser tab", table: "Push")
+            case .code: String(localized: "Verification code needed", table: "Push")
             case .finished: String(localized: "Finished", table: "Push")
             case .failed: String(localized: "Failed", table: "Push")
             case .link: String(localized: "Connection request", table: "Push")
             }
         }
 
-        var isRequest: Bool { self == .approval || self == .question || self == .browser || self == .link }
+        var isRequest: Bool { self != .finished && self != .failed }
+
+        var opensBrowser: Bool { self == .browser || self == .code }
+
+        var endsTurn: Bool { self == .finished || self == .failed }
     }
 
-    /// Which notice an attention change is, as the Android app and the Mac decide it: a task that starts waiting,
-    /// or one that finished or failed after it worked or waited. Nil for a change that notifies nothing (a task
-    /// that stopped waiting withdraws its notice instead).
+    static func category(_ kind: Kind, actions: [MobileNoticeActionKind]) -> String {
+        actions.isEmpty ? kind.rawValue : kind.rawValue + "." + actions.map(\.rawValue).joined(separator: "+")
+    }
+
     static func kind(of event: RemoteEvent) -> Kind? {
         if event.event == .linkRequest { return .link }
         guard event.event == .attention else { return nil }
         switch event.state {
         case .waiting?:
-            if event.pendingKind == "browserHandoff" { return .browser }
+            if event.pendingKind == "browserHandoff" { return codeSite(event) == nil ? .browser : .code }
             return event.pendingRequest == .input ? .question : .approval
         case .unread? where (event.previousState == .active || event.previousState == .waiting) && event.announces != false:
             return event.indicator == .failed ? .failed : .finished
@@ -79,25 +79,22 @@ enum PushNotice {
         }
     }
 
-    /// A change that takes back what an earlier notice of its task said (§16): it stopped waiting without a new
-    /// notice, or became unread in a turn the Mac does not announce (`announces: false`).
+    static func codeSite(_ event: RemoteEvent) -> String? {
+        guard let site = event.codeField?.site.trimmingCharacters(in: .whitespacesAndNewlines), !site.isEmpty else { return nil }
+        return site
+    }
+
     static func withdraws(_ event: RemoteEvent) -> Bool {
         guard event.event == .attention, kind(of: event) == nil else { return false }
         return (event.previousState == .waiting && event.state != .waiting)
             || (event.state == .unread && event.announces == false)
     }
 
-    /// A change seen on a live connection after which its task's notification says something no longer true: the task
-    /// stopped waiting, or it holds no unread result now (read, or a new turn began). The Mac pushes nothing to a phone
-    /// connected to it (§16), so the app takes the notification back itself, as Android does.
     static func outdates(_ event: RemoteEvent) -> Bool {
         guard event.event == .attention, let state = event.state else { return false }
         return (event.previousState == .waiting && state != .waiting) || state == .active || state == .idle
     }
 
-    /// The request a notification may allow once: an ordinary approval with its request ID (§5.2), never a plan review,
-    /// a question, a form or a browser tab. Whether its command may be allowed unread is decided on the task's page
-    /// when the action runs (`HostSession.allowOnceFromNotification`), since a push does not carry the command.
     static func allowOnceRequest(_ event: RemoteEvent) -> String? {
         guard kind(of: event) == .approval, event.pendingRequest == .approval,
               event.pendingKind == nil || event.pendingKind == "approval",
@@ -105,9 +102,8 @@ enum PushNotice {
         return requestID
     }
 
-    /// Fills a notification from the event: the task's title, what waits (with the request's line) or how it ended,
-    /// and the Mac's name. An ordinary approval of a known Mac also offers Allow Once.
-    static func fill(_ content: UNMutableNotificationContent, with event: RemoteEvent, hostID: String?) {
+    static func fill(_ content: UNMutableNotificationContent, with event: RemoteEvent, hostID: String?,
+                     answers: Bool = true) {
         guard let kind = kind(of: event) else { return }
         content.categoryIdentifier = kind.rawValue
         if kind == .link {
@@ -117,7 +113,9 @@ enum PushNotice {
                 ?? String(localized: "Tap to review", table: "Push")
         } else {
             content.title = event.title.flatMap { $0.isEmpty ? nil : $0 } ?? String(localized: "Untitled task", table: "Push")
-            if kind.isRequest, let summary = event.summary, !summary.isEmpty {
+            if kind == .code, let site = codeSite(event) {
+                content.body = String(localized: "Verification code needed for \(site)", table: "Push")
+            } else if kind.isRequest, let summary = event.summary, !summary.isEmpty {
                 content.body = "\(kind.line) · \(summary)"
             } else {
                 content.body = kind.line
@@ -129,30 +127,56 @@ enum PushNotice {
         var info = content.userInfo
         info[taskKey] = event.taskId
         info[hostKey] = hostID
-        if hostID != nil, let requestID = allowOnceRequest(event) {
-            content.categoryIdentifier = allowOnceCategory
+        if hostID != nil {
+            let requestID = allowOnceRequest(event)
+            let actions = MobileNoticeActions.actions(approvalRequest: requestID != nil, turnEnded: kind.endsTurn,
+                                                      answers: answers, appLock: false)
+            content.categoryIdentifier = category(kind, actions: actions.map(\.kind))
             info[requestKey] = requestID
         }
         content.userInfo = info
     }
 
-    /// The categories that give each kind its locked-screen line, and an approval its Allow Once. The action opens the
-    /// app and asks for the phone to be unlocked first; the app sends nothing until App Lock is open too. The app
-    /// registers them at launch.
-    static var categories: Set<UNNotificationCategory> {
-        let allowOnce = UNNotificationAction(identifier: allowOnceAction, title: String(localized: "Allow Once", table: "Push"),
-                                             options: [.foreground, .authenticationRequired])
-        return Set(Kind.allCases.map {
-            UNNotificationCategory(identifier: $0.rawValue, actions: [], intentIdentifiers: [],
-                                   hiddenPreviewsBodyPlaceholder: $0.placeholder, options: [])
-        } + [UNNotificationCategory(identifier: allowOnceCategory, actions: [allowOnce], intentIdentifiers: [],
-                                    hiddenPreviewsBodyPlaceholder: Kind.approval.placeholder, options: [])])
+    static func categories(appLock: Bool) -> Set<UNNotificationCategory> {
+        var categories: [String: UNNotificationCategory] = [
+            answeredCategory: UNNotificationCategory(identifier: answeredCategory, actions: [], intentIdentifiers: [],
+                                                     hiddenPreviewsBodyPlaceholder: String(localized: "Reply", table: "Push"),
+                                                     options: [])
+        ]
+        for kind in Kind.allCases {
+            for approval in kind == .approval ? [false, true] : [false] {
+                for answers in [false, true] {
+                    let actions = MobileNoticeActions.actions(approvalRequest: approval, turnEnded: kind.endsTurn,
+                                                              answers: answers, appLock: appLock)
+                    let identifier = category(kind, actions: actions.map(\.kind))
+                    categories[identifier] = UNNotificationCategory(identifier: identifier, actions: actions.map(action),
+                                                                    intentIdentifiers: [],
+                                                                    hiddenPreviewsBodyPlaceholder: kind.placeholder,
+                                                                    options: [])
+                }
+            }
+        }
+        return Set(categories.values)
     }
 
-    // MARK: - Badge
+    private static func action(_ action: MobileNoticeAction) -> UNNotificationAction {
+        var options: UNNotificationActionOptions = action.requiresUnlock ? [.authenticationRequired] : []
+        if action.opensApp { options.insert(.foreground) }
+        switch action.kind {
+        case .allowOnce:
+            return UNNotificationAction(identifier: allowOnceAction, title: String(localized: "Allow Once", table: "Push"),
+                                        options: options)
+        case .deny:
+            return UNNotificationAction(identifier: denyAction, title: String(localized: "Deny", table: "Push"),
+                                        options: options.union(.destructive))
+        case .reply:
+            return UNTextInputNotificationAction(identifier: replyAction, title: String(localized: "Reply", table: "Push"),
+                                                 options: options,
+                                                 textInputButtonTitle: String(localized: "Send", table: "Push"),
+                                                 textInputPlaceholder: String(localized: "Message to the task", table: "Push"))
+        }
+    }
 
-    /// The app icon's badge, as Android's launcher counts it: one for each task with a notification in Notification
-    /// Center, not every unread task. A notification the person cleared, or one taken back, no longer counts.
     static func badge(_ notices: [UNNotificationContent]) -> Int {
         Set(notices.compactMap { notice -> String? in
             guard let taskID = notice.userInfo[taskKey] as? String else { return nil }
@@ -160,8 +184,6 @@ enum PushNotice {
         }).count
     }
 
-    /// Takes back the task notifications `matching` picks by their Mac and task, and sets the badge to the tasks still
-    /// notified.
     static func withdraw(matching: @Sendable (_ hostID: String?, _ taskID: String) -> Bool) async {
         let center = UNUserNotificationCenter.current()
         var kept: [UNNotificationContent] = []
@@ -178,7 +200,6 @@ enum PushNotice {
         try? await center.setBadgeCount(badge(kept))
     }
 
-    /// "482913" as "482 913".
     static func spaced(_ code: String) -> String {
         guard code.count == 6 else { return code }
         return "\(code.prefix(3)) \(code.suffix(3))"

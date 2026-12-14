@@ -3,8 +3,6 @@ import SwiftUI
 import XCTest
 @testable import NativeHarnessClient
 
-/// Renders the window's tab strip in the whole main window into `.build/window-tabs-render/`, light
-/// and dark.
 @MainActor
 final class WindowTabStripRenderingTests: XCTestCase {
     private static let folder = "window-tabs-render"
@@ -64,9 +62,8 @@ final class WindowTabStripRenderingTests: XCTestCase {
         splits.openInNewTab(.session(fixture.left.id))
         splits.combine(fixture.right.id, with: fixture.left.id)
         let split = try XCTUnwrap(splits.activeSplit)
-        splits.newTab()
         splits.selectTab(.session(fixture.running.id))
-        XCTAssertEqual(splits.tabs, [.session(fixture.running.id), .split(split.id), .home])
+        XCTAssertEqual(splits.tabs, [.session(fixture.running.id), .split(split.id)])
 
         for appearance in WindowlessRender.Appearance.allCases {
             let host = WindowlessRender.Host(window(fixture.model, appearance), size: Self.size, appearance: appearance)
@@ -76,7 +73,7 @@ final class WindowTabStripRenderingTests: XCTestCase {
             let elements = host.accessibilityElements()
             let labels = Set(elements.map(\.label))
             XCTAssertTrue(labels.contains(L10n.string("New Tab")), "the strip's new-tab button")
-            for title in ["Build the task tab strip", "Check split view + Render check", L10n.string("New task")] {
+            for title in ["Build the task tab strip", "Check split view + Render check"] {
                 XCTAssertTrue(labels.contains(title), "tab \(title)")
             }
             XCTAssertTrue(labels.contains(L10n.format("Close tab %@", "Build the task tab strip")),
@@ -88,6 +85,17 @@ final class WindowTabStripRenderingTests: XCTestCase {
                                           to: directory.appending(path: "split-tab-\(appearance.suffix).png"))
             XCTAssertEqual(fixture.model.store.selectedSessionID, fixture.right.id,
                            "the split's focused pane is the selected task")
+            splits.showNewTask()
+            host.settle(passes: 20, interval: 0.03)
+            try WindowlessRender.writePNG(host.capture().bitmap,
+                                          to: directory.appending(path: "home-with-tabs-\(appearance.suffix).png"))
+            let homeLabels = Set(host.accessibilityElements().map(\.label))
+            for title in ["Build the task tab strip", "Check split view + Render check"] {
+                XCTAssertTrue(homeLabels.contains(title), "Home keeps tab \(title)")
+            }
+            XCTAssertFalse(homeLabels.contains(L10n.format("Close tab %@", "Build the task tab strip")),
+                           "no tab is shown while Home is")
+            XCTAssertEqual(splits.tabs, [.session(fixture.running.id), .split(split.id)])
             splits.selectTab(.session(fixture.running.id))
             host.close()
         }
@@ -100,12 +108,19 @@ final class WindowTabStripRenderingTests: XCTestCase {
                                           to: directory.appending(path: "one-tab-\(appearance.suffix).png"))
             XCTAssertFalse(host.accessibilityElements().map(\.label).contains(L10n.string("New Tab")),
                            "one tab draws no strip")
+
+            splits.showNewTask()
+            host.settle(passes: 20, interval: 0.03)
+            try WindowlessRender.writePNG(host.capture().bitmap,
+                                          to: directory.appending(path: "home-with-one-tab-\(appearance.suffix).png"))
+            let labels = Set(host.accessibilityElements().map(\.label))
+            XCTAssertTrue(labels.contains(L10n.string("New Tab")), "Home draws the strip for the one tab it keeps")
+            XCTAssertTrue(labels.contains("Build the task tab strip"))
+            splits.selectTab(.session(fixture.running.id))
             host.close()
         }
     }
 
-    /// The window's tabs beside a side panel's tabs in the title bar's row, and a split view alone in its
-    /// window, whose top panes stand in for the title bar: the headers the person sees as one bar.
     func testTitleBarRowWithTheSidePanelAndASplitViewAlone() throws {
         let directory = try WindowlessRender.directory(Self.folder)
         let fixture = try makeFixture()
@@ -127,7 +142,6 @@ final class WindowTabStripRenderingTests: XCTestCase {
                                           to: directory.appending(path: "tabs-and-panel-\(appearance.suffix).png"))
             host.close()
         }
-        // A preset moves every surface together; the shown tabs keep their edge on its canvas.
         for (preset, appearance) in [(YardletAccentPreference.nord, WindowlessRender.Appearance.dark), (.ember, .light)] {
             let themed = window(fixture.model, appearance)
                 .environment(\.yardletColorTheme, MacColorTheme(preset: preset))
@@ -149,9 +163,6 @@ final class WindowTabStripRenderingTests: XCTestCase {
         }
     }
 
-    /// The tab bar over a task with its side panel, a split view in three panes with the focused one standing
-    /// out, and one of its panes maximized, at a wide and a laptop window's width: the tab bar is a row of its
-    /// own, the task's header and the panel's tabs a step down under it.
     func testTabBarOverTheHeaderAndTheFocusedPaneAtTwoWidths() throws {
         let directory = try WindowlessRender.directory(Self.folder)
         let fixture = try makeFixture()
@@ -207,9 +218,6 @@ final class WindowTabStripRenderingTests: XCTestCase {
         XCTAssertEqual(splits.activeSplit?.panes.count, 3, "restoring keeps the split view's panes")
     }
 
-    /// A press on what AppKit draws in a pane without the focus (a conversation's text, a terminal), which takes the
-    /// press for itself and never lets the pane's tap see it, still gives the pane the focus (`PanePressMonitor`); a
-    /// press in the other pane does not, and nothing watches once the pane has the focus.
     func testAPressOnAppKitTextInAnUnfocusedPaneFocusesThePane() throws {
         let window = NSWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: 400, height: 200),
                               styleMask: [.borderless], backing: .buffered, defer: false)
@@ -217,7 +225,6 @@ final class WindowTabStripRenderingTests: XCTestCase {
         defer { window.close() }
         let content = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
         window.contentView = content
-        // The pane on the left, all of it text that takes the press.
         let text = NSTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 200))
         content.addSubview(text)
         let monitor = PanePressMonitorView(frame: text.frame)
@@ -241,7 +248,6 @@ final class WindowTabStripRenderingTests: XCTestCase {
         XCTAssertEqual(presses, 1, "a press on the pane's text focuses the pane")
         try press(at: NSPoint(x: 300, y: 100))
         XCTAssertEqual(presses, 1, "a press in the other pane does not")
-        // A popover or a palette over the pane is a window of its own: a press on it is not the pane's.
         let over = NSWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: 200, height: 200),
                             styleMask: [.borderless], backing: .buffered, defer: false)
         over.isReleasedWhenClosed = false
@@ -262,11 +268,44 @@ final class WindowTabStripRenderingTests: XCTestCase {
         XCTAssertEqual(presses, 1, "a focused pane is not watched")
     }
 
+    func testPinnedTabsDrawAsMarksOnTheLeftWithoutACloseButton() throws {
+        let directory = try WindowlessRender.directory(Self.folder)
+        let fixture = try makeFixture()
+        let splits = fixture.model.splits
+        splits.activate(.session(fixture.running.id))
+        splits.openInNewTab(.session(fixture.left.id))
+        splits.openInNewTab(.session(fixture.right.id))
+        splits.togglePinTab(.session(fixture.right.id))
+        XCTAssertEqual(splits.tabs, [.session(fixture.right.id), .session(fixture.running.id), .session(fixture.left.id)])
+
+        for appearance in WindowlessRender.Appearance.allCases {
+            let host = WindowlessRender.Host(window(fixture.model, appearance), size: Self.size, appearance: appearance)
+            for (shown, name) in [(fixture.right, "pinned-shown"), (fixture.running, "pinned-beside")] {
+                splits.selectTab(.session(shown.id))
+                host.settle(passes: 20, interval: 0.03)
+                try WindowlessRender.writePNG(host.capture().bitmap,
+                                              to: directory.appending(path: "\(name)-\(appearance.suffix).png"))
+                let labels = Set(host.accessibilityElements().map(\.label))
+                XCTAssertTrue(labels.contains("Render check"), "the pinned tab keeps its name for VoiceOver")
+                XCTAssertFalse(labels.contains(L10n.format("Close tab %@", "Render check")),
+                               "a pinned tab has no close button")
+                XCTAssertTrue(labels.contains("Check split view"))
+            }
+            host.close()
+        }
+        splits.togglePinTab(.session(fixture.right.id))
+        let host = WindowlessRender.Host(window(fixture.model, .light), size: Self.size, appearance: .light)
+        splits.selectTab(.session(fixture.right.id))
+        host.settle(passes: 20, interval: 0.03)
+        try WindowlessRender.writePNG(host.capture().bitmap, to: directory.appending(path: "unpinned-light.png"))
+        XCTAssertTrue(host.accessibilityElements().map(\.label).contains(L10n.format("Close tab %@", "Render check")))
+        host.close()
+    }
+
     func testTabsShareTheWidthAndTheShownTabKeepsItsTitleWhenNarrow() {
         XCTAssertEqual(WindowTabMetrics.widths(count: 2, available: 1000).shown, WindowTabMetrics.tabMaxWidth)
         XCTAssertEqual(WindowTabMetrics.widths(count: 5, available: 900).other,
                        (900 - WindowTabMetrics.inset * 2 - 4 * WindowTabMetrics.spacing) / 5)
-        // In a narrow title bar the shown tab keeps its title's room and the others give way, to their marks.
         let narrow = WindowTabMetrics.widths(count: 4, available: 420)
         XCTAssertGreaterThanOrEqual(narrow.shown, WindowTabMetrics.shownMinWidth)
         XCTAssertLessThan(narrow.other, WindowTabMetrics.tabMinWidth)

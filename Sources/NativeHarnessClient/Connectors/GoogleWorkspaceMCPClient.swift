@@ -4,7 +4,6 @@ import FoundationNetworking
 #endif
 import YardletAgentTools
 
-/// Each POST stands alone. Only the caller holds the account, token and continuation state.
 struct GoogleWorkspaceMCPClient: Sendable {
     static let protocolVersion = "2026-07-28"
     static let maxElicitationRounds = 3
@@ -14,6 +13,9 @@ struct GoogleWorkspaceMCPClient: Sendable {
         let title: String
         let detail: String
         let actions: [PermissionRequestAction]
+    }
+    static func allowOnceChoice(for card: Card) -> String? {
+        card.actions.contains(where: { $0.id == "ALLOW_ONCE" }) ? "ALLOW_ONCE" : nil
     }
     typealias Responder = @Sendable (Card) async throws -> String?
     typealias RefreshToken = @Sendable (String) async throws -> String
@@ -61,6 +63,7 @@ struct GoogleWorkspaceMCPClient: Sendable {
             }
             var responses = inputs.mapValues { _ in ToolJSON.object(["action": .string("cancel")]) }
             var failure: GoogleWorkspaceMCPError?
+            var allowed = false
             if rounds >= Self.maxElicitationRounds {
                 failure = .roundLimit
             } else if responder == nil {
@@ -70,7 +73,8 @@ struct GoogleWorkspaceMCPClient: Sendable {
                 try Task.checkCancellation()
                 let choice = try await ApprovalWait.whilePersonReads { try await responder(form.card) }
                 try Task.checkCancellation()
-                if let choice, form.card.actions.contains(where: { $0.id == choice }) {
+                if let choice, let action = form.card.actions.first(where: { $0.id == choice }) {
+                    allowed = action.decision == .allow
                     responses[key] = .object(["action": .string("accept"), "content": .object([form.field: .string(choice)])])
                 }
             } else {
@@ -79,8 +83,7 @@ struct GoogleWorkspaceMCPClient: Sendable {
             params = call
             params["requestState"] = .string(state)
             params["inputResponses"] = .object(responses)
-            if !responses.values.contains(where: { $0["action"] == .string("accept") }) {
-                // A cancellation is terminal even if a server returns another form.
+            if !allowed {
                 let denied: ToolJSON
                 do {
                     denied = try await post("tools/call", params, token: &bearer, refreshToken: refreshToken)
@@ -90,7 +93,7 @@ struct GoogleWorkspaceMCPClient: Sendable {
                     throw error
                 }
                 if let failure { throw failure }
-                guard denied["resultType"] != .string("input_required") else { throw GoogleWorkspaceMCPError.denied }
+                guard denied["isError"] == .bool(true) else { throw GoogleWorkspaceMCPError.denied }
                 return denied
             }
             rounds += 1
@@ -164,7 +167,6 @@ struct GoogleWorkspaceMCPClient: Sendable {
     }
 }
 
-/// Refuse redirects, including redirects that would turn the authenticated POST into a GET.
 struct GoogleWorkspaceTransport: ConnectorHTTPTransport {
     private final class NoRedirect: NSObject, URLSessionTaskDelegate {
         func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
@@ -181,5 +183,9 @@ struct GoogleWorkspaceTransport: ConnectorHTTPTransport {
     }()
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         try await URLSessionConnectorTransport(session: Self.session).send(request)
+    }
+
+    func send(_ request: URLRequest, maximumBytes: Int) async throws -> (Data, HTTPURLResponse) {
+        try await URLSessionConnectorTransport(session: Self.session).send(request, maximumBytes: maximumBytes)
     }
 }

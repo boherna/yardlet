@@ -2,9 +2,6 @@ import Foundation
 import XCTest
 @testable import NativeHarnessClient
 
-/// Claude in Chrome is the CLI's own `--chrome` flag, offered as one session option. Yardlet
-/// never builds a browser of its own, and it never guesses whether the extension is there: the
-/// CLI's own refusal is what the task shows.
 @MainActor
 final class ClaudeChromeIntegrationTests: XCTestCase {
     private let workspace = URL(filePath: "/tmp/claude-chrome-workspace")
@@ -48,20 +45,16 @@ final class ClaudeChromeIntegrationTests: XCTestCase {
         )
     }
 
-    /// A context limit is the CLI's own `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, in the environment of the
-    /// task's own process. The task's choice comes first; a task without one takes the limit in
-    /// Settings, read as the CLI starts, and with Claude Code's default there the variable stays
-    /// unset. Only a limit the menu offers gets there.
     func testAContextLimitGoesInTheEnvironmentFromTheTaskOrElseFromSettings() async throws {
         let variable = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
         XCTAssertNil(ClaudeProcessTransport.environment(base: [:], overrides: [:])[variable])
-        XCTAssertEqual(ClaudeProcessTransport.environment(base: [:], overrides: [:], contextLimit: 200_000)[variable],
-                       "200000")
+        XCTAssertEqual(ClaudeProcessTransport.environment(base: [:], overrides: [:], contextLimit: 1_000_000)[variable],
+                       "1000000")
         XCTAssertEqual(ClaudeProcessTransport.environment(base: [variable: "500000"], overrides: [:])[variable], "500000",
                        "One the person set outside Yardlet stays for a task that chose nothing")
 
         let cases: [(setting: UInt64?, saved: String?, launched: UInt64?)] = [
-            (nil, "400000", 400_000), (nil, "600000", 600_000), (nil, "123", nil), (nil, "default", nil), (nil, nil, nil),
+            (nil, "400000", 400_000), (nil, "1000000", 1_000_000), (nil, "123", nil), (nil, "default", nil), (nil, nil, nil),
             (600_000, nil, 600_000), (600_000, "default", 600_000), (600_000, "200000", 200_000), (600_000, "123", 600_000)
         ]
         for (setting, saved, launched) in cases {
@@ -74,29 +67,23 @@ final class ClaudeChromeIntegrationTests: XCTestCase {
                 CreateHarnessSessionRequest(localSessionID: id, workspaceURL: workspace, initialPrompt: nil))
             let configuration = await transport.configuration
             XCTAssertEqual(configuration?.contextLimit, launched, "Settings \(String(describing: setting)), task \(saved ?? "none")")
-            // Restoring the saved options after the launch is not refused.
             if let saved {
                 _ = try await adapter.setProviderOption(id: ClaudeLaunchOption.contextLimit, value: saved, in: handle)
             }
             await adapter.close(handle)
         }
 
-        // Settings writes the limit where the launch reads it, and its Claude Code default reads as none.
         let context = YardletSettingsContext(defaults: try XCTUnwrap(UserDefaults(suiteName: testDefaultsSuite("ContextLimit"))))
         XCTAssertEqual(YardletSetting.claudeContextLimit.value(in: context), ClaudeLaunchOption.defaultContextLimit)
         XCTAssertNil(ClaudeContextLimitPreference.tokens(in: context.defaults))
-        XCTAssertEqual(YardletSetting.claudeContextLimit.choices.map(\.value), ["default", "200000", "400000", "600000"])
-        _ = await YardletSetting.claudeContextLimit.set("600000", in: context)
-        XCTAssertEqual(ClaudeContextLimitPreference.tokens(in: context.defaults), 600_000)
+        XCTAssertEqual(YardletSetting.claudeContextLimit.choices.map(\.value), ["default", "200000", "400000", "600000", "1000000"])
+        XCTAssertEqual(YardletSetting.claudeContextLimit.choices.last?.title, "1M")
+        _ = await YardletSetting.claudeContextLimit.set("1000000", in: context)
+        XCTAssertEqual(ClaudeContextLimitPreference.tokens(in: context.defaults), 1_000_000)
         _ = await YardletSetting.claudeContextLimit.set(ClaudeLaunchOption.defaultContextLimit, in: context)
         XCTAssertNil(ClaudeContextLimitPreference.tokens(in: context.defaults))
     }
 
-    /// The task's title is the name Claude Code's other sessions list and message it by. At launch it
-    /// goes in the environment on one line and never as `--name`, which would also write it into the
-    /// conversation as a title the person gave. A task without a title keeps the CLI's own name. A
-    /// rename the person makes while the CLI runs reaches it at once, through the route the app ships,
-    /// as the person's own: `rename_session` from the host, for this session only.
     func testTheTaskTitleNamesTheSessionAtLaunchAndThePersonsRenameReachesTheRunningCLI() async throws {
         let variable = "CLAUDE_CODE_SESSION_NAME"
         XCTAssertNil(ClaudeProcessTransport.environment(base: [:], overrides: [:])[variable])
@@ -202,7 +189,6 @@ final class ClaudeChromeIntegrationTests: XCTestCase {
         XCTAssertEqual(firstConfiguration?.chromeIntegration, false)
         await adapter.close(handle)
 
-        // The saved option is what the next start reads, exactly as the task stored it.
         await adapter.setLaunchOptions(
             [ClaudeLaunchOption.chromeIntegration: ClaudeLaunchOption.on],
             for: resumedLocalID
@@ -256,7 +242,6 @@ final class ClaudeChromeIntegrationTests: XCTestCase {
         let launched = await transport.configuration
         XCTAssertEqual(launched?.chromeIntegration, true)
 
-        // Restoring the value this session already launched with announces no pending change.
         let restored = try await adapter.setProviderOption(
             id: ClaudeLaunchOption.chromeIntegration,
             value: ClaudeLaunchOption.on,
@@ -336,8 +321,6 @@ final class ClaudeChromeIntegrationTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let executable = root.appending(path: "fake-claude")
-        // Stands in for a CLI without the Chrome extension: it refuses the flag on stderr and
-        // exits, which is the only thing Yardlet knows about the failure.
         let script = #"""
         #!/bin/sh
         for argument in "$@"; do
@@ -364,7 +347,6 @@ final class ClaudeChromeIntegrationTests: XCTestCase {
             resumesExistingSession: false,
             chromeIntegration: true
         ))
-        // The refusal happens before any frame arrives; the stream ending is the CLI exiting.
         for await _ in await transport.messages() {}
         do {
             _ = try await transport.request(

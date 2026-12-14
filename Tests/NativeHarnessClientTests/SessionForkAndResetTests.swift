@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Synchronization
 import XCTest
 @testable import NativeHarnessClient
 
@@ -91,7 +92,6 @@ final class SessionForkAndResetTests: XCTestCase {
         context.nativeConversationOrigin = NativeConversationOrigin(session: fixture.parent)
         context.isDelivered = true
         edited.inheritedContext = context
-        // The edited chat was moved to Chats since: the original, nested under it, is listed there too.
         edited.assignProject(nil, additionalRoots: [])
         let adapter = ForkRecordingAdapter(), model = try fixture.model(adapter, sessions: [edited])
         let result = await model.openOriginalClaudeConversation(from: edited)
@@ -178,12 +178,24 @@ final class SessionForkAndResetTests: XCTestCase {
         XCTAssertEqual(try HarnessUserInput.projecting(draft.submission).input.encodedImages().first?.base64Data, originalImage.base64EncodedString())
         let restored = try JSONDecoder().decode(TaskDraftSnapshot.self, from: JSONEncoder().encode(draft.snapshot))
         XCTAssertEqual(restored, draft.snapshot)
+        let connection = try XCTUnwrap(fixture.parent.connection)
+        model.connections.publish(.exhaustedPlan(for: fixture.parent), for: connection)
+        XCTAssertNil(model.sendDraft(of: fixture.parent))
+        XCTAssertEqual(draft.blockedAction, .automatic)
         model.cancelConversationEdit(in: fixture.parent)
+        XCTAssertNil(draft.blockedAction)
         XCTAssertEqual(draft.text, "Keep my old draft")
         XCTAssertEqual(draft.attachments, [oldAttachment])
         await model.beginClaudeEdit("Original request", in: fixture.parent)
         draft.text = "Edited request"
-        await model.send("Edited request", to: fixture.parent)
+        XCTAssertNil(model.sendDraft(of: fixture.parent))
+        XCTAssertEqual(draft.blockedAction, .automatic)
+        let limit = try XCTUnwrap(model.planLimit(for: fixture.parent))
+        let sending = try XCTUnwrap(model.sendDraft(of: fixture.parent, allowing: limit))
+        XCTAssertNil(draft.blockedAction)
+        await sending.value
+        XCTAssertNil(draft.notice)
+        XCTAssertNil(draft.blockedAction)
         let record = try XCTUnwrap(model.store.sessions.first)
         XCTAssertEqual(record.id, fixture.parent.id)
         XCTAssertNotEqual(record.providerSessionID, fixture.parent.providerSessionID)
@@ -260,7 +272,6 @@ final class SessionForkAndResetTests: XCTestCase {
         let preparationProbes = await adapter.probes
         XCTAssertEqual(preparationProbes, 0)
         XCTAssertEqual(try Data(contentsOf: fixture.parentFile), bytes)
-        // SQLite persists the origin as optional context metadata without moving the provider ID.
         let database = fixture.root.appending(path: "index.sqlite3")
         let repository = try SQLiteSessionRepository(databaseURL: database)
         try await repository.upsert(child)
@@ -281,9 +292,6 @@ final class SessionForkAndResetTests: XCTestCase {
         await resumed.shutdown()
     }
 
-    /// A fork of the saved conversation is a task of its own nested under its source, and the index
-    /// keeps the link. The side chat made the same way is temporary, as the Codex app's: not nested,
-    /// launched to keep no history of its own, and gone when its tab closes or Yardlet quits.
     func testAClaudeForkNestsUnderItsTaskAndASideChatEndsWithItsTab() async throws {
         let fixture = try ForkFixture()
         defer { fixture.cleanup() }
@@ -324,9 +332,146 @@ final class SessionForkAndResetTests: XCTestCase {
         XCTAssertFalse(workspace.panels.trailingTabs.contains("sideChat"))
     }
 
-    /// A side chat opens on a task whose turn is still running, as in the Claude app, through Claude's
-    /// last text that calls no tool, so the fork holds no call without its result. With no such text
-    /// yet the side chat says so, and the task's own error stays clear.
+    func testAnACPForkAndSideChatForkTheAgentsSessionOnlyWhereItAdvertisesIt() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "Yardlet.ACPFork.\(UUID())").resolvingSymlinksInPath()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = try Self.fakeKimi(in: root)
+        let parent = SessionRecord(harness: .kimiCode, workspaceURL: root, runtimeExecutableURL: executable,
+                                   title: "Original", providerSessionID: "saved-session")
+        for advertisesFork in [true, false] {
+            let transport = FakeACPTransport(advertisesFork: advertisesFork)
+            let adapter = ACPAdapter(kind: .kimiCode, executableURL: executable, transportFactory: { transport })
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: testDefaultsSuite("Yardlet.ACPFork.Test")))
+            let model = AppModel(store: SessionStore(sessions: [parent], repository: InMemorySessionRepository()),
+                runtimeSelections: RuntimeSelectionStore(defaults: defaults), registry: HarnessRegistry { _, _ in adapter },
+                transcriptRepository: UserDefaultsTranscriptRepository(defaults: defaults),
+                sessionTitleResolver: { _ in nil }, restoresIndexOnLaunch: false)
+            XCTAssertFalse(model.canBranch(parent), "Nothing is known before the agent answers")
+            try await model.attach(parent, resumesExistingSession: true)
+            XCTAssertEqual(model.canBranch(parent), advertisesFork)
+
+            let sideResult = await model.branch(parent, placement: .sidePanel)
+            let side = try XCTUnwrap(sideResult)
+            XCTAssertTrue(model.store.isTemporary(side.id))
+            let forkResult = await model.branch(parent)
+            let forks = await transport.requestValues.filter { $0["method"]?.stringValue == "session/fork" }
+            if advertisesFork {
+                let forked = try XCTUnwrap(forkResult)
+                XCTAssertEqual(forked.parentTaskID, parent.id)
+                XCTAssertEqual(model.store.selectedSessionID, forked.id)
+                XCTAssertTrue(model.isAttached(side.id))
+                XCTAssertTrue(model.isAttached(forked.id))
+                let saved = [side.id, forked.id].map { id in model.store.sessions.first { $0.id == id }?.providerSessionID }
+                XCTAssertEqual(saved, ["acp-fork-1", "acp-fork-2"])
+                XCTAssertNil(side.inheritedContext, "A native fork sends the person's words alone")
+                XCTAssertEqual(forks.compactMap { $0["params"]?["sessionId"]?.stringValue }, ["saved-session", "saved-session"])
+            } else {
+                XCTAssertNil(forkResult)
+                XCTAssertNil(side.providerSessionID, "The side chat starts from the reading snapshot")
+                XCTAssertTrue(forks.isEmpty)
+            }
+            await model.shutdown()
+        }
+    }
+
+    func testAnACPForkOutlastsTheRuntimeThatTaughtItAndFollowsTheCLI() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "Yardlet.ACPFork.\(UUID())").resolvingSymlinksInPath()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = try Self.fakeKimi(in: root)
+        let transports = Mutex<[FakeACPTransport]>([])
+        let registry = HarnessRegistry { _, _ in
+            let transport = FakeACPTransport(advertisesFork: true)
+            transports.withLock { $0.append(transport) }
+            return ACPAdapter(kind: .kimiCode, executableURL: executable, transportFactory: { transport })
+        }
+        let teacher = SessionRecord(harness: .kimiCode, workspaceURL: root, runtimeExecutableURL: executable,
+                                    title: "Teacher", providerSessionID: "saved-a")
+        let other = SessionRecord(harness: .kimiCode, workspaceURL: root, runtimeExecutableURL: URL(filePath: "/old/fake-kimi"),
+                                  title: "Other", providerSessionID: "saved-b")
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: testDefaultsSuite("Yardlet.ACPFork.Test")))
+        let model = AppModel(store: SessionStore(sessions: [teacher, other], repository: InMemorySessionRepository()),
+            runtimeSelections: RuntimeSelectionStore(defaults: defaults), registry: registry,
+            transcriptRepository: UserDefaultsTranscriptRepository(defaults: defaults),
+            sessionTitleResolver: { _ in nil }, restoresIndexOnLaunch: false)
+        model.runtimeSelections.select(executable, for: .kimiCode)
+
+        try await model.attach(teacher, resumesExistingSession: true)
+        XCTAssertTrue(model.canBranch(other), "Learned from the runtime the task starts with, though it was never asked")
+        await model.detachRuntime(of: teacher.id, reason: .memorySaver)?.value
+        await model.registry.invalidate(harness: .kimiCode)
+        XCTAssertTrue(model.canBranch(other))
+
+        let forkResult = await model.branch(other)
+        let forked = try XCTUnwrap(forkResult)
+        let sideResult = await model.branch(other, placement: .sidePanel)
+        let side = try XCTUnwrap(sideResult)
+        let fresh = try XCTUnwrap(transports.withLock { $0.last })
+        let forks = await fresh.requestValues.filter { $0["method"]?.stringValue == "session/fork" }
+        XCTAssertEqual(forks.compactMap { $0["params"]?["sessionId"]?.stringValue }, ["saved-b", "saved-b"])
+        XCTAssertTrue(model.isAttached(side.id))
+        let forkedID = try XCTUnwrap(model.store.sessions.first { $0.id == forked.id }?.providerSessionID)
+
+        await model.detachRuntime(of: forked.id, reason: .memorySaver)?.value
+        let saved = try XCTUnwrap(model.store.sessions.first { $0.id == forked.id })
+        try await model.attach(saved, resumesExistingSession: true)
+        let loads = await fresh.requestValues.filter { $0["method"]?.stringValue == "session/load" }
+        XCTAssertEqual(loads.last?["params"]?["sessionId"]?.stringValue, forkedID)
+        let forksAfter = await fresh.requestValues.filter { $0["method"]?.stringValue == "session/fork" }
+        XCTAssertEqual(forksAfter.count, 2)
+
+        await model.harnessRuntimeChanged(.kimiCode)
+        XCTAssertFalse(model.canBranch(other), "Another CLI answers for itself")
+        await model.shutdown()
+    }
+
+    func testAnACPForkTheAgentRefusesLeavesNothingBehind() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "Yardlet.ACPFork.\(UUID())").resolvingSymlinksInPath()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = try Self.fakeKimi(in: root)
+        let transport = FakeACPTransport(advertisesFork: true, refusesFork: true)
+        let adapter = ACPAdapter(kind: .kimiCode, executableURL: executable, transportFactory: { transport })
+        let parent = SessionRecord(harness: .kimiCode, workspaceURL: root, runtimeExecutableURL: executable,
+                                   title: "Original", providerSessionID: "saved-session")
+        let unsaved = SessionRecord(harness: .kimiCode, workspaceURL: root, runtimeExecutableURL: executable, title: "New")
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: testDefaultsSuite("Yardlet.ACPFork.Test")))
+        let model = AppModel(store: SessionStore(sessions: [parent, unsaved], repository: InMemorySessionRepository()),
+            runtimeSelections: RuntimeSelectionStore(defaults: defaults), registry: HarnessRegistry { _, _ in adapter },
+            transcriptRepository: UserDefaultsTranscriptRepository(defaults: defaults),
+            sessionTitleResolver: { _ in nil }, restoresIndexOnLaunch: false)
+        try await model.attach(parent, resumesExistingSession: true)
+        XCTAssertTrue(model.canBranch(parent))
+        XCTAssertFalse(model.canBranch(unsaved))
+
+        let forkResult = await model.branch(parent)
+        XCTAssertNil(forkResult)
+        let sideResult = await model.branch(parent, placement: .sidePanel)
+        XCTAssertNil(sideResult)
+        XCTAssertTrue(model.errorBySessionID[parent.id]?.contains("Session not found: saved-session") == true)
+        XCTAssertTrue(model.sideChatErrors[parent.id]?.contains("Session not found: saved-session") == true)
+        let left = Set([parent.id, unsaved.id])
+        XCTAssertEqual(Set(model.store.sessions.map(\.id)), left)
+        XCTAssertTrue(Set(model.transcriptBySessionID.dictionary.keys).isSubset(of: left))
+        XCTAssertTrue(Set(model.connectorScopeBySessionID.keys).isSubset(of: left))
+        let written = await transport.writtenMethods
+        XCTAssertEqual(written.filter { $0 == "session/fork" }.count, 2)
+        XCTAssertFalse(written.contains("session/new"), "A refused fork is not replaced by an empty session")
+
+        let unsavedResult = await model.branch(unsaved)
+        XCTAssertNil(unsavedResult)
+        XCTAssertEqual(model.errorBySessionID[unsaved.id], L10n.string("The saved conversation cannot be forked."))
+        await model.shutdown()
+    }
+
+    private static func fakeKimi(in root: URL) throws -> URL {
+        let executable = root.appending(path: "fake-kimi")
+        try Data("#!/bin/sh\necho 'kimi 1.0.0'\n".utf8).write(to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        return executable
+    }
+
     func testAClaudeSideChatOpensOnARunningTaskThroughItsLastTextWithoutACall() async throws {
         let fixture = try ForkFixture()
         defer { fixture.cleanup() }
@@ -396,7 +541,6 @@ final class SessionForkAndResetTests: XCTestCase {
         let prepared = await model.branch(fixture.parent, placement: .sidePanel)
         let child = try XCTUnwrap(prepared)
         await model.shutdown()
-        // A different active branch has replaced the old checkpoint. Its text is not a fallback.
         _ = try fixture.writeSession(try XCTUnwrap(fixture.parent.providerSessionID), answer: "Different branch")
         let adapter = ForkRecordingAdapter()
         let reopened = try fixture.model(adapter, sessions: [fixture.parent, child])

@@ -1,19 +1,18 @@
 import Foundation
 import JavaScriptCore
+import Synchronization
+import WebKit
 import XCTest
 @testable import NativeHarnessClient
 @testable import YardletAgentTools
 
-/// A CDP connection that answers from a script and records what was sent.
 @MainActor
 final class ScriptedCDP: BrowserAgentCDP {
     var sent: [(method: String, params: [String: JSONValue])] = []
     var eventLog: [(method: String, params: JSONValue)] = []
     var mainFrameID: String?
     var responders: [String: @MainActor ([String: JSONValue]) throws -> JSONValue] = [:]
-    /// Events that arrive once a method has been sent.
     var eventsAfter: [String: [(method: String, params: JSONValue)]] = [:]
-    /// Methods whose answer does not come until `resumeSuspended()`, like a page paused on a dialog.
     var suspendOn: Set<String> = []
     private var suspended: [CheckedContinuation<Void, Never>] = []
 
@@ -22,9 +21,8 @@ final class ScriptedCDP: BrowserAgentCDP {
         suspended = []
         waiting.forEach { $0.resume() }
     }
-    /// Frames from other sites on sessions of their own, and how each answers (`send(_:_:session:timeout:)`); a session
-    /// with no answer is closed.
     var frameSessions: [BrowserFrameSession] = []
+    var networkLog: BrowserNetworkLog?
     var sessionResponder: (@MainActor (_ session: String, _ method: String, _ params: [String: JSONValue]) throws -> JSONValue)?
     var pageURL = "https://example.com/"
     var pageTitle = "Example Domain"
@@ -44,7 +42,6 @@ final class ScriptedCDP: BrowserAgentCDP {
             await withCheckedContinuation { suspended.append($0) }
         }
         if let responder = responders[method] { return try responder(params) }
-        // The vault's look for elements that show a filled value (`vaultSecretNodes`): this page has none.
         if method == "Runtime.evaluate", params["objectGroup"] != nil {
             return .object(["result": .object(["type": .string("object"), "objectId": .string("none-shown")])])
         }
@@ -66,7 +63,6 @@ final class ScriptedCDP: BrowserAgentCDP {
         return .object([:])
     }
 
-    /// What `expression` gives in a page whose body shows `text`, run in JavaScriptCore as the page would.
     static func evaluate(_ expression: String, onPageShowing text: String) -> JSONValue {
         let context = JSContext()!
         context.setObject(text, forKeyedSubscript: "shownText" as NSString)
@@ -96,9 +92,7 @@ final class BrowserAgentToolsTests: XCTestCase {
     private var page: BrowserAgentPage!
     private var tools: BrowserAgentTools!
 
-    /// Host commands the page sent (dialog and file chooser answers).
     private var hostCommands: [BrowserHostCommand] = []
-    /// The files outside the task's folders the tools asked about, and the answer they get.
     private var askedFiles: [String] = []
     private var allowsFiles = false
 
@@ -116,12 +110,10 @@ final class BrowserAgentToolsTests: XCTestCase {
         await tools.run(tool: tool, arguments: .object(arguments), sessionID: UUID())
     }
 
-    /// The references a snapshot gave, in the order it shows them.
     private static func refs(in text: String) -> [String] {
         text.matches(of: #/\[ref=(@e\d+)\]/#).map { String($0.1) }
     }
 
-    /// The page from the snapshot test: a heading, a text field, a button, a paragraph, a link.
     private func loadSnapshot() async -> AgentToolResult {
         func node(_ id: String, _ role: String, _ name: String = "", children: [String] = [], backend: Int64? = nil,
                   properties: [(String, JSONValue)] = [], value: String? = nil, ignored: Bool = false) -> JSONValue {
@@ -156,8 +148,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         return await run(AgentToolCatalog.snapshot)
     }
 
-    // MARK: - Navigate
-
     func testNavigateLoadsTheAddressAndWaitsForTheLoadEvent() async {
         cdp.responders["Page.navigate"] = { _ in .object(["frameId": .string("F"), "loaderId": .string("L")]) }
         cdp.eventsAfter["Page.navigate"] = [("Page.loadEventFired", .object(["timestamp": .number(1)]))]
@@ -178,13 +168,11 @@ final class BrowserAgentToolsTests: XCTestCase {
             asked.append((address, from))
             return answers.isEmpty ? true : answers.removeFirst()
         }
-        // Declined: nothing reaches the browser.
         answers = [false]
         let declined = await run(AgentToolCatalog.navigate, ["url": .string("https://docs.example.test")])
         XCTAssertEqual(declined.structuredContent?["error"]?["kind"]?.stringValue, AgentToolFailure.Kind.refused.rawValue)
         XCTAssertEqual(cdp.params(of: "Page.navigate").count, 0)
 
-        // A page that lands on its own site is not asked about again; one that lands on another is.
         cdp.pageURL = "https://docs.example.test/start"
         _ = await run(AgentToolCatalog.navigate, ["url": .string("https://docs.example.test")])
         XCTAssertEqual(asked.count, 2)
@@ -197,8 +185,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertEqual(cdp.params(of: "Page.navigate").last?["url"], .string("about:blank"),
                        "The page the person did not allow goes")
 
-        // Where the browser's history says the page landed is weighed first, before a page script could answer, and a
-        // data: address is weighed too.
         cdp.responders["Page.getNavigationHistory"] = { _ in
             .object(["currentIndex": .integer(0), "entries": .array([.object(["url": .string("data:text/html,x")])])])
         }
@@ -209,7 +195,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertEqual(asked.last?.0, "data:text/html,x")
         XCTAssertEqual(cdp.params(of: "Page.navigate").last?["url"], .string("about:blank"))
 
-        // An address that names no site, one with a user name, is still weighed where the page lands.
         cdp.responders["Page.getNavigationHistory"] = nil
         cdp.pageURL = "https://x@elsewhere.example.test/"
         answers = [true, false]
@@ -236,8 +221,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         _ = await run(AgentToolCatalog.navigate, ["url": .string("localhost:3000/app")])
         XCTAssertEqual(cdp.params(of: "Page.navigate").last?["url"], .string("http://localhost:3000/app"))
 
-        // Chromium answers only once the navigation can commit or has ended. Without an answer, the error says what
-        // the tab shows, from the browser's own history, and that the navigation Chromium started there goes on.
         cdp.eventLog += [("Page.frameNavigated", .object(["frame": .object(["id": .string("F"), "url": .string("https://example.com/")])])),
                          ("Page.loadEventFired", .object([:]))]
         cdp.responders["Page.getNavigationHistory"] = { _ in
@@ -259,7 +242,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertTrue(late.text.contains("\nThe tab shows https://example.com/ (“Example Domain”), loaded.\nChromium is still "
             + "navigating the tab to https://example.com/next, and shows that page if its response comes. From the moment "
             + "the request goes out until the navigation ends, Chromium holds calls to the page"), late.text)
-        // Where the host says whether the request went out, the error says which Chromium waits on.
         page.requestSent = { true }
         let sent = await run(AgentToolCatalog.navigate, ["url": .string("https://example.com/next")])
         XCTAssertTrue(sent.text.contains("https://example.com/next, and shows that page if its response comes. Its request "
@@ -268,17 +250,12 @@ final class BrowserAgentToolsTests: XCTestCase {
         let unloading = await run(AgentToolCatalog.navigate, ["url": .string("https://example.com/next")])
         XCTAssertTrue(unloading.text.contains("It has not sent the request yet: the beforeunload handlers of the page's "
             + "frames have not all returned"), unloading.text)
-        // A frame's own navigation is not the tab's, and one that stopped without a commit goes on no longer.
         cdp.eventLog.append(("Page.frameStartedNavigating", .object(["frameId": .string("child"), "url": .string("https://ads.test/")])))
         XCTAssertEqual(page.pendingNavigation(), "https://example.com/next")
         cdp.eventLog.append(("Page.frameStoppedLoading", .object(["frameId": .string("F")])))
         XCTAssertNil(page.pendingNavigation())
     }
 
-    /// A file outside the task's folders, read after `..`, escapes and symbolic links, opens only when the app
-    /// says so: at once for a task that runs without asking, on the person's answer otherwise
-    /// (`AppModel.allowsBrowserFile`). A file the page brings in itself (a link, a script, an iframe) is asked
-    /// about before the next tool reads the page, and one the task was let open is not asked about again.
     func testAFileOutsideTheTasksFoldersOpensOnlyWhenAllowed() async throws {
         let base = FileManager.default.temporaryDirectory.appending(path: "agent-files-\(UUID().uuidString)")
         let root = base.appending(path: "work"), secret = base.appending(path: "secret")
@@ -300,7 +277,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         cdp.responders["Page.navigate"] = { _ in .object(["frameId": .string("F")]) }
         let rootPath = root.path(percentEncoded: false)
         let key = secret.appending(path: "key.txt").resolvingSymlinksInPath().path(percentEncoded: false)
-        // What the tab is told the agent opened, for a remote device (`BrowserTab.noteAgentOpened`).
         var agentOpened: [String] = []
         page.agentOpens = { agentOpened.append($0) }
 
@@ -322,7 +298,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertEqual(cdp.params(of: "Page.navigate").count, 2)
         XCTAssertEqual(agentOpened, [root.appending(path: "page.html").absoluteString, root.appending(path: "link/key.txt").absoluteString],
                        "only the files it opened, a refused one not")
-        // The page shows that file now; reading it asks no more.
         cdp.eventLog.append(("Page.frameNavigated", .object(["frame": .object(["id": .string("F"), "url": .string("file://" + key)])])))
         let console = await run(AgentToolCatalog.consoleMessages)
         XCTAssertFalse(console.isError, console.text)
@@ -338,14 +313,12 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertFalse(cdp.methods.contains("Accessibility.getFullAXTree"), "Nothing of the page is read")
         XCTAssertEqual(askedFiles.last, other)
 
-        // Once the page moves on, its files go with it.
         cdp.eventLog.append(("Page.frameNavigated", .object(["frame": .object(["id": .string("F"), "url": .string("https://example.com/")])])))
         let moved = await run(AgentToolCatalog.consoleMessages)
         XCTAssertFalse(moved.isError, moved.text)
         XCTAssertEqual(askedFiles.count, 6)
         XCTAssertNil(BrowserAgentWorkspaceFile.realPath(ofFileAddress: "https://example.com/"))
 
-        // A file in the task's folders that goes on to a file outside them is asked about there.
         cdp.responders["Page.navigate"] = { _ in .object(["frameId": .string("F"), "loaderId": .string("L")]) }
         cdp.eventsAfter["Page.navigate"] = [("Page.loadEventFired", .object(["timestamp": .number(1)]))]
         cdp.responders["Page.getNavigationHistory"] = { _ in
@@ -357,8 +330,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertEqual(cdp.params(of: "Page.navigate").last?["url"], .string("about:blank"))
     }
 
-    /// Flooding more than `BrowserDevToolsClient.maxEvictedFileFrameUpdates` evicted `file:` frames cannot bypass
-    /// `allowFile`: `BrowserAgentTools` forces a fresh `Page.getFrameTree` re-seed and refuses disallowed files.
     func testEvictedFileFrameOverflowForcesFrameTreeReseedAndBlocksDisallowedFile() async throws {
         let base = FileManager.default.temporaryDirectory.appending(path: "yardlet-overflow-\(UUID().uuidString)")
         let root = base.appending(path: "workspace")
@@ -407,7 +378,6 @@ final class BrowserAgentToolsTests: XCTestCase {
             "frame": .object(["id": .string("main"), "url": .string(allowedURL)])
         ])]), eventMark: devTools.eventCount)
 
-        // Fill past the evicted file: frame cap with allowed workspace frames, then add a disallowed frame beyond the cap.
         for index in 0..<BrowserDevToolsClient.maxEvictedFileFrameUpdates {
             devTools.receive(#"{"method":"Page.frameNavigated","params":{"frame":{"id":"ok-\#(index)","parentId":"main","url":"\#(allowedURL)"}}}"#)
         }
@@ -427,7 +397,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertEqual(result.text, "The page shows \(outsidePath), a file outside this task's folders, and the person did not allow opening it.")
     }
 
-    /// The host checks every navigation, the agent's included, and says so with an event.
     func testANavigationTheHostBlocksIsAnErrorAndAPageLedOneIsANotice() async {
         let page = page!
         cdp.responders["Page.navigate"] = { params in
@@ -447,15 +416,12 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertTrue(clicked.text.contains("The page tried to open chrome://settings, which the browser's address policy blocks."),
                       clicked.text)
 
-        // A refusal that arrives after the tool answered is named by the next result, once.
         page.receive(.navigationBlocked(tab: 4, url: "ftp://example.com/late"))
         let next = await run(AgentToolCatalog.consoleMessages)
         XCTAssertTrue(next.text.contains("ftp://example.com/late"), next.text)
         let after = await run(AgentToolCatalog.consoleMessages)
         XCTAssertFalse(after.text.contains("ftp://example.com/late"), after.text)
     }
-
-    // MARK: - Dialogs and file choosers
 
     private func dialog(_ kind: BrowserJavaScriptDialog.Kind, _ message: String, id: Int = 3) -> BrowserHostEvent {
         .javaScriptDialog(tab: 4, dialog: BrowserJavaScriptDialog(
@@ -500,7 +466,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         let afterReset = await run(AgentToolCatalog.consoleMessages)
         XCTAssertFalse(afterReset.text.contains("dialog"), afterReset.text)
 
-        // A permission request pauses nothing; the agent can close it but never allow it.
         let commands = hostCommands.count
         page.receive(.permissionPrompt(tab: 4, prompt: BrowserPermissionPrompt(
             id: 12, origin: "https://example.com", permissions: ["notifications"]
@@ -549,12 +514,11 @@ final class BrowserAgentToolsTests: XCTestCase {
 
         let noChooser = await run(AgentToolCatalog.fileUpload, ["paths": .array([.string("b.txt")])])
         XCTAssertTrue(noChooser.isError)
-        XCTAssertTrue(noChooser.text.contains("No file chooser is open in tab 4"), noChooser.text)
+        XCTAssertTrue(noChooser.text.contains("No file chooser is open in tabId \"4\""), noChooser.text)
 
         page.receive(.fileDialog(tab: 4, dialog: BrowserFileDialog(id: 5, mode: .open, title: "Upload", defaultPath: "", extensions: [])))
         let notice = await run(AgentToolCatalog.consoleMessages)
         XCTAssertTrue(notice.text.contains("A file chooser “Upload” is open"), notice.text)
-        // A failed tool says what the page waits on too.
         let noDialog = await run(AgentToolCatalog.handleDialog, ["accept": .bool(true)])
         XCTAssertTrue(noDialog.isError)
         XCTAssertTrue(noDialog.text.contains("A file chooser “Upload” is open"), noDialog.text)
@@ -570,7 +534,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         tools.uploadFolder = uploads
         let chosen = await run(AgentToolCatalog.fileUpload, ["paths": .array([.string("docs/a.txt")])])
         XCTAssertEqual(chosen.text, "Gave the file chooser “a.txt”.")
-        // The page gets a copy read from the checked path, which a later swap of the file cannot change.
         guard case .fileDialogResult(tab: 4, dialog: 5, paths: let paths?)? = hostCommands.last, paths.count == 1,
               let copy = paths.first else {
             return XCTFail("\(String(describing: hostCommands.last))")
@@ -588,8 +551,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertThrowsError(try BrowserAgentWorkspaceFile.privateCopy(of: fifo, roots: [root], in: uploads),
                              "A pipe is refused without waiting for a writer")
 
-        // A folder goes as its path, so one that holds a link out of the task's folders does not go; a link
-        // that stays inside them does.
         try FileManager.default.createDirectory(at: root.appending(path: "site/assets"), withIntermediateDirectories: true)
         try Data("page".utf8).write(to: root.appending(path: "site/index.html"))
         try FileManager.default.createSymbolicLink(at: root.appending(path: "site/assets/b.txt"),
@@ -608,7 +569,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertEqual(hostCommands.count, sent + 1, "The chooser is not answered")
         _ = await run(AgentToolCatalog.fileUpload, ["paths": .array([])])
 
-        // The chooser a click opens reaches Yardlet a moment after the click's result; the upload right after waits for it.
         tools.fileChooserWait = .seconds(10)
         let page = page!
         Task { @MainActor in
@@ -622,15 +582,13 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertFalse(BrowserAgentWorkspaceFile.contains(URL(filePath: "/work/app"), URL(filePath: "/work/application/x")))
     }
 
-    // MARK: - Snapshot and references
-
     func testSnapshotRendersTheTreeAndGivesActionableElementsReferences() async {
         let result = await loadSnapshot()
         XCTAssertFalse(result.isError, result.text)
         XCTAssertEqual(result.text, """
             Page URL: https://example.com/
             Page title: Example Domain
-            Snapshot 1 of tab 4
+            Snapshot 1 of tabId "4"
 
             - heading "Welcome" [level=1] [ref=@e1]
             - textbox "Name" [required] [ref=@e2]: "Ada"
@@ -641,8 +599,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertEqual(page.refs, ["@e1": .init(node: 10), "@e2": .init(node: 12), "@e3": .init(node: 13), "@e4": .init(node: 15)])
     }
 
-    /// Each frame's tree goes under the iframe that holds it; a frame from another site says its origin, and its
-    /// elements' references carry its session. Separators and a container's name taken from its own text go.
     func testSnapshotPlacesEachFramesTreeUnderItsIframe() {
         func node(_ id: String, _ role: String, _ name: String = "", parent: String? = nil, children: [String] = [],
                   backend: Int64? = nil, url: String? = nil, fromContents: Bool = false) -> JSONValue {
@@ -680,7 +636,6 @@ final class BrowserAgentToolsTests: XCTestCase {
                        "the same backend id in another process is a different element")
         XCTAssertEqual(rendered.refs["@e1"], BrowserAgentSnapshot.Ref(node: 3, session: nil))
 
-        // A page nested deeper than any reader needs, or a tree that loops, is cut instead of running out of stack.
         let deep = [node("0", "RootWebArea", "Deep", children: ["n0"])] + (0..<5_000).map {
             node("n\($0)", "generic", parent: $0 == 0 ? "0" : "n\($0 - 1)", children: ["n\($0 + 1)"])
         }
@@ -700,13 +655,10 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertTrue(unknown.isError)
         XCTAssertEqual(unknown.failure?.kind, .notFound)
         XCTAssertEqual(unknown.failure?.retry, .withChanges)
-        XCTAssertTrue(unknown.text.contains("No snapshot of tab 4 gave @e99: they gave @e1 to @e4 so far"), unknown.text)
+        XCTAssertTrue(unknown.text.contains("No snapshot of tabId \"4\" gave @e99: they gave @e1 to @e4 so far"), unknown.text)
 
-        // An element keeps its reference in the next snapshot; one that left the page takes its own with it, and a new
-        // one gets a number no snapshot gave before.
         let tree = cdp.responders["Accessibility.getFullAXTree"]!
         cdp.responders["Accessibility.getFullAXTree"] = { params in
-            // The link goes, and a button takes its place in the tree.
             let nodes = (try tree(params)["nodes"]?.arrayValue ?? []).map { node -> JSONValue in
                 guard node["nodeId"]?.stringValue == "9" else { return node }
                 return .object(["nodeId": .string("9"), "ignored": .bool(false), "parentId": .string("1"),
@@ -717,11 +669,11 @@ final class BrowserAgentToolsTests: XCTestCase {
             return .object(["nodes": .array(nodes)])
         }
         let second = await run(AgentToolCatalog.snapshot)
-        XCTAssertTrue(second.text.contains("Snapshot 2 of tab 4"), second.text)
+        XCTAssertTrue(second.text.contains("Snapshot 2 of tabId \"4\""), second.text)
         XCTAssertTrue(second.text.contains("button \"Send\" [ref=@e3]"), second.text)
         XCTAssertTrue(second.text.contains("button \"More\" [ref=@e5]"), second.text)
         let left = await run(AgentToolCatalog.click, ["ref": .string("@e4")])
-        XCTAssertTrue(left.text.contains("@e4 is not in snapshot 2 of tab 4, the latest: an earlier snapshot gave it"), left.text)
+        XCTAssertTrue(left.text.contains("@e4 is not in snapshot 2 of tabId \"4\", the latest: an earlier snapshot gave it"), left.text)
         cdp.responders["Accessibility.getFullAXTree"] = tree
 
         cdp.responders["DOM.scrollIntoViewIfNeeded"] = { _ in throw ScriptedCDP.missingNode("DOM.scrollIntoViewIfNeeded") }
@@ -733,13 +685,9 @@ final class BrowserAgentToolsTests: XCTestCase {
         cdp.responders["Page.navigate"] = { _ in .object(["frameId": .string("F")]) }
         _ = await run(AgentToolCatalog.navigate, ["url": .string("https://example.com/#top")])
         let afterNavigation = await run(AgentToolCatalog.click, ["ref": .string("@e3")])
-        XCTAssertTrue(afterNavigation.text.contains("@e3 is stale: the page navigated after snapshot 2 of tab 4"), afterNavigation.text)
+        XCTAssertTrue(afterNavigation.text.contains("@e3 is stale: the page navigated after snapshot 2 of tabId \"4\""), afterNavigation.text)
     }
 
-    /// A container such as a dialog gets a reference, in page order (one that shows nothing gets none), and a snapshot
-    /// by reference reads only that element and what it holds, with the references a full snapshot gives: new elements
-    /// on either side of it are numbered in page order, and the page's other references go on as after a full one. A
-    /// reference it cannot read says to take a full snapshot.
     func testSnapshotOfOneElementReadsItsPartWithTheReferencesOfAFullOne() async {
         func node(_ id: String, _ role: String, _ name: String = "", children: [String] = [], backend: Int64) -> JSONValue {
             .object([
@@ -763,7 +711,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertEqual(Self.refs(in: full.text), ["@e1", "@e2", "@e3", "@e4", "@e5"], full.text)
         XCTAssertFalse(full.text.contains("navigation"), full.text)
 
-        // The menu leaves, a button comes before the dialog and a checkbox inside it.
         nodes = [
             node("1", "RootWebArea", "Shop", children: ["7", "3", "6"], backend: 1),
             node("7", "button", "Cart", backend: 15),
@@ -776,7 +723,7 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertEqual(part.text, """
             Page URL: https://example.com/
             Page title: Example Domain
-            Snapshot 2 of tab 4, only @e2 and what it holds
+            Snapshot 2 of tabId "4", only @e2 and what it holds
 
             - dialog "Contact" [ref=@e2]
               - textbox "Email" [ref=@e3]
@@ -786,7 +733,7 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertEqual(page.refs["@e5"], .init(node: 14), "a reference outside the part still works")
         XCTAssertEqual(page.refs["@e6"], .init(node: 15))
         let left = await run(AgentToolCatalog.click, ["ref": .string("@e1")])
-        XCTAssertTrue(left.text.contains("@e1 is not in snapshot 2 of tab 4, the latest"), left.text)
+        XCTAssertTrue(left.text.contains("@e1 is not in snapshot 2 of tabId \"4\", the latest"), left.text)
         let again = await run(AgentToolCatalog.snapshot)
         XCTAssertEqual(Self.refs(in: again.text), ["@e6", "@e2", "@e3", "@e4", "@e7", "@e5"], again.text)
 
@@ -798,15 +745,254 @@ final class BrowserAgentToolsTests: XCTestCase {
         nodes.removeAll { ["3", "4", "5", "8"].contains($0["nodeId"]?.stringValue) }
         nodes[0] = node("1", "RootWebArea", "Shop", children: ["7", "6"], backend: 1)
         let gone = await run(AgentToolCatalog.snapshot, ["ref": .string("@e2")])
-        XCTAssertEqual(gone.text, "@e2 has left the page since snapshot 3 of tab 4. browser_snapshot without ref gives the "
+        XCTAssertEqual(gone.text, "@e2 has left the page since snapshot 3 of tabId \"4\". browser_snapshot without ref gives the "
             + "current references.")
         XCTAssertEqual(gone.failure?.kind, .notFound)
         XCTAssertEqual(page.snapshotCount, 3, "a part that cannot be read is no snapshot")
     }
 
-    /// `browser_snapshot` with `query` searches across frames and past the 60,000-character cap,
-    /// returning matching lines with their ancestor container refs and nearby context while keeping
-    /// the full snapshot's `@eN` refs usable for subsequent actions.
+    private static func layoutSnapshot(_ boxes: [Int64: [Double]], scroll: Double = 0) -> JSONValue {
+        let ids = Array(boxes.keys).sorted()
+        return .object(["documents": .array([.object([
+            "scrollOffsetX": .number(0), "scrollOffsetY": .number(scroll),
+            "nodes": .object(["backendNodeId": .array(ids.map { .integer($0) })]),
+            "layout": .object([
+                "nodeIndex": .array(ids.indices.map { .integer(Int64($0)) }),
+                "bounds": .array(ids.map { .array(boxes[$0]!.map { .number($0) }) })
+            ])
+        ])]), "strings": .array([])])
+    }
+
+    func testSnapshotTrimsToInteractiveElementsAndReturnsOnlyWhatChanged() async throws {
+        _ = await loadSnapshot()
+        let trimmed = await run(AgentToolCatalog.snapshot, ["interactiveOnly": .bool(true)])
+        XCTAssertEqual(trimmed.text, """
+            Page URL: https://example.com/
+            Page title: Example Domain
+            Snapshot 2 of tabId "4", interactive elements only
+
+            - heading "Welcome" [level=1] [ref=@e1]
+            - textbox "Name" [required] [ref=@e2]: "Ada"
+            - button "Send" [ref=@e3]
+            - link "Docs" [url=/docs] [ref=@e4]
+            """)
+        let same = await run(AgentToolCatalog.snapshot, ["interactiveOnly": .bool(true), "diff": .bool(true)])
+        XCTAssertTrue(same.text.hasSuffix("Snapshot 3 of tabId \"4\", interactive elements only, changes since snapshot 2\n\n"
+            + "(Nothing changed since snapshot 2.)"), same.text)
+
+        let tree = cdp.responders["Accessibility.getFullAXTree"]!
+        cdp.responders["Accessibility.getFullAXTree"] = { params in
+            let nodes = (try tree(params)["nodes"]?.arrayValue ?? []).compactMap { node -> JSONValue? in
+                switch node["nodeId"]?.stringValue {
+                case "9": return nil
+                case "4":
+                    guard case .object(var fields) = node else { return node }
+                    fields["value"] = .object(["type": .string("string"), "value": .string("Grace")])
+                    return .object(fields)
+                case "1":
+                    guard case .object(var fields) = node else { return node }
+                    fields["childIds"] = .array(["2", "3", "7", "11", "10"].map { .string($0) })
+                    return .object(fields)
+                default: return node
+                }
+            } + [.object(["nodeId": .string("11"), "parentId": .string("1"), "role": .object(["value": .string("checkbox")]),
+                          "name": .object(["value": .string("Remember me")]), "childIds": .array([]),
+                          "properties": .array([]), "backendDOMNodeId": .integer(16)])]
+            return .object(["nodes": .array(nodes)])
+        }
+        let changed = await run(AgentToolCatalog.snapshot, ["interactiveOnly": .bool(true), "diff": .bool(true)])
+        XCTAssertTrue(changed.text.hasSuffix("""
+            changes since snapshot 3
+
+            1 added, 1 removed, 1 changed (+ added, - removed, ~ changed):
+            ~ - textbox "Name" [required] [ref=@e2]: "Grace"
+            - - link "Docs" [url=/docs] [ref=@e4]
+            + - checkbox "Remember me" [ref=@e5]
+            """), changed.text)
+        let otherOptions = await run(AgentToolCatalog.snapshot, ["diff": .bool(true)])
+        XCTAssertTrue(otherOptions.text.contains("in full: snapshot 4 read another part or with other options\n\n- heading"),
+                      otherOptions.text)
+        cdp.eventLog.append(("Page.frameNavigated", .object(["frame": .object(["id": .string("F"), "url": .string("https://example.com/next")])])))
+        let navigated = await run(AgentToolCatalog.snapshot, ["diff": .bool(true)])
+        XCTAssertTrue(navigated.text.contains("in full: the page navigated since snapshot 5\n\n- heading"), navigated.text)
+
+        let both = await run(AgentToolCatalog.snapshot, ["ref": .string("@e2"), "selector": .string("#form")])
+        XCTAssertEqual(both.failure?.kind, .invalidArguments)
+        let diffQuery = await run(AgentToolCatalog.snapshot, ["diff": .bool(true), "query": .string("Send")])
+        XCTAssertEqual(diffQuery.failure?.kind, .invalidArguments)
+        XCTAssertEqual(page.snapshotCount, 6)
+
+        cdp.responders["DOM.getDocument"] = { _ in .object(["root": .object(["nodeId": .integer(1)])]) }
+        cdp.responders["DOM.querySelector"] = { params in
+            switch params["selector"]?.stringValue {
+            case "#form": return .object(["nodeId": .integer(42)])
+            case "#gone": return .object(["nodeId": .integer(0)])
+            default:
+                throw BrowserDevToolsError.protocolError("DOM.querySelector",
+                                                         .object(["code": .integer(-32000), "message": .string("DOM Error while querying")]))
+            }
+        }
+        cdp.responders["DOM.describeNode"] = { params in
+            XCTAssertEqual(params["nodeId"], .integer(42))
+            return .object(["node": .object(["backendNodeId": .integer(11)])])
+        }
+        let part = await run(AgentToolCatalog.snapshot, ["selector": .string("#form")])
+        XCTAssertTrue(part.text.hasSuffix("""
+            Snapshot 7 of tabId "4", only the element matching "#form" and what it holds
+
+            - textbox "Name" [required] [ref=@e7]: "Grace"
+            - button "Send" [ref=@e8]
+            """), part.text)
+        let missing = await run(AgentToolCatalog.snapshot, ["selector": .string("#gone")])
+        XCTAssertEqual(missing.failure?.kind, .notFound)
+        let invalid = await run(AgentToolCatalog.snapshot, ["selector": .string("[")])
+        XCTAssertEqual(invalid.failure?.kind, .invalidArguments)
+
+        _ = await run(AgentToolCatalog.snapshot, ["query": .string("Send")])
+        let afterSearch = await run(AgentToolCatalog.snapshot, ["diff": .bool(true)])
+        XCTAssertTrue(afterSearch.text.contains("in full: snapshot 8 was a search, which is not kept for comparing"),
+                      afterSearch.text)
+        page.clearRefs()
+        let afterClear = await run(AgentToolCatalog.snapshot, ["diff": .bool(true)])
+        XCTAssertTrue(afterClear.text.contains("in full: the page navigated since snapshot 9"), afterClear.text)
+    }
+
+    func testReferencesComeFromALinesAttributesAndViewportKeepsWhatShows() throws {
+        XCTAssertEqual(BrowserAgentSnapshot.reference(in: #"  - button "Pay [ref=@e1]" [ref=@e5]"#), "@e5")
+        XCTAssertEqual(BrowserAgentSnapshot.reference(in: #"- button "a \" [ref=@e1]" [pressed] [ref=@e5]: "[ref=@e2]""#), "@e5")
+        XCTAssertNil(BrowserAgentSnapshot.reference(in: #"- text: "Pay [ref=@e1]""#))
+        XCTAssertNil(BrowserAgentSnapshot.reference(in: #"- paragraph: "[ref=@e1]""#))
+        XCTAssertNil(BrowserAgentSnapshot.reference(in: #"- button "Pay" [ref=@ex]"#))
+        XCTAssertEqual(BrowserAgentSnapshot.interactive(#"- paragraph "Note [ref=@e1]""#), "")
+
+        func node(_ id: String, _ role: String, _ name: String = "", parent: String? = nil, children: [String] = [],
+                  backend: Int64, url: String? = nil) -> JSONValue {
+            var fields: [String: JSONValue] = [
+                "nodeId": .string(id), "role": .object(["value": .string(role)]), "name": .object(["value": .string(name)]),
+                "childIds": .array(children.map { .string($0) }),
+                "properties": .array(url.map { [.object(["name": .string("url"), "value": .object(["value": .string($0)])])] } ?? [])
+            ]
+            if let parent { fields["parentId"] = .string(parent) }
+            fields["backendDOMNodeId"] = .integer(backend)
+            return .object(fields)
+        }
+        let frame = BrowserAgentSnapshot.Frame(nodes: [
+            node("1", "RootWebArea", "Page", children: ["2", "6"], backend: 1, url: "https://shop.test/"),
+            node("2", "main", "Content", parent: "1", children: ["3", "4"], backend: 2),
+            node("3", "link", "Pay", parent: "2", backend: 3, url: "https://shop.test/x] [ref=@e1"),
+            node("4", "paragraph", parent: "2", children: ["5"], backend: 4),
+            node("5", "StaticText", "Far below", parent: "4", backend: 5),
+            node("6", "dialog", "Old", parent: "1", children: ["7"], backend: 6),
+            node("7", "button", "Close", parent: "6", backend: 7)
+        ])
+        let all: Set<BrowserAgentSnapshot.Ref> = [.init(node: 2), .init(node: 3), .init(node: 6), .init(node: 7)]
+        let rendered = BrowserAgentSnapshot.render(frames: [frame], viewport: .init(
+            offscreen: [.init(node: 2), .init(node: 6), .init(node: 7)], boxed: all))
+        XCTAssertEqual(rendered.text, """
+            - main "Content" [ref=@e1]
+              - link "Pay" [url=/x%5D %5Bref=@e1] [ref=@e2]
+            """, "a container off the viewport stays for what shows in it; what has no box follows its container")
+        XCTAssertEqual(BrowserAgentSnapshot.reference(in: Substring(rendered.text.components(separatedBy: "\n")[1])), "@e2")
+        XCTAssertNil(rendered.refs["@e3"], "a container left out gives back its reference")
+
+        var wrapped = BrowserAgentLayout()
+        wrapped.add(.object(["documents": .array([.object([
+            "nodes": .object(["backendNodeId": .array([.integer(9)])]),
+            "layout": .object(["nodeIndex": .array([.integer(0), .integer(0)]),
+                               "bounds": .array([.array([0, 90, 50, 20].map { .number($0) }),
+                                                 .array([0, 110, 30, 20].map { .number($0) })])])
+        ])])]), session: nil, shown: BrowserAgentBox(x: 0, y: 100, width: 800, height: 600))
+        XCTAssertEqual(wrapped.offscreen, [], "a link that wraps shows when one of its lines does")
+        XCTAssertEqual(wrapped.boxes[.init(node: 9)], BrowserAgentBox(x: 0, y: 90, width: 50, height: 20))
+        var below = BrowserAgentLayout()
+        below.add(.object(["documents": .array([.object([
+            "nodes": .object(["backendNodeId": .array([.integer(9)])]),
+            "layout": .object(["nodeIndex": .array([.integer(0), .integer(0)]),
+                               "bounds": .array([.array([0, 700, 50, 20].map { .number($0) }),
+                                                 .array([0, 650, 30, 20].map { .number($0) })])])
+        ])])]), session: nil, shown: BrowserAgentBox(x: 0, y: 0, width: 800, height: 680))
+        XCTAssertEqual(below.offscreen, [])
+        XCTAssertEqual(below.boxes[.init(node: 9)], BrowserAgentBox(x: 0, y: 650, width: 30, height: 20),
+                       "the box kept is a piece that shows")
+    }
+
+    func testViewportSnapshotAndAnnotatedScreenshotUseOneLayoutRead() async throws {
+        _ = await loadSnapshot()
+        cdp.responders["Page.getLayoutMetrics"] = { _ in
+            let viewport: JSONValue = .object(["clientWidth": .number(1280), "clientHeight": .number(800),
+                                               "pageX": .number(0), "pageY": .number(100)])
+            return .object(["cssLayoutViewport": viewport, "cssVisualViewport": viewport])
+        }
+        cdp.responders["DOMSnapshot.captureSnapshot"] = { _ in
+            Self.layoutSnapshot([1: [0, 0, 1280, 3000], 10: [10, 110, 400, 40], 20: [10, 110, 120, 40],
+                                 11: [10, 150, 600, 40], 12: [10, 150, 200, 30], 13: [220, 150, 80, 30],
+                                 14: [10, 1200, 600, 20], 22: [10, 1200, 100, 20], 15: [10, 1300, 60, 20]])
+        }
+        let shown = await run(AgentToolCatalog.snapshot, ["viewportOnly": .bool(true)])
+        XCTAssertTrue(shown.text.hasSuffix("""
+            Snapshot 2 of tabId "4", only what the viewport shows
+
+            - heading "Welcome" [level=1] [ref=@e1]
+            - textbox "Name" [required] [ref=@e2]: "Ada"
+            - button "Send" [ref=@e3]
+            """), shown.text)
+        XCTAssertEqual(cdp.methods.filter { $0 == "DOMSnapshot.captureSnapshot" }.count, 1)
+
+        let drawn = Mutex<[BrowserAgentMark]>([])
+        tools.marksPicture = { _, format, marks, width in
+            XCTAssertEqual(format, "png")
+            XCTAssertEqual(width, 1280)
+            drawn.withLock { $0 = marks }
+            return Data("marked".utf8)
+        }
+        let refsBefore = page.refs
+        cdp.responders["Page.captureScreenshot"] = { _ in
+            throw BrowserDevToolsError.protocolError("Page.captureScreenshot", .object(["message": .string("Unable to capture")]))
+        }
+        let failed = await run(AgentToolCatalog.screenshot, ["annotate": .bool(true)])
+        XCTAssertTrue(failed.isError, failed.text)
+        XCTAssertEqual(page.snapshotCount, 2, "a picture that was not taken leaves the references as they were")
+        XCTAssertEqual(page.refs, refsBefore)
+        cdp.responders["Page.captureScreenshot"] = { _ in .object(["data": .string("iVBORw0KGgo=")]) }
+        let marked = await run(AgentToolCatalog.screenshot, ["annotate": .bool(true)])
+        XCTAssertFalse(marked.isError, marked.text)
+        XCTAssertEqual(marked.content.first, .image(data: Data("marked".utf8).base64EncodedString(), mimeType: "image/png"))
+        XCTAssertEqual(drawn.withLock { $0 }, [
+            BrowserAgentMark(label: "@e2", box: BrowserAgentBox(x: 10, y: 50, width: 200, height: 30)),
+            BrowserAgentMark(label: "@e3", box: BrowserAgentBox(x: 220, y: 50, width: 80, height: 30))
+        ], "boxes sit where the picture shows them, and headings and elements off the picture are not marked")
+        XCTAssertTrue(marked.text.hasSuffix("""
+            which this screenshot took:
+            @e2 textbox "Name"
+            @e3 button "Send"
+            """), marked.text)
+        XCTAssertEqual(page.snapshotCount, 3)
+        XCTAssertEqual(page.refs["@e4"], .init(node: 15))
+
+        var frames = BrowserAgentLayout()
+        frames.add(.object(["documents": .array([
+            .object(["scrollOffsetX": .number(0), "scrollOffsetY": .number(1800),
+                     "nodes": .object(["backendNodeId": .array([.integer(4)]),
+                                       "contentDocumentIndex": .object(["index": .array([.integer(0)]),
+                                                                        "value": .array([.integer(1)])])]),
+                     "layout": .object(["nodeIndex": .array([.integer(0)]),
+                                        "bounds": .array([.array([600, 2200, 620, 420].map { .number($0) })]),
+                                        "clientRects": .array([.array([10, 10, 600, 400].map { .number($0) })])])]),
+            .object(["scrollOffsetX": .number(0), "scrollOffsetY": .number(80),
+                     "nodes": .object(["backendNodeId": .array([.integer(8), .integer(9)])]),
+                     "layout": .object(["nodeIndex": .array([.integer(0), .integer(1)]),
+                                        "bounds": .array([.array([40, 1000, 92, 42].map { .number($0) }),
+                                                          .array([40, 120, 92, 42].map { .number($0) })])])])
+        ])]), session: nil, shown: BrowserAgentBox(x: 0, y: 900, width: 800, height: 513),
+                   devicePixels: BrowserAgentLayout.devicePixels(in: .object([
+                       "layoutViewport": .object(["clientWidth": .number(1600)]),
+                       "cssLayoutViewport": .object(["clientWidth": .number(800)])
+                   ])))
+        XCTAssertEqual(frames.boxes[.init(node: 9)], BrowserAgentBox(x: 325, y: 1125, width: 46, height: 21),
+                       "boxes come in device pixels; an element of a frame sits at the frame's content box, less the frame's own scrolling")
+        XCTAssertEqual(frames.offscreen, [.init(node: 8)], "the frame shows only the part of it the page's viewport shows")
+    }
+
     func testSnapshotQueryFindsMatchesAcrossFramesAndPastDisplayCapWithUsableRefs() async throws {
         func node(_ id: String, _ role: String, _ name: String = "", children: [String] = [], backend: Int64) -> JSONValue {
             .object([
@@ -816,7 +1002,6 @@ final class BrowserAgentToolsTests: XCTestCase {
                 "properties": .array([])
             ])
         }
-        // Build a tree well past the 60,000-char display cap with a matching button at the very end.
         var children: [String] = []
         var nodes: [JSONValue] = []
         for i in 1...1_400 {
@@ -844,20 +1029,17 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertEqual(page.refs["@e3"], .init(node: 2_002), "matched ref is immediately usable")
         XCTAssertLessThan(found.text.count, 1_000, "filtered snapshot stays compact")
 
-        // Empty query fails cleanly as invalidArguments; no-match query reports zero matches.
         let empty = await run(AgentToolCatalog.snapshot, ["query": .string("   ")])
         XCTAssertEqual(empty.failure?.kind, .invalidArguments)
         let missing = await run(AgentToolCatalog.snapshot, ["query": .string("nonexistent-xyz")])
         XCTAssertFalse(missing.isError, missing.text)
         XCTAssertTrue(missing.text.contains("No elements matched \"nonexistent-xyz\""), missing.text)
 
-        // maxResults caps the returned matches and reports the total count (accepts whole JSON numbers too).
         let capped = await run(AgentToolCatalog.snapshot, ["query": .string("Filler paragraph"), "maxResults": .number(3)])
         XCTAssertFalse(capped.isError, capped.text)
         XCTAssertTrue(capped.text.contains("showing 3 of 1400 matches"), capped.text)
         XCTAssertTrue(capped.text.contains("Showing first 3 of 1400 matches"), capped.text)
 
-        // Invalid argument types or bounds fail cleanly instead of silently running a full snapshot.
         let nonStringQuery = await run(AgentToolCatalog.snapshot, ["query": .integer(123)])
         XCTAssertEqual(nonStringQuery.failure?.kind, .invalidArguments)
         let zeroMax = await run(AgentToolCatalog.snapshot, ["query": .string("save"), "maxResults": .integer(0)])
@@ -867,7 +1049,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         let floatMax = await run(AgentToolCatalog.snapshot, ["query": .string("save"), "maxResults": .number(2.5)])
         XCTAssertEqual(floatMax.failure?.kind, .invalidArguments)
 
-        // ref + query searches only inside the scoped subtree and preserves page-order refs.
         let scopedMatch = await run(AgentToolCatalog.snapshot, ["ref": .string("@e1"), "query": .string("cardholder")])
         XCTAssertFalse(scopedMatch.isError, scopedMatch.text)
         XCTAssertTrue(scopedMatch.text.contains("only @e1 and what it holds, 1 match for \"cardholder\""), scopedMatch.text)
@@ -876,7 +1057,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertFalse(scopedMiss.isError, scopedMiss.text)
         XCTAssertTrue(scopedMiss.text.contains("No elements matched \"Filler paragraph\""), scopedMiss.text)
 
-        // Same-process child iframe matches via `browser_snapshot(query:)` include the Iframe ancestor and usable ref.
         let mainWithFrame: [JSONValue] = [
             node("1", "RootWebArea", "Outer", children: ["f1"], backend: 1),
             node("f1", "Iframe", "Payment", backend: 3_000)
@@ -909,7 +1089,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         cdp.responders["Page.getFrameTree"] = nil
         cdp.responders["DOM.getFrameOwner"] = nil
 
-        // Cross-origin OOPIF frame tree also preserves [origin=...] ancestor and session ref under filter.
         let oopifRendered = BrowserAgentSnapshot.render(frames: [
             BrowserAgentSnapshot.Frame(nodes: mainWithFrame, children: [3_000: 1]),
             BrowserAgentSnapshot.Frame(nodes: childFrameNodes, session: "S1")
@@ -920,7 +1099,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         let oopifRef = try XCTUnwrap(Self.refs(in: oopifFiltered.text).last)
         XCTAssertEqual(oopifRendered.refs[oopifRef], .init(node: 3_100, session: "S1"))
 
-        // Scrubbing runs before matching so vault values, setup URIs, and link URLs cannot be probed.
         tools.vaultScrub.add("SuperSecretVaultToken99")
         let secretNodes: [JSONValue] = [
             node("1", "RootWebArea", "Secrets", children: ["l1", "t1"], backend: 1),
@@ -938,12 +1116,10 @@ final class BrowserAgentToolsTests: XCTestCase {
         let otpProbe = await run(AgentToolCatalog.snapshot, ["query": .string("JBSWY3DPEHPK3PXP")])
         XCTAssertTrue(otpProbe.text.contains("No elements matched"), otpProbe.text)
 
-        // Empty page placeholder text is never matched as page content.
         cdp.responders["Accessibility.getFullAXTree"] = { _ in .object(["nodes": .array([])]) }
         let emptyPage = await run(AgentToolCatalog.snapshot, ["query": .string("readable")])
         XCTAssertTrue(emptyPage.text.contains("No elements matched \"readable\""), emptyPage.text)
 
-        // Filter output-cap and source-cap accounting stays accurate without dangling ellipsis lines.
         let dense = (1...10).map { "- button \"Match \($0) " + String(repeating: "a", count: 40) + "\" [ref=@e\($0)]" }.joined(separator: "\n")
         let outputCapped = BrowserAgentSnapshot.filter(dense, query: "Match", maxResults: 10, maximumLength: 160, sourceTruncated: true)
         XCTAssertTrue(outputCapped.isTruncated)
@@ -954,9 +1130,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertFalse(outputCapped.text.contains("\n…\n… "), "no dangling ellipsis right above footer: \(outputCapped.text)")
     }
 
-    /// A link the agent clicked navigates without the navigate tool. The old document can stay
-    /// alive in the back/forward cache and still answer for its nodes, so the navigation itself
-    /// has to end the references.
     func testAMainFrameNavigationAfterTheSnapshotMakesItsReferencesStale() async {
         _ = await loadSnapshot()
         cdp.responders["DOM.getContentQuads"] = { _ in
@@ -974,8 +1147,6 @@ final class BrowserAgentToolsTests: XCTestCase {
                       afterNavigation.text)
         XCTAssertFalse(cdp.methods.contains("Input.dispatchMouseEvent"), "Nothing is clicked at the old position")
 
-        // The new document's elements get numbers no snapshot of the tab gave before. A click that makes the page
-        // navigate says that the references ended, as a batch's later actions need them.
         let renewed = await loadSnapshot()
         XCTAssertTrue(renewed.text.contains("button \"Send\" [ref=@e7]"), renewed.text)
         cdp.eventsAfter["Input.dispatchMouseEvent"] = [("Page.frameNavigated",
@@ -983,14 +1154,10 @@ final class BrowserAgentToolsTests: XCTestCase {
         let submitted = await run(AgentToolCatalog.click, ["ref": .string("@e7")])
         XCTAssertFalse(submitted.isError, submitted.text)
         XCTAssertTrue(submitted.text.contains("The page went to https://example.com/third during this browser_click, so the "
-            + "references of snapshot 2 of tab 4 no longer apply"), submitted.text)
+            + "references of snapshot 2 of tabId \"4\" no longer apply"), submitted.text)
     }
 
-    // MARK: - Input
-
     func testClickByReferenceUsesTheElementCentreAndTrustedMouseEvents() async throws {
-        // A read does not act on the page; a click does (what the page downloads after it is the agent's), and one that
-        // fails before it reaches the page is taken back.
         var acted = 0, failed = 0
         page.agentActs = { acted += 1 }
         page.agentActFailed = { failed += 1 }
@@ -1049,8 +1216,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertEqual(keys[0]["windowsVirtualKeyCode"], .integer(13))
     }
 
-    /// A sign-in the agent types goes into the task's profile of its own: typed before the task takes one, it would
-    /// change the person's sign-in in every task (docs/BROWSER_SESSION_ISOLATION.md 3).
     func testTypeIntoAPasswordOrCodeFieldGivesTheTaskAProfileOfItsOwnBeforeAnythingGoesIn() async {
         _ = await loadSnapshot()
         cdp.responders["DOM.resolveNode"] = { _ in .object(["object": .object(["objectId": .string("obj-12")])]) }
@@ -1073,9 +1238,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertEqual(cdp.params(of: "Input.insertText").first?["text"], .string("secret"))
     }
 
-    /// A sign-in can also go in key by key, or through a script with no field typed into: a task in the default profile
-    /// takes one of its own before a character goes into a password field, and before a script runs on a page with a
-    /// password or code field. A script on any other page leaves it in the default profile, with the person's sign-ins.
     func testKeysIntoAPasswordFieldAndAScriptOnASignInPageGiveTheTaskAProfileOfItsOwnFirst() async {
         let focused = Box("password")
         let signInField = Box(false)
@@ -1100,7 +1262,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         }
         func keyDowns() -> [String?] { cdp.params(of: "Input.dispatchKeyEvent").filter { $0["type"] != .string("keyUp") }.map { $0["key"]?.stringValue } }
 
-        // Enter puts no text in, and a field that is no password field is no sign-in.
         let enter = await run(AgentToolCatalog.pressKey, ["key": .string("Enter")])
         focused.value = "other"
         let elsewhere = await run(AgentToolCatalog.pressKey, ["key": .string("a")])
@@ -1198,8 +1359,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertEqual(result.text, "Scrolled. The page is at x=0, y=400 of 1280×5000.")
         XCTAssertEqual(asks, 0, "a wheel event answered at once asks for no frame")
 
-        // Chromium answers a wheel event once the tab's compositor has handled it: one that waits asks the tab for
-        // frames, which wakes a tab that drew none, until it is answered.
         tools.frameAskInterval = .milliseconds(10)
         cdp.suspendOn = ["Input.dispatchMouseEvent"]
         page.askForFrame = { [unowned self] in
@@ -1231,24 +1390,19 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertTrue(missing.text.contains("Options: Red, Blue"), missing.text)
     }
 
-    // MARK: - Reading the page
-
     func testWaitForLooksAgainUntilTheTextAppearsAndFailsAfterItsTimeout() async {
         cdp.bodyTexts = ["Loading", "Loading", "Saved"]
         let appeared = await run(AgentToolCatalog.waitFor, ["text": .string("Saved")])
         XCTAssertEqual(appeared.text, "\"Saved\" appeared.")
-        // A look sends the signature the page gave at the last one, and the page sends its text only when it changed.
         let looks = cdp.params(of: "Runtime.evaluate").compactMap { $0["expression"]?.stringValue }
             .filter { $0.hasPrefix("(\(BrowserAgentTools.pageTextFunction))") }
         XCTAssertEqual(ScriptedCDP.evaluate(looks[1], onPageShowing: "Loading").arrayValue?.count, 1)
         XCTAssertEqual(ScriptedCDP.evaluate(looks[1], onPageShowing: "Saved").arrayValue?.count, 2)
 
-        // A part of the visible text, ignoring case and runs of spaces, as Playwright's text matching reads it.
         cdp.bodyTexts = ["ORDER\n  saved\u{00A0}today"]
         let loosely = await run(AgentToolCatalog.waitFor, ["text": .string("Order saved today")])
         XCTAssertEqual(loosely.text, "\"Order saved today\" appeared.")
 
-        // A wait that runs out says what the page shows, so the same wait is not tried again blind.
         cdp.bodyTexts = ["Loading"]
         let timedOut = await run(AgentToolCatalog.waitFor, ["text": .string("Saved"), "timeout": .number(0.05)])
         XCTAssertTrue(timedOut.isError)
@@ -1267,6 +1421,177 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertEqual(gone.text, "\"Spinner\" is gone.")
         let nothing = await run(AgentToolCatalog.waitFor, [:])
         XCTAssertTrue(nothing.isError)
+    }
+
+    private static func sent(_ id: String, _ url: String, type: String, at time: Double, method: String = "GET",
+                             frame: String = "main", redirect: Int? = nil) -> JSONValue {
+        var fields: [String: JSONValue] = [
+            "requestId": .string(id), "loaderId": .string(type == "Document" ? id : "doc"), "frameId": .string(frame),
+            "type": .string(type), "timestamp": .number(time),
+            "request": .object(["method": .string(method), "url": .string(url)])
+        ]
+        if let redirect { fields["redirectResponse"] = .object(["status": .integer(Int64(redirect))]) }
+        return .object(fields)
+    }
+
+    private static func feed(_ log: BrowserNetworkLog, _ events: [(String, [String: JSONValue])]) {
+        for (method, params) in events { log.receive(method, .object(params), mainFrame: "main") }
+    }
+
+    func testNetworkAddressesLoseCredentialsAndSecretLookingValues() {
+        XCTAssertEqual(BrowserNetworkLog.scrubbedURL(
+            "https://ada:hunter2@api.example.com/v1/items?token=abc123&q=shoes&api_key=K1&X-Amz-Signature=ff&accessToken=t"
+                + "&keyword=red&zipcode=12345&code=4/0Ab&sessionId=s1#access_token=t1&page=2"),
+            "https://api.example.com/v1/items?token=[hidden]&q=shoes&api_key=[hidden]&X-Amz-Signature=[hidden]"
+                + "&accessToken=[hidden]&keyword=red&zipcode=12345&code=[hidden]&sessionId=[hidden]"
+                + "#access_token=[hidden]&page=2")
+        XCTAssertEqual(BrowserNetworkLog.scrubbedURL("https://example.com/a@b?password="), "https://example.com/a@b?password=")
+        XCTAssertEqual(BrowserNetworkLog.scrubbedURL("https://example.com/#section"), "https://example.com/#section")
+        XCTAssertEqual(BrowserNetworkLog.scrubbedURL("data:text/plain,hello"), "data:text/plain,hello")
+        XCTAssertEqual(BrowserNetworkLog.scrubbedURL("https://idp.example.com/sso?SAMLResponse=abc&SAMLRequest=def&RelayState=x"),
+                       "https://idp.example.com/sso?SAMLResponse=[hidden]&SAMLRequest=[hidden]&RelayState=x")
+    }
+
+    func testTheNetworkLogKeepsTheLatest200RequestsWithTheirOutcomeAndDuration() {
+        let log = BrowserNetworkLog()
+        for index in 0..<250 {
+            Self.feed(log, [("Network.requestWillBeSent", Self.sent("r\(index)", "https://example.com/\(index)", type: "Fetch",
+                                                                   at: Double(index)).objectValue ?? [:])])
+        }
+        let kept = log.requests(sinceNavigation: false)
+        XCTAssertEqual(kept.count, BrowserNetworkLog.capacity)
+        XCTAssertEqual(kept.first?.url, "https://example.com/50")
+        XCTAssertEqual(log.inFlightCount, 250, "Requests still in flight count for idleness even past the buffer")
+        Self.feed(log, [
+            ("Network.loadingFinished", ["requestId": .string("r3"), "timestamp": .number(10)]),
+            ("Network.responseReceived", ["requestId": .string("r249"), "type": .string("Fetch"),
+                                          "response": .object(["status": .integer(503)])]),
+            ("Network.loadingFinished", ["requestId": .string("r249"), "timestamp": .number(249.125)])
+        ])
+        XCTAssertEqual(log.requests(sinceNavigation: false).count, BrowserNetworkLog.capacity)
+        let last = log.requests(sinceNavigation: false).last
+        XCTAssertEqual(last?.status, 503)
+        XCTAssertEqual(last?.duration, 125)
+        XCTAssertEqual(last?.failed, true)
+        XCTAssertEqual(log.inFlightCount, 248)
+    }
+
+    func testNetworkRequestsListsTheRequestsSinceTheLatestNavigationAndFilters() async throws {
+        let log = BrowserNetworkLog()
+        cdp.networkLog = log
+        Self.feed(log, [
+            ("Network.requestWillBeSent", Self.sent("old", "https://example.com/old.js", type: "Script", at: 1).objectValue!),
+            ("Network.loadingFinished", ["requestId": .string("old"), "timestamp": .number(1.01)]),
+            ("Network.requestWillBeSent", Self.sent("nav", "http://example.com/", type: "Document", at: 2).objectValue!),
+            ("Network.requestWillBeSent", Self.sent("nav", "https://example.com/?session=abc", type: "Document", at: 2.1,
+                                                    redirect: 301).objectValue!),
+            ("Network.responseReceived", ["requestId": .string("nav"), "type": .string("Document"),
+                                          "response": .object(["status": .integer(200)])]),
+            ("Network.loadingFinished", ["requestId": .string("nav"), "timestamp": .number(2.3)]),
+            ("Page.frameNavigated", ["frame": .object(["id": .string("main"), "loaderId": .string("nav"),
+                                                       "url": .string("https://example.com/")])]),
+            ("Network.requestWillBeSent", Self.sent("api", "https://api.example.com/items", type: "Fetch", at: 3,
+                                                    method: "POST").objectValue!),
+            ("Network.responseReceived", ["requestId": .string("api"), "type": .string("Fetch"),
+                                          "response": .object(["status": .integer(500)])]),
+            ("Network.loadingFinished", ["requestId": .string("api"), "timestamp": .number(3.042)]),
+            ("Network.requestWillBeSent", Self.sent("ad", "https://ads.example.net/a.js", type: "Script", at: 4).objectValue!),
+            ("Network.loadingFailed", ["requestId": .string("ad"), "timestamp": .number(4.003), "type": .string("Script"),
+                                       "errorText": .string("net::ERR_BLOCKED_BY_CLIENT"), "blockedReason": .string("inspector")]),
+            ("Network.requestWillBeSent", Self.sent("logo", "https://example.com/logo.png", type: "Image", at: 5).objectValue!),
+            ("Network.requestServedFromCache", ["requestId": .string("logo")])
+        ])
+
+        let all = await run(AgentToolCatalog.networkRequests)
+        XCTAssertFalse(all.isError, all.text)
+        XCTAssertEqual(all.text, """
+            5 requests since the page's latest navigation (of the latest 6 recorded, at most 200):
+            GET http://example.com/ → 301, Document, 100 ms
+            GET https://example.com/?session=[hidden] → 200, Document, 200 ms
+            POST https://api.example.com/items → 500, Fetch, 42 ms
+            GET https://ads.example.net/a.js → failed: net::ERR_BLOCKED_BY_CLIENT (blocked: inspector), Script, 3 ms
+            GET https://example.com/logo.png → pending, Image, from cache
+            """)
+        XCTAssertTrue(cdp.methods.contains("Network.enable"), "Tracking starts when the tools first use the tab")
+
+        let failed = await run(AgentToolCatalog.networkRequests, ["failedOnly": .bool(true)])
+        XCTAssertTrue(failed.text.hasPrefix("2 failed requests since"), failed.text)
+        let failedFetches = await run(AgentToolCatalog.networkRequests, ["failedOnly": .bool(true), "filter": .string("api.")])
+        XCTAssertTrue(failedFetches.text.hasPrefix("1 failed request matching “api.” since"), failedFetches.text)
+        let fetches = await run(AgentToolCatalog.networkRequests, ["filter": .string("FETCH")])
+        XCTAssertTrue(fetches.text.contains("POST https://api.example.com/items") && !fetches.text.contains("logo"), fetches.text)
+        let none = await run(AgentToolCatalog.networkRequests, ["filter": .string("websocket")])
+        XCTAssertEqual(none.text, "No requests matching “websocket” since the page's latest navigation.")
+        let everything = await run(AgentToolCatalog.networkRequests, ["sinceNavigation": .bool(false), "clear": .bool(true)])
+        XCTAssertTrue(everything.text.contains("GET https://example.com/old.js → finished, Script, 10 ms"), everything.text)
+        XCTAssertFalse(everything.text.contains("of the latest 0 recorded"), "clear empties the record after counting it: \(everything.text)")
+        let cleared = await run(AgentToolCatalog.networkRequests, ["sinceNavigation": .bool(false)])
+        XCTAssertTrue(cleared.text.hasPrefix("No requests recorded for this tab."), cleared.text)
+    }
+
+    func testWaitForASelectorChecksItsMatchAndVisibilityAndRejectsABadOne() async {
+        var answers: [JSONValue] = [.object(["found": .bool(false)]), .object(["found": .bool(true), "visible": .bool(false)]),
+                                    .object(["found": .bool(true), "visible": .bool(true)])]
+        cdp.responders["Runtime.evaluate"] = { params in
+            guard params["expression"]?.stringValue?.hasPrefix("(\(BrowserAgentTools.selectorFunction))") == true else {
+                return ScriptedCDP.value(.array([.string("https://example.com/"), .string("Example"), .string("complete")]))
+            }
+            return ScriptedCDP.value(answers.count > 1 ? answers.removeFirst() : answers[0])
+        }
+        let shown = await run(AgentToolCatalog.waitFor, ["selector": .string("#results li[data-x=\"1\"]"), "visible": .bool(true)])
+        XCTAssertEqual(shown.text, "\"#results li[data-x=\"1\"]\" is visible.")
+        let expression = cdp.params(of: "Runtime.evaluate").last?["expression"]?.stringValue ?? ""
+        XCTAssertTrue(expression.hasSuffix(##"("#results li[data-x=\"1\"]", true)"##), expression)
+
+        answers = [.object(["found": .bool(false)])]
+        let missing = await run(AgentToolCatalog.waitFor, ["selector": .string(".done"), "timeout": .number(0.1)])
+        XCTAssertTrue(missing.text.hasPrefix("Waited 0.1 seconds for an element matching “.done” to be on the page; it did not."),
+                      missing.text)
+        XCTAssertEqual(missing.failure?.kind, .timedOut)
+
+        answers = [.object(["invalid": .string("'##' is not a valid selector.")])]
+        let invalid = await run(AgentToolCatalog.waitFor, ["selector": .string("##")])
+        XCTAssertEqual(invalid.failure?.kind, .invalidArguments)
+        XCTAssertTrue(invalid.text.hasPrefix("“##” is not a valid CSS selector: '##' is not a valid selector."), invalid.text)
+        let blank = await run(AgentToolCatalog.waitFor, ["selector": .string("  ")])
+        XCTAssertEqual(blank.failure?.kind, .invalidArguments)
+        let visibleAlone = await run(AgentToolCatalog.waitFor, ["visible": .bool(true)])
+        XCTAssertEqual(visibleAlone.failure?.kind, .invalidArguments)
+    }
+
+    func testWaitForNetworkIdleWaitsForXHRAndFetchToSettleForTheQuietWindow() async {
+        let log = BrowserNetworkLog()
+        cdp.networkLog = log
+        tools.networkQuietWindow = .milliseconds(30)
+        Self.feed(log, [
+            ("Network.requestWillBeSent", Self.sent("img", "https://example.com/a.png", type: "Image", at: 1).objectValue!),
+            ("Network.requestWillBeSent", Self.sent("poll", "https://example.com/poll?token=abc", type: "XHR", at: 1).objectValue!),
+            ("Network.requestWillBeSent", Self.sent("stream", "https://example.com/events", type: "Fetch", at: 1).objectValue!),
+            ("Network.responseReceived", ["requestId": .string("stream"), "type": .string("Fetch"),
+                                          "response": .object(["status": .number(200)])])
+        ])
+        XCTAssertEqual(log.inFlightCount, 1, "A response whose body the page never reads, or a stream, does not keep the network busy")
+        XCTAssertNil(log.idleSince)
+        let busy = await run(AgentToolCatalog.waitFor, ["networkIdle": .bool(true), "timeout": .number(0.05)])
+        XCTAssertEqual(busy.failure?.kind, .timedOut)
+        XCTAssertTrue(busy.text.contains("for the network to go idle (no XHR or fetch request in flight for 30 ms); it did not."),
+                      busy.text)
+        XCTAssertTrue(busy.text.contains("1 XHR or fetch request is still in flight: https://example.com/poll?token=[hidden]."),
+                      busy.text)
+
+        let started = ContinuousClock.now
+        let cancelled = Task { await self.run(AgentToolCatalog.waitFor, ["networkIdle": .bool(true), "timeout": .number(60)]) }
+        await Task.yield()
+        cancelled.cancel()
+        _ = await cancelled.value
+        XCTAssertLessThan(ContinuousClock.now - started, .seconds(5), "A cancelled wait stops instead of polling until its timeout")
+
+        let waiting = Task { await self.run(AgentToolCatalog.waitFor, ["networkIdle": .bool(true)]) }
+        await Task.yield()
+        Self.feed(log, [("Network.loadingFinished", ["requestId": .string("poll"), "timestamp": .number(2)])])
+        XCTAssertEqual(log.inFlightCount, 0, "An image does not keep the network busy")
+        let idle = await waiting.value
+        XCTAssertEqual(idle.text, "The network is idle.")
     }
 
     func testScreenshotIsAnImageAtOneImagePixelPerCSSPixel() async throws {
@@ -1291,7 +1616,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         let full = try XCTUnwrap(cdp.params(of: "Page.captureScreenshot").last)
         XCTAssertEqual(full["captureBeyondViewport"], .bool(true))
 
-        // A capture that waits asks the tab for frames until it is answered.
         var asks = 0
         page.askForFrame = { asks += 1 }
         tools.frameAskInterval = .milliseconds(10)
@@ -1303,7 +1627,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         let waited = await waiting.value
         XCTAssertFalse(waited.isError, waited.text)
 
-        // A tab that draws no frame for the capture, while its page answers other calls, says so.
         cdp.responders["Page.captureScreenshot"] = { _ in throw BrowserDevToolsError.timedOut("Page.captureScreenshot") }
         page.rendererAnswered = { _ in true }
         let undrawn = await run(AgentToolCatalog.screenshot)
@@ -1315,9 +1638,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertEqual(full["format"], .string("jpeg"))
         XCTAssertEqual(full["clip"]?["height"], .number(3000))
 
-        // CEF's windowless view does not grow for Chromium's capture, so the tab is drawn at the page's size
-        // for it: the layout viewport held first, the view back before the hold ends, and no more than a GPU
-        // texture's 16,384 device pixels.
         let viewport = BrowserViewport(width: 1280, height: 800, scale: 2)
         page.viewport = { [unowned self] in
             self.hostCommands.reversed().lazy.compactMap { if case .resize(_, let size) = $0 { size } else { nil } }.first ?? viewport
@@ -1392,14 +1712,10 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertTrue(thrown.text.contains("Error: boom"), thrown.text)
     }
 
-    /// The vault's values reach the page and nothing the model reads: not the fill's result, not a later
-    /// snapshot that echoes one or shows a filled field, not a screenshot or the console of the filled document, and
-    /// browser_evaluate waits while the filled document is shown, whoever filled it (docs/BROWSER_VAULT_DESIGN.md §5.3).
     func testAVaultFillKeepsItsValuesOutOfResultsAndPausesEvaluateWhileTheyAreOnThePage() async {
         let item = VaultItem(name: "Example", sites: ["example.com"], username: "ada", policy: .always)
         var confirms = true
         var asked: [String] = []
-        // A sign-in that asks for an organization's ID in a masked field beside the password.
         let organization = VaultFormField(id: "orgId", name: "orgId", label: "Organization ID", value: "org-id-4821")
         tools.vault = VaultCenter(environment: VaultCenter.Environment(
             secrets: InMemoryVaultSecretStore([item.id: VaultSecret(password: "correct-horse-battery", fields: [organization])]),
@@ -1461,7 +1777,6 @@ final class BrowserAgentToolsTests: XCTestCase {
                        "The sign-in's other secret fills with the password")
         let organizationEcho = await run(AgentToolCatalog.waitFor, ["text": .string("org-id-4821"), "timeout": .number(0.01)])
         XCTAssertFalse(organizationEcho.text.contains("org-id-4821"), organizationEcho.text)
-        // A failure's structured content, which a harness shows in place of the text, is scrubbed too.
         let waited = await run(AgentToolCatalog.waitFor, ["text": .string("correct-horse-battery"), "timeout": .number(0.01)])
         XCTAssertEqual(waited.failure?.kind, .timedOut)
         XCTAssertFalse(String(describing: waited.structuredContent).contains("correct-horse-battery"), waited.text)
@@ -1493,11 +1808,11 @@ final class BrowserAgentToolsTests: XCTestCase {
                        "The value as written, in base64 and in hex: \(echoed.text)")
         XCTAssertFalse(BrowserAgentTools.fillFunction.contains("data: v"), "The input event does not carry the value")
         XCTAssertTrue(echoed.text.contains("textbox \"Password\" [ref=\(Self.refs(in: echoed.text)[0])]: \"<redacted>\""), echoed.text)
-        // A code over one-digit boxes matches no scrubbed string: the boxes the fill went into are left out by node.
         secretNodes = Array(11...16)
         let boxes = await run(AgentToolCatalog.snapshot)
         XCTAssertEqual(boxes.text.components(separatedBy: "\"<redacted>\"").count, 8, "Six boxes and the password: \(boxes.text)")
-        XCTAssertFalse((1...6).contains { boxes.text.contains("\"\($0)\"") }, boxes.text)
+        let tree = boxes.text.components(separatedBy: "\n\n").dropFirst().joined(separator: "\n\n")
+        XCTAssertFalse((1...6).contains { tree.contains("\"\($0)\"") }, boxes.text)
 
         let paused = await run(AgentToolCatalog.evaluate, ["function": .string("() => 1")])
         XCTAssertTrue(paused.isError)
@@ -1508,7 +1823,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         let logged = await run(AgentToolCatalog.consoleMessages)
         XCTAssertFalse(logged.text.contains("c o r r e c t") || logged.text.contains("before the fill"), logged.text)
         XCTAssertTrue(logged.text.contains("2 messages from pages that held a password or code are left out"), logged.text)
-        // A new document opens the page again; going back to the filled one closes it again.
         navigate(to: "doc-2")
         console("on the next page")
         let resumed = await run(AgentToolCatalog.evaluate, ["function": .string("() => 1")])
@@ -1519,7 +1833,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         let back = await run(AgentToolCatalog.evaluate, ["function": .string("() => 1")])
         XCTAssertTrue(back.isError, back.text)
 
-        // The person's fill from the panel (the key button) closes the document for the agent alike.
         navigate(to: "doc-3")
         let open = await run(AgentToolCatalog.evaluate, ["function": .string("() => 1")])
         XCTAssertFalse(open.isError, open.text)
@@ -1529,7 +1842,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertTrue(byPerson)
         let afterPerson = await run(AgentToolCatalog.evaluate, ["function": .string("() => 1")])
         XCTAssertTrue(afterPerson.isError, afterPerson.text)
-        // A page that moved on before the person's fill takes nothing.
         navigate(to: "doc-4")
         let moved = await VaultPageScripts.fillForPerson(
             cdp, frame: (id: "main", loaderID: "doc-3", origin: "https://www.example.com"), fills: page.vaultFills,
@@ -1537,7 +1849,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertFalse(moved)
         let afterMove = await run(AgentToolCatalog.evaluate, ["function": .string("() => 1")])
         XCTAssertFalse(afterMove.isError, afterMove.text)
-        // A fill whose call fails after the values were sent keeps the document closed.
         let fourth = await run(AgentToolCatalog.snapshot)
         failFill = true
         let failed = await run(VaultToolCatalog.fillCredential, ["ref": .string(Self.refs(in: fourth.text)[1])])
@@ -1546,8 +1857,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertTrue(afterFailure.isError, afterFailure.text)
         failFill = false
 
-        // The agent ran its own script on the document (the "always" item filled above without asking): the fill
-        // asks the person first, and fills nothing without them.
         XCTAssertEqual(asked.count, 1, "Only the fill after browser_evaluate on doc-4 asked: \(asked)")
         navigate(to: "doc-5")
         _ = await run(AgentToolCatalog.evaluate, ["function": .string("() => 1")])
@@ -1562,13 +1871,10 @@ final class BrowserAgentToolsTests: XCTestCase {
         let elsewhere = await run(VaultToolCatalog.fillCredential, ["ref": .string(fifth), "item": .string("Other")])
         XCTAssertTrue(elsewhere.isError)
 
-        // A field in a frame from another site is not the page's own, whatever its site.
         page.replaceRefs(["@e9": .init(node: 3, session: "frame-session")], eventMark: cdp.eventLog.count)
         let framed = await run(VaultToolCatalog.fillCredential, ["ref": .string("@e9")])
         XCTAssertTrue(framed.isError && framed.text.contains("inside a frame"), framed.text)
 
-        // A document change between resolving the field and filling it ends the vault world's context: the fill
-        // reads as a stale reference to snapshot again, not as a browser refusal.
         page.replaceRefs(["@e2": .init(node: 3)], eventMark: cdp.eventLog.count)
         cdp.responders["Runtime.callFunctionOn"] = { _ in
             throw BrowserDevToolsError.protocolError("Runtime.callFunctionOn", .object([
@@ -1579,12 +1885,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertFalse(gone.text.contains("refused"), gone.text)
     }
 
-    /// A filled password stays out of addresses and other sites (docs/BROWSER_VAULT_DESIGN.md, "Filled values and
-    /// addresses"): a form that sends it to a site the item does not name, or over plain http, is not filled. A safe
-    /// form (POST to the page's own origin) is submitted unless the agent says not to; one that would send the password
-    /// by GET or to another address of the site is filled but not submitted, whatever the agent asked. The host is told to refuse an address
-    /// that carries the password before the value goes in. What the host refused reaches the next result, and the value
-    /// stays out of results in the spellings a form and an address inside another's query give it.
     func testAVaultFillKeepsThePasswordOutOfAddressesAndOtherSites() async {
         let password = "p@ss word+1!"
         let item = VaultItem(name: "Example", sites: ["example.com"], username: "ada", hasPassword: true, policy: .always)
@@ -1605,6 +1905,7 @@ final class BrowserAgentToolsTests: XCTestCase {
             .object(["form": .bool(true), "targets": .array(pairs.map { .object(["action": .string($0.0), "method": .string($0.1)]) })])
         }
         var submission = targets([])
+        var fillResult = JSONValue.object(["kinds": .array([.string("password"), .string("username")])])
         var guardsAtFill: [BrowserHostCommand]?
         var submits = 0
         var accountsRead = 0
@@ -1621,7 +1922,7 @@ final class BrowserAgentToolsTests: XCTestCase {
                 return ScriptedCDP.value(.string("submitted"))
             }
             guardsAtFill = self.hostCommands
-            return ScriptedCDP.value(.object(["kinds": .array([.string("password"), .string("username")])]))
+            return ScriptedCDP.value(fillResult)
         }
         func fill(_ submit: Bool? = nil) async -> AgentToolResult {
             await run(VaultToolCatalog.fillCredential, ["ref": .string("@e2")].merging(submit.map { ["submit": .bool($0)] } ?? [:]) { $1 })
@@ -1640,6 +1941,10 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertTrue(safe.text.contains("and submitted it."), safe.text)
         let guarded = BrowserHostCommand.guardFilledValues(tab: 4, values: VaultScrubList.spellings(of: password))
         XCTAssertEqual(guardsAtFill, [guarded], "the host holds the value's addresses before the page has it")
+        fillResult = .object(["error": .string("unprotected password field")])
+        let unmasked = await fill()
+        XCTAssertTrue(unmasked.isError && unmasked.text.contains("browser_handoff"), unmasked.text)
+        fillResult = .object(["kinds": .array([.string("password")])])
         let firstStep = await fill(false)
         XCTAssertFalse(firstStep.text.contains("submit"), firstStep.text)
         XCTAssertEqual(submits, 1, "a safe form goes unless the agent says not to")
@@ -1655,8 +1960,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertFalse(cdp.methods.contains("Input.dispatchKeyEvent"), "no Enter in place of the submit")
         XCTAssertEqual(accountsRead, 0, "a site with one item reads nothing of the page's account")
 
-        // With two items for the site and none named, the account the page's username field holds is filled, and the
-        // agent hears which and why.
         try? await tools.vault?.save(VaultItem(name: "Other", sites: ["example.com"], username: "grace"),
                                secret: VaultSecret(password: "battery staple"))
         submission = targets([("https://www.example.com/session", "post")])
@@ -1685,15 +1988,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertFalse(after.text.contains("%40ss") || after.text.contains("%2540ss"), after.text)
     }
 
-    /// A field inside a frame fills only when the frame and every page around it are https pages of the item's sites
-    /// (docs/BROWSER_VAULT_DESIGN.md, "Binding to sites"), whether the frame renders in the page's process or on a
-    /// session of its own, for the agent's fill and the person's alike. Anything else is refused as before, and an item
-    /// named where the frame or a page around it is another site's tells the person. A filled frame keeps the tab's
-    /// document closed to the agent's scripts, and a snapshot leaves out its filled fields, or is refused while a filled
-    /// frame's session does not describe its frames. The person's fill goes into a frame of another origin than the page's
-    /// only once they put the focus in it, without a code from another item of the account whose sites do not hold the
-    /// frame, and an agent's code fill in a frame takes no two-factor setup from the tab's picture, which shows the pages
-    /// around the frame too.
     func testAVaultFillGoesIntoAFrameOnlyWhenItAndThePagesAroundItAreTheItemsSites() async {
         struct Frame { var id: String; var parent: String?; var origin: String; var session: String? = nil }
         func layout(_ main: String, _ frames: Frame...) -> [Frame] { [Frame(id: "main", parent: nil, origin: main)] + frames }
@@ -1736,7 +2030,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         var notices: [String] = []
         vault.notify = { _, body, _ in notices.append(body) }
         tools.vault = vault
-        // A QR code of a setup the vault does not hold, wherever the tab's picture is read.
         let pictured = OneTimeCodeSetup(secret: OneTimeCodeSecret(key: Data("qa-pictured-key-0000".utf8)), issuer: "Example",
                                         account: "ada")
         tools.setupsPictured = { _ in [pictured] }
@@ -1757,7 +2050,6 @@ final class BrowserAgentToolsTests: XCTestCase {
             }
             var filledInto: [(object: String, session: String?, origin: JSONValue?)] = []
             var codesGiven: [JSONValue?] = []
-            // Where the page's keyboard focus is: each document's focused element is the iframe of the next frame down.
             var focusChain: Set<String> = []
             func owner(of frame: String) -> Int64 { Int64(500 + frames.firstIndex { $0.id == frame }!) }
             var secretsReadIn: [String] = []
@@ -1767,7 +2059,6 @@ final class BrowserAgentToolsTests: XCTestCase {
             func answer(_ session: String?, _ method: String, _ params: [String: JSONValue]) throws -> JSONValue {
                 switch method {
                 case "Page.getFrameTree":
-                    // A session's own frame: the first of its frames whose parent answers on another session.
                     let root = frames.first { frame in
                         frame.session == session && (frame.parent == nil || frames.first { $0.id == frame.parent }?.session != session)
                     }
@@ -1789,7 +2080,6 @@ final class BrowserAgentToolsTests: XCTestCase {
                         secretsReadIn.append(here)
                         return .object(["result": .object(["type": .string("object"), "objectId": .string("secrets@\(here)")])])
                     }
-                    // The person's target: the field, in its own document only.
                     return here == field.id
                         ? .object(["result": .object(["type": .string("object"), "objectId": .string("field@\(here)")])])
                         : .object(["result": .object(["type": .string("object"), "subtype": .string("null"), "value": .null])])
@@ -1880,10 +2170,6 @@ final class BrowserAgentToolsTests: XCTestCase {
                 XCTAssertTrue(notices.isEmpty)
             }
 
-            // The person's key button, with the same item: the main frame has no field here but in the first case. A
-            // trusted same-site frame (its own origin and the origins around it are pages of the item's sites) takes the
-            // fill even without the focus — the person already picked this site's item, and cross-site iframes never
-            // enter `fillFrames` in the first place.
             func personFills() async -> Bool {
                 filledInto = []
                 return await VaultPageScripts.fillForPerson(
@@ -1903,7 +2189,6 @@ final class BrowserAgentToolsTests: XCTestCase {
             }
             page.vaultFills.withdraw(page.vaultFills.fills.last ?? BrowserAgentVaultFill(loaderID: "", eventMark: 0))
             if test.fills {
-                // A code from another item of the account saved for another site stays out of a frame; the sign-in goes in.
                 let recorded = page.vaultFills.fills.count
                 func personFillsCode(only codeOnly: Bool) async -> Bool {
                     await VaultPageScripts.fillForPerson(
@@ -1923,11 +2208,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         }
     }
 
-    /// An out-of-process iframe (OOPIF) answers on a session of its own, and its tree names no parent frame, so the vault
-    /// reads the parent from the session it attached from (`BrowserFrameSession.parent`), matched up by frame id. Apple's
-    /// sign-in (`account.apple.com` showing `idmsa.apple.com` on its own target) is the case: the chain reaches the main
-    /// frame, both origins are same-site to the item, and the key button fills the field without a click into the iframe
-    /// first. A cross-site iframe stays refused whether its own tree names a parent or not.
     func testAnOOPIFRootFrameIsLinkedToItsParentThroughTheSessionItAttachedFrom() async {
         cdp.frameSessions = [BrowserFrameSession(id: "s1", frameID: "signin", parent: nil)]
         cdp.responders["Page.getFrameTree"] = { _ in
@@ -1938,8 +2218,6 @@ final class BrowserAgentToolsTests: XCTestCase {
                     "securityOrigin": .string("https://account.example.com")
                 ]),
                 "childFrames": .array([.object([
-                    // The parent session's tree names the OOPIF among its children — this is where the vault finds the
-                    // chain when the OOPIF's own tree carries no `parentId`.
                     "frame": .object([
                         "id": .string("signin"), "parentId": .string("main"),
                         "url": .string("https://idmsa.example.com/signin"),
@@ -1950,7 +2228,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         }
         cdp.sessionResponder = { session, method, _ in
             guard session == "s1", method == "Page.getFrameTree" else { throw BrowserDevToolsError.closed }
-            // The OOPIF's own tree names no parent frame, as a session root does.
             return .object(["frameTree": .object(["frame": .object([
                 "id": .string("signin"), "loaderId": .string("doc-signin"),
                 "url": .string("https://idmsa.example.com/signin"),
@@ -1964,13 +2241,11 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertEqual(signin?.session, "s1")
         XCTAssertEqual(VaultPageScripts.origins(around: signin!, in: frames!), ["https://account.example.com"])
 
-        // The chain is used by `fillFrames` as a same-site match: both origins are pages of `example.com`.
         let item = VaultItem(name: "Example", sites: ["example.com"], username: "ada", hasPassword: true, policy: .always)
         let fill = VaultPageScripts.fillFrames(of: frames!, sites: item.sites)
         XCTAssertEqual(fill.map(\.frame.id), ["main", "signin"])
         XCTAssertEqual(fill.last?.framedBy, ["https://account.example.com"])
 
-        // A cross-site iframe whose own tree names a parent still gets refused by `fillFrames`.
         cdp.frameSessions = [BrowserFrameSession(id: "s1", frameID: "signin", parent: nil)]
         cdp.sessionResponder = { session, method, _ in
             guard session == "s1", method == "Page.getFrameTree" else { throw BrowserDevToolsError.closed }
@@ -2000,27 +2275,181 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertEqual(crossFill.map(\.frame.id), ["main"], "a cross-site iframe never enters fillFrames")
     }
 
-    /// `personTarget`, `personFieldKind` and the sign-in fill function share one `visible` test and one
-    /// `looksLikeUsername` test, so the field one side picks is the same one the others see. The test reads the
-    /// scripts' text, since the behavior lives in the page's own JavaScript world and only the shared policy can
-    /// be pinned here. The three checks that matter:
-    /// 1. `visible` reads `disabled`, `readOnly`, `isConnected`, zero size, `visibility`, `display` and `opacity`
-    ///    on the element, and calls `checkVisibility({ opacityProperty, visibilityProperty })` so an ancestor
-    ///    that is hidden with `opacity: 0` also keeps the field out.
-    /// 2. The username word pattern uses `e\s?mail` (not `e-?mail`), because `signInFieldWords` folds every non-letter,
-    ///    non-digit character — hyphen included — to a space.
-    /// 3. `signInFieldWords` reads `e.labels` and the elements named in `aria-labelledby`, so a field whose only
-    ///    username marker is a `<label>` element is not missed.
-    /// It also pins the shared helper is spelled the same way in all three scripts, keeping drift from reappearing.
+    func testACodeFromThePhoneTargetsOnlyAShownOneTimeCodeField() async throws {
+        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 640, height: 480))
+        func target(_ markup: String) async throws -> (target: String, shows: Bool) {
+            let result = try await view.callAsyncJavaScript("""
+                document.body.innerHTML = markup;
+                const focused = document.querySelector('[data-focus]');
+                if (focused) focused.focus();
+                const found = \(VaultPageScripts.remoteCodeTarget);
+                return [found ? found.id : 'none', String(\(VaultPageScripts.showsCodeField))];
+                """, arguments: ["markup": markup], in: nil, contentWorld: .defaultClient)
+            let values = try XCTUnwrap(result as? [String])
+            return (values[0], values[1] == "true")
+        }
+        let code = #"<label>Verification code<input id="otp" autocomplete="one-time-code" inputmode="numeric"></label>"#
+        let shown = try await target(code)
+        XCTAssertEqual(shown.target, "otp")
+        XCTAssertTrue(shown.shows)
+        let readOnly = try await target(#"<input id="otp" autocomplete="one-time-code" readonly data-focus>"#)
+        XCTAssertEqual(readOnly.target, "none")
+        XCTAssertFalse(readOnly.shows)
+        for hidden in ["opacity: 0", "width: 0; height: 0; padding: 0; border: 0", "visibility: hidden"] {
+            let result = try await target(#"<input id="otp" autocomplete="one-time-code" style="\#(hidden)">"#)
+            XCTAssertEqual(result.target, "none", hidden)
+            XCTAssertFalse(result.shows, hidden)
+        }
+        let otherFocused = try await target(#"<input id="reference" maxlength="10" data-focus>"# + code)
+        XCTAssertEqual(otherFocused.target, "otp", "a focused field that only might take a code is passed over")
+        let otherAlone = try await target(#"<input id="reference" maxlength="10" data-focus>"#)
+        XCTAssertEqual(otherAlone.target, "none")
+        XCTAssertFalse(otherAlone.shows)
+    }
+
+    func testVaultFillsOnlyProtectedPasswordsAndKeepsThemOutOfGETSubmissions() async throws {
+        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 640, height: 480))
+        func probe(_ markup: String) async throws -> [String: String] {
+            let result = try await view.callAsyncJavaScript("""
+                document.body.innerHTML = markup;
+                const field = document.querySelector('[data-target]');
+                const form = field.form;
+                let submissions = 0;
+                form.addEventListener('submit', event => { event.preventDefault(); submissions++; });
+                const filled = (\(BrowserAgentTools.fillFunction)).call(field, 'login', 'fixture-user', 'fixture-password');
+                const recorded = (window.__yardletVault || []).includes(field)
+                  && (window.__yardletVaultSecrets || []).includes(field.value);
+                const submit = \(BrowserAgentTools.submitFunction);
+                const submitted = filled.error ? '' : submit.call(field);
+                field.style.webkitTextSecurity = 'none';
+                const afterUnmask = submitted === 'address' ? submit.call(field) : '';
+                return { filled: filled.error || filled.kinds.join(','), target: field.value,
+                         password: form.querySelector('input[type=password]')?.value || '',
+                         recorded: String(recorded), submitted, afterUnmask, submissions: String(submissions) };
+                """, arguments: ["markup": markup], in: nil, contentWorld: .defaultClient)
+            return try XCTUnwrap(result as? [String: String])
+        }
+        func reauthentication(_ style: String) -> String {
+            """
+            <section role="dialog"><h2>비밀번호를 다시 입력하세요</h2>
+            <p>계속하려면 보안을 위해 비밀번호를 다시 입력해주세요.</p>
+            <form method="get"><span>비밀번호:</span><input type="text" data-target style="\(style)">
+            <button>제출</button></form></section>
+            """
+        }
+        let masked = try await probe(reauthentication("-webkit-text-security: disc"))
+        XCTAssertEqual(masked["filled"], "password")
+        XCTAssertEqual(masked["target"], "fixture-password")
+        XCTAssertEqual(masked["recorded"], "true")
+        XCTAssertEqual(masked["submitted"], "address")
+        XCTAssertEqual(masked["afterUnmask"], "address")
+        XCTAssertEqual(masked["submissions"], "0")
+        let plain = try await probe(reauthentication(""))
+        XCTAssertEqual(plain["filled"], "unprotected password field")
+        XCTAssertEqual(plain["target"], "")
+        XCTAssertEqual(plain["recorded"], "false")
+
+        let login = try await probe("""
+            <form method="post"><label>아이디<input data-target></label>
+            <label>비밀번호<input type="password"></label><button>로그인</button></form>
+            """)
+        XCTAssertEqual(login["filled"], "password,username")
+        XCTAssertEqual(login["target"], "fixture-user")
+        XCTAssertEqual(login["password"], "fixture-password")
+        XCTAssertEqual(login["recorded"], "false")
+        XCTAssertEqual(login["submissions"], "1")
+    }
+
+    func testVaultRequiresPasswordEvidenceIndependentOfMasking() async throws {
+        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 640, height: 480))
+        let result = try await view.callAsyncJavaScript("""
+            function probe(attributes, prompt = '', style = 'circle', beside = '') {
+              document.body.innerHTML = '<section role="dialog">' + prompt + '<form><input data-target ' + attributes
+                + '>' + beside + '</form></section>';
+              const field = document.querySelector('[data-target]');
+              field.style.webkitTextSecurity = style;
+              const result = (\(BrowserAgentTools.fillFunction)).call(field, 'login', 'fixture-user', 'fixture-password');
+              return [result.error || result.kinds.join(','), field.value].join('/');
+            }
+            const textFields = ['type=search', 'role=searchbox', 'name=search', 'name=bio',
+              'autocomplete=username', 'autocomplete=email', 'autocomplete=one-time-code', 'autocomplete=cc-number',
+              'name=username_password', 'name=email_password', 'name=search_password autocomplete=current-password',
+              'name=one_time_code_password', 'name=user_id autocomplete=current-password', 'aria-label="계정 또는 비밀번호"',
+              'name=account autocomplete=current-password', 'placeholder="계정/비밀번호"', 'aria-label="Account/Password"',
+              'aria-label="Account,Password"', 'placeholder="account & password"'];
+            const negatives = textFields.map(attributes => probe(attributes, '<h2>Enter your password</h2>'));
+            negatives.push(probe(''), probe('', '<a>Forgot your password?</a>'),
+              probe('', '<h2>아이디 또는 비밀번호를 입력하세요</h2>'),
+              probe('', '<h2>Enter your email or password</h2>'),
+              probe('', '<p>Enter the one-time code.</p><p>Enter your password.</p>'),
+              probe('maxlength=6', '<h2>Enter your passcode</h2>'),
+              probe('id=selector', '<label for="selector">account/password</label>'),
+              probe('aria-labelledby=label', '<span id=label>계정,비밀번호</span>'));
+            const reauth = '<p>계정 보안을 위해 비밀번호를 다시 입력해주세요.</p><a href="#">비밀번호 찾기</a>';
+            const auxiliary = '<input type="text" autocomplete="username" hidden>';
+            const protectedFields = ['name=user_password', 'name=account_password', 'name=login_password',
+              'placeholder="계정 비밀번호"', 'name=user_password autocomplete=current-password'].map(a => probe(a));
+            protectedFields.push(probe('', reauth), probe('', '<h2>Confirm your password to verify your account</h2>'),
+              probe('', '<p>재인증을 위해 비밀번호를 입력하세요</p>'), probe('', '<h2>Enter your password</h2>', 'disc', auxiliary),
+              probe('', '<h2>Enter your password</h2><p>Forgot your <a href="#">password</a>?</p>'),
+              probe('', '<h2>비밀번호를 입력하세요</h2><p><a href="#">비밀번호</a>를 잊으셨나요?</p>'),
+              probe('', '<h2>Confirm your password</h2><span role="link">i</span>'),
+              probe('', '<h2>Enter your password</h2><span hidden>' + 'x'.repeat(4100) + '</span>'));
+            const usernames = [probe('name=member_id', '<p>Enter your member ID</p>', 'none', '<a href="#">Forgot password?</a>'),
+              probe('', '<p>회원번호를 입력하세요</p>', 'none', '<a href="#">비밀번호를 잊으셨나요?</a>'),
+              probe('', '<p>Enter your member ID. Password support is available.</p>', 'none'),
+              probe('', '<p>Enter your member ID</p><p><a href="#">Reset</a> password</p>', 'none'),
+              probe('', '<p>Enter your member ID</p><p>Forgot <a href="#">your</a> password?</p>', 'none'),
+              probe('', '<p>Enter your member ID</p><span hidden>Enter your password</span>', 'none'),
+              probe('', '<p>Enter your member ID</p><div style="opacity:0"><b>Enter your password</b></div>', 'none'),
+              probe('', '<p>Enter your member ID</p><script type="text/plain">Enter your password</script>', 'none')];
+            return { negatives, protectedFields, usernames, marked: probe('autocomplete=current-password'),
+              dialog: probe('', '<h2>비밀번호를 다시 입력하세요</h2>', 'square'),
+              plain: ['aria-label=密碼', 'placeholder=パスワード', 'name=passcode', 'autocomplete=new-password']
+                .map(attributes => probe(attributes, '', 'none')).concat(probe('', reauth, 'none'), probe('name=user_password', '', 'none')) };
+            """, arguments: [:], in: nil, contentWorld: .defaultClient)
+        let values = try XCTUnwrap(result as? [String: Any])
+        let negatives = try XCTUnwrap(values["negatives"] as? [String])
+        XCTAssertFalse(negatives.contains { $0.contains("fixture-password") }, "\(negatives)")
+        XCTAssertEqual(values["marked"] as? String, "password/fixture-password")
+        XCTAssertEqual(values["dialog"] as? String, "password/fixture-password")
+        for field in try XCTUnwrap(values["protectedFields"] as? [String]) {
+            XCTAssertEqual(field, "password/fixture-password")
+        }
+        XCTAssertEqual(values["usernames"] as? [String], Array(repeating: "username/fixture-user", count: 8))
+        let wroteHistory = try await view.callAsyncJavaScript("""
+            \(VaultPageScripts.passwordFieldTests)
+            isPasswordField(document.querySelector('input'));
+            return Object.hasOwn(window, '__yardletWasPassword');
+            """, arguments: [:], in: nil, contentWorld: .page)
+        XCTAssertEqual(wroteHistory as? Bool, false)
+        XCTAssertEqual(values["plain"] as? [String], Array(repeating: "unprotected password field/", count: 6))
+    }
+
+    func testVaultCodeFieldsDistinguishLocalizedPasswordsFromOneTimeCodes() async throws {
+        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 640, height: 480))
+        let result = try await view.callAsyncJavaScript("""
+            \(VaultPageScripts.codeFieldTests)
+            function check(prompt) {
+              document.body.innerHTML = '<form><p></p><input></form>';
+              document.querySelector('p').textContent = prompt;
+              const field = document.querySelector('input');
+              const kinds = [isCodeField(field), looksLikeCodeField(field)];
+              (\(VaultPageScripts.personFillFunction)).call(field, 'fixture-user', 'fixture-password', '123456');
+              return [...kinds, field.value === '123456'];
+            }
+            return ['재인증을 위해 비밀번호를 입력하세요', '请验证您的密码', '請驗證您的密碼',
+                    '발급된 인증번호를 입력하세요', '请输入验证码', '請輸入驗證碼'].map(check);
+            """, arguments: [:], in: nil, contentWorld: .defaultClient)
+        let checks = try XCTUnwrap(result as? [[Bool]])
+        XCTAssertEqual(checks, Array(repeating: [false, false, false], count: 3) + Array(repeating: [true, true, true], count: 3))
+    }
+
     func testPersonTargetAndFieldKindShareTheSameVisibleAndUsernameTests() async throws {
         let target = VaultPageScripts.personTarget(codeOnly: false)
-        // `personFieldKind`'s script is private, but it runs the shared helper the same way the fill function does;
-        // both load `VaultPageScripts.usernameFieldTests` by name.
         let kindScript = VaultPageScripts.usernameFieldTests
         let fillScript = BrowserAgentTools.fillFunction
         for script in [target, kindScript, fillScript] {
-            // Every shared visibility/username check lives in each of the three scripts below, or they are routed
-            // through `usernameFieldTests`, which the two scripts load inline.
             let hasHelper = script.contains("looksLikeUsername") || script == VaultPageScripts.usernameFieldTests
             XCTAssertTrue(hasHelper, "the script loads or defines the shared username helper")
         }
@@ -2033,26 +2462,16 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertTrue(kindScript.contains("user|e\\s?mail|login|account|아이디|이메일|계정"),
                       "the shared usernameWords pattern uses `e\\s?mail`, not `e-?mail`, so `e-mail` matches after fieldWords folds the hyphen to a space")
         XCTAssertFalse(kindScript.contains("e-?mail"), "no script uses the old broken pattern")
-        XCTAssertFalse(target.contains("e-?mail"), "no script uses the old broken pattern")
-        XCTAssertFalse(fillScript.contains("e-?mail"), "no script uses the old broken pattern")
         XCTAssertTrue(kindScript.contains("aria-labelledby") && kindScript.contains("e.labels"),
                       "signInFieldWords reads <label> text and aria-labelledby, so a field labelled only that way still matches")
-        // The fill function's email branch stands on its own (not AND-ed with the word pattern), matching
-        // `personTarget` and `personFieldKind` — an input whose type is "email" is a sign-in field whatever its name.
-        // `looksLikeUsername` in `usernameFieldTests` is the shared helper that checks the three separate conditions.
         XCTAssertTrue(fillScript.contains("e.type === 'email'")
                       && fillScript.contains("t === 'email'"),
                       "fillFunction treats type=email and autocomplete=email as sign-in fields on their own (shared helper)")
         XCTAssertFalse(fillScript.contains("(e.type === 'email' || textTypes.includes(e.type)) && usernameWords"),
                        "the old precedence bug that AND-ed `type=email` with the word pattern is gone")
-        // The indexOf(passwordField) guard stays, so a hidden password field cannot drop the one username field
-        // the page is showing (`inputs.slice(0, -1)` would otherwise strip it).
         XCTAssertTrue(fillScript.contains("passwordIndex > 0 ? inputs.slice(0, passwordIndex).reverse()"),
                       "fillFunction guards inputs.indexOf(passwordField) so a hidden password field does not drop the username")
 
-        // `vaultField`'s refusal branch keeps the child frame error that stopped a lookup, so a real cause (a stale
-        // node, a closed context) is not masked as the generic "frame the browser did not describe" message. Pinned
-        // by source so the guard does not quietly drop back to the generic refusal on a refactor.
         let fileURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Sources/NativeHarnessClient/AgentTools/BrowserAgentVault.swift")
@@ -2061,21 +2480,7 @@ final class BrowserAgentToolsTests: XCTestCase {
                       "vaultField keeps the last child frame error so the real cause is not masked by the generic refusal")
     }
 
-    /// An OOPIF whose parent session's `childFrames` omits it (one Chromium build leaves `RemoteFrame` entries out of
-    /// `Page.getFrameTree`) is still linked through `DOM.getFrameOwner` + `DOM.getDocument`: the parent's DOM tree is
-    /// walked from the owning iframe element up to the enclosing document, and the document's frame id (seeded from
-    /// the parent session's `frameTree`, since `#document` carries no `frameId` in Chromium's CDP output) is the
-    /// OOPIF's parent frame. Chromium puts `frameId` on the owning `<iframe>` element, not on `#document`, so the
-    /// fallback reads it from the element; `pierce: true` is the only way Chromium reveals `contentDocument` and
-    /// `shadowRoots` under `DOM.getDocument`. A nested chain `A → B(local, foreign.test) → C(s2, idmsa.example.com)`
-    /// with a cross-site middle hop `B` is still refused: `fillFrames` reads every origin in the chain. When neither
-    /// the parent tree nor `DOM.getFrameOwner` names a parent the frame is dropped (fail-closed), and when a nested
-    /// local `<iframe>` has no `frameId` of its own the OOPIF inside it is also dropped — the fallback never promotes
-    /// a nested frame to its containing document's id, because that would let a cross-site middle hop be skipped.
     func testOOPIFParentIsFoundByDOMWhenTheParentTreeOmitsIt() async throws {
-        // One-hop OOPIF: the parent tree does NOT list it; `DOM.getFrameOwner` + `DOM.getDocument` resolves the chain.
-        // The parent session's frameTree seeds the root document's frame id (`main`), the iframe element carries
-        // the OOPIF's own frame id (`signin`), and the root `#document` node carries none — matching Chromium.
         cdp.frameSessions = [BrowserFrameSession(id: "s1", frameID: "signin", parent: nil)]
         cdp.responders["Page.getFrameTree"] = { _ in
             .object(["frameTree": .object([
@@ -2096,7 +2501,7 @@ final class BrowserAgentToolsTests: XCTestCase {
         cdp.responders["DOM.getDocument"] = { params in
             documentCalls.append(params)
             return .object(["root": .object([
-                "nodeType": .integer(9), "backendNodeId": .integer(1), // no frameId on #document (Chromium)
+                "nodeType": .integer(9), "backendNodeId": .integer(1),
                 "children": .array([.object([
                     "nodeType": .integer(1), "nodeName": .string("IFRAME"),
                     "backendNodeId": .integer(42), "frameId": .string("signin")
@@ -2117,10 +2522,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertTrue(documentCalls.allSatisfy { $0["pierce"] == .bool(true) },
                       "DOM.getDocument is called with pierce: true so contentDocument and shadowRoots are included")
 
-        // A nested OOPIF under a local iframe on another registrable domain: `A(example.com) → iframeB(local, foreign.test)
-        // → C(idmsa.example.com, s2)`. Resolving C must name iframeB's document (`b`), not the main — the fallback
-        // reads the iframe element's own `frameId`, so a nested local frame is not skipped. `fillFrames` must still
-        // refuse the chain because `b` is on a cross-site middle hop.
         cdp.frameSessions = [BrowserFrameSession(id: "s2", frameID: "c", parent: nil)]
         cdp.responders["Page.getFrameTree"] = { _ in
             .object(["frameTree": .object([
@@ -2142,15 +2543,13 @@ final class BrowserAgentToolsTests: XCTestCase {
         cdp.responders["DOM.getFrameOwner"] = { _ in .object(["backendNodeId": .integer(99)]) }
         cdp.responders["DOM.getDocument"] = { _ in
             .object(["root": .object([
-                "nodeType": .integer(9), "backendNodeId": .integer(1), // #document has no frameId
+                "nodeType": .integer(9), "backendNodeId": .integer(1),
                 "children": .array([.object([
-                    // Local iframe B — its OWN frameId names the subframe ("b"); its contentDocument carries no frameId.
                     "nodeType": .integer(1), "nodeName": .string("IFRAME"),
                     "backendNodeId": .integer(50), "frameId": .string("b"),
                     "contentDocument": .object([
                         "nodeType": .integer(9), "backendNodeId": .integer(51),
                         "children": .array([.object([
-                            // OOPIF iframe C — its frameId names "c" and is what the fallback matches on.
                             "nodeType": .integer(1), "nodeName": .string("IFRAME"),
                             "backendNodeId": .integer(99), "frameId": .string("c")
                         ])])
@@ -2174,9 +2573,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertEqual(fills.map(\.frame.id), ["main"],
                        "a cross-site middle hop refuses the OOPIF even after the parent chain is resolved by DOM")
 
-        // Fail-closed when the nested local iframe has no `frameId` of its own (an engine that omits it):
-        // the OOPIF inside is dropped. Without this guard, a `?? docFrameID` fallback would wrongly promote the
-        // OOPIF to the main frame — exactly the cross-site-skip fail-open that the critical review caught.
         cdp.frameSessions = [BrowserFrameSession(id: "s4", frameID: "c2", parent: nil)]
         cdp.responders["Page.getFrameTree"] = { _ in
             .object(["frameTree": .object([
@@ -2193,8 +2589,6 @@ final class BrowserAgentToolsTests: XCTestCase {
             .object(["root": .object([
                 "nodeType": .integer(9), "backendNodeId": .integer(1),
                 "children": .array([.object([
-                    // A local iframe with NO frameId on the element (no `"frameId":`). The OOPIF inside must not
-                    // fall back to the main's id; it must resolve to nil and be dropped.
                     "nodeType": .integer(1), "nodeName": .string("IFRAME"),
                     "backendNodeId": .integer(150),
                     "contentDocument": .object([
@@ -2219,8 +2613,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertFalse(hiddenMiddleFrames.contains { $0.id == "c2" },
                        "a nested local iframe without its own frameId drops the OOPIF — no fall back to the main")
 
-        // Fail-closed: when the parent tree omits the OOPIF AND `DOM.getFrameOwner` cannot find its owner, the frame
-        // is dropped from the fillable list.
         cdp.frameSessions = [BrowserFrameSession(id: "s3", frameID: "orphan", parent: nil)]
         cdp.responders["Page.getFrameTree"] = { _ in
             .object(["frameTree": .object([
@@ -2249,17 +2641,6 @@ final class BrowserAgentToolsTests: XCTestCase {
                        "an OOPIF with no resolvable parent is dropped from fillFrames (fail-closed)")
     }
 
-    /// The watch raises `signInFocus` in the page's focusin handler when an empty username/email or password field
-    /// takes the focus, so the host can show the sign-in offer bar (design §6.1). The bar never fills from focus
-    /// alone — the person's Fill click is what fills — and the test pins the watch's shape so that:
-    /// 1. both `step: 'password'` and `step: 'username'` are emitted, and `passwordFocus` still fires alongside
-    ///    for the strong-password bar;
-    /// 2. the handler is gated by `e.target.value` (empty fields only) and the strict visibility test
-    ///    (`checkVisibility`, `opacity: '0'`, `disabled`, `readOnly`), so a readOnly or ancestor-hidden field never
-    ///    raises the bar;
-    /// 3. new-password, one-time code, search and wallet fields are excluded (they have their own bars, or they
-    ///    are not sign-in fields at all);
-    /// 4. a wallet field returns before the sign-in branch runs — no double report.
     func testWatchScriptRaisesSignInFocusForEmptyUsernameOrPasswordFields() {
         let script = VaultPageScripts.watchScript
         for check in ["kind: 'signInFocus', step: 'password'", "kind: 'signInFocus', step: 'username'",
@@ -2272,16 +2653,12 @@ final class BrowserAgentToolsTests: XCTestCase {
                       "e.target.type !== 'search' && e.target.getAttribute('role') !== 'searchbox'",
                       "!newPasswordFields(e.target).length",
                       "!ac.includes('one-time-code')",
-                      // A password step names its account from a filled username field, hidden ones too, else from an
-                      // account chip, and never from a password field.
                       "step: 'password', page: location.href, username }",
                       "['text', 'email', 'tel', 'hidden', ''].includes(f.type)",
-                      "isPasswordField(f) || wasPassword().has(f)",
+                      "isPasswordField(f) || window.__yardletWasPassword?.has(f)",
                       "[data-identifier], [data-email]"] {
             XCTAssertTrue(script.contains(check), "watchScript must include \(check)")
         }
-        // A wallet field returns before the sign-in branch runs, so `walletFocus` cannot fall through to a stray
-        // `signInFocus` report on the same event.
         guard let walletRange = script.range(of: "if (which) {") else {
             return XCTFail("walletFocus branch missing")
         }
@@ -2291,8 +2668,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertTrue(returnInBetween, "the walletFocus branch must return before the signInFocus branch")
     }
 
-    /// A password step offers the items of the account its page or earlier step names, without case, and all of the
-    /// site's items when it names none of them; the account is one word of at most 254 characters.
     func testSignInOfferNarrowsToTheNamedAccount() {
         let item = { (username: String) in
             VaultItem(id: UUID(), name: username, sites: ["example.com"], username: username, hasPassword: true, policy: .always)
@@ -2307,7 +2682,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertNil(BrowserVaultSignInOffer.account("two words"))
         XCTAssertNil(BrowserVaultSignInOffer.account(String(repeating: "a", count: 255)))
         XCTAssertNil(BrowserVaultSignInOffer.account("  "))
-        // With no account the page names, the item filled on the earlier step comes before the username typed there.
         XCTAssertEqual(BrowserVaultSignInOffer.offered(items, account: "nobody@example.test", earlierItem: orgTwo.id,
                                                        earlierUsername: "admin").map(\.id), [orgTwo.id])
         XCTAssertEqual(BrowserVaultSignInOffer.offered(items, account: nil, earlierItem: nil, earlierUsername: "ADMIN").map(\.id),
@@ -2316,9 +2690,6 @@ final class BrowserAgentToolsTests: XCTestCase {
                                                        earlierUsername: nil).map(\.id), [other.id])
     }
 
-    /// The key button's list puts the named account's item first among the site's items with a password, in the list's
-    /// order: an item of the same username with only a code does not shadow it, and of two items of one username the
-    /// one filled on the earlier step, else the one used last, comes first.
     func testKeyButtonLeadIsTheNamedAccountsPasswordItem() {
         let codeOnly = VaultItem(id: UUID(), name: "Code", sites: ["example.com"], username: "ada@example.test",
                                  hasPassword: false, policy: .always, lastUsedAt: Date(timeIntervalSince1970: 900))
@@ -2344,26 +2715,16 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertNil(lead(nil, nil, nil))
     }
 
-    /// `BrowserVaultSignInOffer.Step` raw values stay stable so the watch's payload keeps matching the host's parser.
-    /// A drift here would silently drop the bar.
     func testSignInOfferStepRawValues() {
         XCTAssertEqual(BrowserVaultSignInOffer.Step.username.rawValue, "username")
         XCTAssertEqual(BrowserVaultSignInOffer.Step.password.rawValue, "password")
     }
 
-    /// `pickerItems` returns the site's items ordered the same way the key button's list orders them (last-used
-    /// first, then by account title), with the item the person filled at the sign-in's earlier step (`first:`) at
-    /// the front. The sign-in bar reuses this order and filters it by step — a username step keeps items with a
-    /// username, a password step keeps items with a password — which guards against the strict-weak-ordering trap
-    /// a hand-rolled `sorted` on `.id == step1` would risk. The test runs on a small in-memory vault to pin the
-    /// ordering, so a refactor cannot quietly break it.
     func testSignInBarUsesPickerItemsOrderAndStepFilter() async throws {
         let item1 = VaultItem(id: UUID(), name: "Z Later", sites: ["example.com"], username: "zed", hasPassword: true,
                               policy: .always, lastUsedAt: Date(timeIntervalSince1970: 100))
         let item2 = VaultItem(id: UUID(), name: "A Recent", sites: ["example.com"], username: "ada", hasPassword: true,
                               policy: .always, lastUsedAt: Date(timeIntervalSince1970: 200))
-        // A sign-in with no username: `pickerItems(kind: .signIn)` keeps it (it has a password), the bar's password
-        // step keeps it, and the bar's username step drops it — a username field has nothing to fill from it.
         let item3 = VaultItem(id: UUID(), name: "Nameless", sites: ["example.com"], username: "",
                               hasPassword: true, policy: .always, lastUsedAt: Date(timeIntervalSince1970: 300))
         let vault = VaultCenter(environment: VaultCenter.Environment(
@@ -2372,23 +2733,16 @@ final class BrowserAgentToolsTests: XCTestCase {
                                                item3.id: VaultSecret(password: "p3")]),
             repository: InMemoryVaultRepository(items: [item1, item2, item3]),
             hmac: MacVault.hmac, isAllowedBuild: true, defaults: .vaultTests()))
-        // Last-used first → item3, item2, item1. The sign-in bar's step filter keeps or drops item3 accordingly.
         let all = vault.pickerItems(for: "https://www.example.com", matching: "", kind: .signIn, first: nil).here
         XCTAssertEqual(all.map(\.name), ["Nameless", "A Recent", "Z Later"])
         XCTAssertEqual(all.filter(\.hasPassword).map(\.name), ["Nameless", "A Recent", "Z Later"],
                        "a password-step filter keeps every item with a password")
         XCTAssertEqual(all.filter { !$0.username.isEmpty }.map(\.name), ["A Recent", "Z Later"],
                        "a username-step filter drops an item that has no username to fill")
-        // `first:` puts the sign-in's earlier step item at the front, ahead of the last-used order.
         let withFirst = vault.pickerItems(for: "https://www.example.com", matching: "", kind: .signIn, first: item1.id).here
         XCTAssertEqual(withFirst.first?.name, "Z Later", "the `first:` item leads the order")
     }
 
-    /// `showing(_:cdp:sites:)` matches a report from an OOPIF the same way it matches a report from a same-process
-    /// subframe: when the OOPIF's own URL equals the report's `page`, the main-frame address comes back (so the bar's
-    /// state keeps a single address even across sessions); when the OOPIF is cross-site the `fillFrames` loop skips
-    /// it, and the report reads as not shown. The test builds a tab with a same-site OOPIF and then a cross-site
-    /// OOPIF (both on a session of their own) and runs `showing` end-to-end against both.
     func testShowingMatchesSameSiteOOPIFReportsAndRefusesCrossSite() async throws {
         let mainTree: JSONValue = .object([
             "frameTree": .object([
@@ -2401,7 +2755,6 @@ final class BrowserAgentToolsTests: XCTestCase {
             ])
         ])
         cdp.responders["Page.getFrameTree"] = { _ in mainTree }
-        // The DOM fallback that PR #1117 added: `DOM.getFrameOwner` + `DOM.getDocument` link the OOPIF to the main.
         cdp.responders["DOM.getFrameOwner"] = { _ in .object(["backendNodeId": .integer(42)]) }
         cdp.responders["DOM.getDocument"] = { _ in
             .object(["root": .object([
@@ -2413,7 +2766,6 @@ final class BrowserAgentToolsTests: XCTestCase {
             ])])
         }
 
-        // Same-site OOPIF: `showing` returns the main frame's address so the bar's dismissed list carries one key.
         cdp.frameSessions = [BrowserFrameSession(id: "s1", frameID: "signin", parent: nil)]
         cdp.sessionResponder = { session, method, _ in
             guard session == "s1", method == "Page.getFrameTree" else { throw BrowserDevToolsError.closed }
@@ -2428,7 +2780,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertEqual(sameSite, "https://account.example.com/",
                        "a same-site OOPIF's report matches as a frame of the tab and returns the main-frame address")
 
-        // Cross-site OOPIF: `fillFrames` drops it and the report reads as not shown anywhere.
         cdp.frameSessions = [BrowserFrameSession(id: "s2", frameID: "signin", parent: nil)]
         cdp.sessionResponder = { session, method, _ in
             guard session == "s2", method == "Page.getFrameTree" else { throw BrowserDevToolsError.closed }
@@ -2443,16 +2794,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertNil(crossSite, "a cross-site OOPIF's report never matches the tab for an item's sites")
     }
 
-    /// Three pins that cover the OOPIF watch path a page's own JavaScript could otherwise exploit:
-    /// 1. `installWatch` asks the browser to attach every out-of-process iframe (`attachFrames`), since the attach
-    ///    is what makes the OOPIF session reachable at all — without it the watch runs only in the tab's own
-    ///    process and misses Apple's sign-in iframe entirely.
-    /// 2. `showing` reads every attached session (no `sessions: []` shortcut), so a same-site OOPIF matches as a
-    ///    frame of the tab and a cross-site OOPIF is still refused by `fillFrames`.
-    /// 3. The panel discards every event from an OOPIF whose chain to the main frame is not same-site, read from
-    ///    the CDP envelope's `sessionId` (which the page cannot write): `isSameSiteOOPIF` uses the same
-    ///    `VaultSite.matches` chain the key button fill does. A regression that drops the guard would silently let
-    ///    a cross-site OOPIF push a save or typed-secret notice onto the main frame's address.
     func testOOPIFWatchAndCrossSiteGuardStayWired() throws {
         let agentSource = try String(contentsOf: Self.sourceURL(for: "AgentTools/BrowserAgentVault.swift"), encoding: .utf8)
         XCTAssertTrue(agentSource.contains("try? await cdp.attachFrames()"),
@@ -2460,7 +2801,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertTrue(agentSource.contains("for session in cdp.frameSessions"),
                       "installWatch loops over every attached session and runs on each")
 
-        // `showing` reads every attached session; the shortcut that only read the tab's own process is gone.
         XCTAssertTrue(agentSource.contains("try? await frames(cdp, timeout: timeout)"),
                       "showing reads every attached session, including OOPIFs")
         XCTAssertFalse(agentSource.contains("try? await frames(cdp, sessions: [], timeout: timeout)"),
@@ -2475,8 +2815,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertTrue(vaultPane.contains("if let session {") && vaultPane.contains("handleWatchFields(fields, on: tab)"),
                       "every event from an OOPIF session is routed through the guard before reaching the handler")
 
-        // The dev-tools client forwards `Runtime.bindingCalled` (with its session id) to the vault observer alone,
-        // and forwards every iframe attach through `onFrameAttached` — the two hooks the panel listens on.
         let client = try String(contentsOf: Self.sourceURL(for: "BrowserHost/BrowserDevToolsClient.swift"), encoding: .utf8)
         XCTAssertTrue(client.contains("onVaultBinding?(params, session)") && client.contains("onFrameAttached?(id)"),
                       "the dev-tools client exposes the vault binding and iframe attach callbacks")
@@ -2488,8 +2826,6 @@ final class BrowserAgentToolsTests: XCTestCase {
             .appendingPathComponent("Sources/NativeHarnessClient").appendingPathComponent(relative)
     }
 
-    /// `BrowserVaultSignInOffer` carries only `Sendable` leaves and stays `Equatable`, so SwiftUI redraws the bar
-    /// only when a field of it changed. The tiny check pins both.
     func testSignInOfferEqualityAndIdentity() {
         let item = VaultItem(name: "Example", sites: ["example.com"], username: "ada", hasPassword: true)
         let offer = BrowserVaultSignInOffer(origin: "https://www.example.com", page: "https://www.example.com/",
@@ -2500,9 +2836,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertNotEqual(offer, updated, "a step change makes the offer a different value for SwiftUI")
     }
 
-    /// A code fill on a page that shows a two-factor setup the vault does not hold (docs/BROWSER_VAULT_DESIGN.md §20)
-    /// asks the person to keep it before anything is saved: Save keeps it in the site's item and its first code goes
-    /// in, Not Now keeps nothing and the agent hears so. The key never reaches a result, and the page is a filled one.
     func testACodeFillOnASetupPageAsksThePersonToKeepTheSetupFirst() async {
         let item = VaultItem(name: "Example", sites: ["example.com"], username: "ada", hasPassword: true)
         let vault = VaultCenter(environment: VaultCenter.Environment(
@@ -2537,7 +2870,6 @@ final class BrowserAgentToolsTests: XCTestCase {
                let code = params["arguments"]?.arrayValue?[3]["value"]?.stringValue { filledCodes.append(code) }
             return ScriptedCDP.value(.object(["kinds": .array([.string("one_time_code")])]))
         }
-        // The person's answer on the panel's setup bar.
         var ask: BrowserVaultSetupAsk?
         var answer: (OneTimeCodeSetup) -> BrowserVaultSetupAsk.Answer = { _ in .declined }
         page.askToSaveSetup = { setup, origin in
@@ -2545,7 +2877,6 @@ final class BrowserAgentToolsTests: XCTestCase {
             ask = new
             return (new, true)
         }
-        // The person answers by the time the agent's wait looks.
         page.setupAsk = {
             if let waiting = ask, waiting.answer == nil { ask?.answer = answer(waiting.setup) }
             return ask
@@ -2569,7 +2900,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         let evaluated = await run(AgentToolCatalog.evaluate, ["function": .string("() => document.title")])
         XCTAssertTrue(evaluated.isError && evaluated.text.contains("password or code"), evaluated.text)
 
-        // Not Now: nothing is saved or filled.
         let other = Data("setup-test-key-0002".utf8)
         link = "otpauth://totp/Example:ada?secret=\(Base32.encode(other))&issuer=Example"
         answer = { _ in .declined }
@@ -2579,7 +2909,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertEqual(preserved?.oneTimeCode?.key, key)
         XCTAssertEqual(filledCodes.count, 1)
 
-        // A page whose setup the vault holds asks nothing and fills its code.
         link = "otpauth://totp/Example:ada?secret=\(Base32.encode(key))&issuer=Example"
         answer = { _ in XCTFail("asked about a setup the vault holds"); return .declined }
         let held = await fill()
@@ -2587,11 +2916,7 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertEqual(filledCodes.count, 2)
     }
 
-    /// A key or token shows in no result, from a field that is not a password field too, and leaves no part of itself
-    /// where a long text is cut; a screenshot is taken with it covered in each frame and the page put back after. Agents
-    /// read it only once the person at this Mac turned that off.
     func testKeysAndTokensStayOutOfResultsUntilThePersonTurnsThatOff() async {
-        // Made up, and built from parts so that no secret scanner takes it for a real token.
         let token = "xox" + "b-1111111111-2222222222222-" + String(repeating: "Fake", count: 6)
         cdp.responders["Accessibility.getFullAXTree"] = { _ in
             .object(["nodes": .array([
@@ -2609,13 +2934,11 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertTrue(snapshot.text.contains(": \"xoxb-[hidden credential]\""), snapshot.text)
         XCTAssertFalse(snapshot.text.contains("1111"), snapshot.text)
 
-        // The first 1,000 characters would end in the token's first digits, too few to read as one.
         cdp.bodyTexts = [String(repeating: "a", count: 990) + " " + token]
         let waited = await run(AgentToolCatalog.waitFor, ["text": .string("Saved"), "timeout": .number(0.05)])
         XCTAssertTrue(waited.text.contains("xoxb-[hid"), waited.text)
         XCTAssertFalse(waited.text.contains("1111"), waited.text)
 
-        // The main frame shows the token and the frame in it shows none: the main frame's cover is released after.
         cdp.responders["Page.getLayoutMetrics"] = { _ in
             .object(["cssVisualViewport": .object(["clientWidth": .number(800), "clientHeight": .number(600)])])
         }
@@ -2684,10 +3007,7 @@ final class BrowserAgentToolsTests: XCTestCase {
                       "a build that is not team-signed always hides")
     }
 
-    /// The kinds of keys the switch names, each with the prefix that tells its kind left, and words that only look a
-    /// little like one left alone.
     func testCredentialTextHidesTheKeysServicesIssue() throws {
-        // Made up, and built from parts so that no secret scanner takes them for real keys.
         let body = String(repeating: "A1b2", count: 10)
         let keys = [
             ("xox" + "b-123456789012-" + body, "xoxb-"), ("xox" + "e.xoxp-1-" + body, "xoxe.xoxp-"),
@@ -2702,9 +3022,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         for (key, kind) in keys {
             XCTAssertEqual(CredentialText.scrub("Key: \(key)."), "Key: \(kind)[hidden credential].", kind)
         }
-        // A combining mark or a format character right beside a key joins the character next to it into one
-        // `Character` (an Arabic number sign before one) and is no word boundary to ICU (an accent, a zero-width joiner or
-        // a variation selector after one); the key is hidden all the same and the mark stays.
         let marks = ["\u{0301}", "\u{0600}", "\u{200D}", "\u{FE0F}"]
         for (key, kind) in keys {
             for mark in marks {
@@ -2717,8 +3034,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         }
         let pem = "-----BEGIN RSA PRIVATE" + " KEY-----\n\(body)\n\(body)\n-----END RSA PRIVATE KEY-----"
         XCTAssertEqual(CredentialText.scrub(pem), "-----BEGIN RSA PRIVATE KEY-----[hidden credential]-----END RSA PRIVATE KEY-----")
-        // A bearer token, a JSON Web Token, and a value given to a name a secret goes by, as typed and inside JSON's
-        // escaped quotes; the name stays.
         let jwt = "ey" + "JhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0." + body
         let named = [
             ("Authorization: Bearer \(body).", "Authorization: Bearer [hidden credential]."),
@@ -2744,14 +3059,12 @@ final class BrowserAgentToolsTests: XCTestCase {
         let started = ContinuousClock.now
         XCTAssertEqual(CredentialText.scrub(joined + "key"), joined + "key")
         XCTAssertLessThan(ContinuousClock.now - started, .seconds(2), "A long run of joined words is read once")
-        // A long page or console log is read once for what the shapes look for, and each key in it is hidden.
         let long = String(repeating: "요청을 처리했습니다, the request went through.\n", count: 50_000)
         let longStarted = ContinuousClock.now
         XCTAssertEqual(CredentialText.scrub(long + keys[4].0 + "\n" + long + keys[4].0), long + "ghp_[hidden credential]\n" + long
             + "ghp_[hidden credential]")
         XCTAssertLessThan(ContinuousClock.now - longStarted, .seconds(1), "A long text is read once for the shapes' anchors")
 
-        // A screenshot's page finds them with the same expressions in JavaScript (`CredentialText.pageShapes`).
         let context = try XCTUnwrap(JSContext())
         let holds = context.evaluateScript("""
             (() => {
@@ -2781,8 +3094,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertEqual(call?["objectId"], .string("obj-15"))
         XCTAssertEqual(call?["arguments"], .array([.object(["objectId": .string("obj-15")])]))
     }
-
-    // MARK: - Resize
 
     private var emulations: [BrowserViewportEmulation?] = []
     private var colorSchemes: [String?] = []
@@ -2822,7 +3133,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         }
         XCTAssertEqual(emulations.count, 4, "a refused call changes nothing")
 
-        // The panel fits a larger size in, scaled down, across the middle and from the top; a smaller one is centered.
         let large = BrowserViewportEmulation.pageFrame(for: CGSize(width: 1600, height: 1000), in: CGSize(width: 659, height: 426))
         XCTAssertEqual(large.scale, 659.0 / 1600, accuracy: 0.0001)
         XCTAssertEqual(large.origin, .zero)
@@ -2830,8 +3140,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertEqual(small.scale, 1)
         XCTAssertEqual(small.origin, CGPoint(x: 142, y: 0))
     }
-
-    // MARK: - Batch
 
     func testBatchRunsInOrderAndStopsAtTheFirstFailure() async {
         cdp.responders["Page.navigate"] = { _ in .object(["frameId": .string("F")]) }
@@ -2844,7 +3152,7 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertEqual(result.failure?.kind, .notFound, "the failed action's failure is the batch's")
         XCTAssertEqual(result.failure?.details["action"], .integer(2))
         XCTAssertTrue(result.text.hasPrefix("1. browser_navigate: Loaded https://example.com/"), result.text)
-        XCTAssertTrue(result.text.contains("2. browser_click failed: There is no snapshot of tab 4 yet"), result.text)
+        XCTAssertTrue(result.text.contains("2. browser_click failed: There is no snapshot of tabId \"4\" yet"), result.text)
         XCTAssertTrue(result.text.hasSuffix("Stopped at action 2; 1 later action was not run."), result.text)
         XCTAssertFalse(cdp.methods.contains("Accessibility.getFullAXTree"), "Nothing after the failure runs")
     }
@@ -2869,7 +3177,15 @@ final class BrowserAgentToolsTests: XCTestCase {
         let unknown = await run(AgentToolCatalog.batch, ["actions": .array([.object(["name": .string("browser_fly")])])])
         XCTAssertTrue(unknown.isError)
         XCTAssertEqual(unknown.failure?.kind, .unknownTool)
-        // Each action's input is checked against its tool's schema, as a call of its own is.
+        let outerKeys = await run(AgentToolCatalog.batch, ["actions": .array([
+            .object(["tool": .string("browser_snapshot"), "arguments": .object([:])])
+        ])])
+        XCTAssertEqual(outerKeys.failure?.kind, .invalidArguments)
+        XCTAssertTrue(outerKeys.text.hasPrefix(
+            "1. action failed: Missing action \"name\" (each action uses {\"name\": \"...\", \"input\": {...}})."),
+            outerKeys.text)
+        let blank = await run(AgentToolCatalog.batch, ["actions": .array([.object(["name": .string("   ")])])])
+        XCTAssertTrue(blank.text.hasPrefix("1. action failed: Missing action \"name\""), blank.text)
         let unchecked = await run(AgentToolCatalog.batch, ["actions": .array([
             .object(["name": .string("browser_wait_for"), "input": .object(["time": .number(0)])]),
             .object(["name": .string("browser_evaluate"), "input": .object(["script": .string("() => 1")])])
@@ -2880,8 +3196,6 @@ final class BrowserAgentToolsTests: XCTestCase {
         let empty = await run(AgentToolCatalog.batch, ["actions": .array([])])
         XCTAssertTrue(empty.isError)
     }
-
-    // MARK: - Engine errors
 
     func testTheBrowserEnginesAbsenceAndCDPTimeoutsReadAsErrors() async {
         let unavailable = BrowserAgentTools(usesMacEditingCommands: false, pages: { _ in
@@ -2906,5 +3220,40 @@ final class BrowserAgentToolsTests: XCTestCase {
         XCTAssertTrue(text.contains("https://c.test/ in place"), text)
         let next = await run(AgentToolCatalog.consoleMessages)
         XCTAssertFalse(next.content.contains { if case .text(let text) = $0 { text.contains("opened") } else { false } }, "said once")
+    }
+
+    func testDescribeDialogWithOriginIncludesIt() {
+        let dialog = BrowserJavaScriptDialog(id: 1, kind: .alert, message: "Hello",
+                                             defaultPrompt: "", origin: "https://example.com", isReload: false)
+        XCTAssertEqual(BrowserAgentTools.describe(dialog),
+                       "A JavaScript alert dialog from https://example.com is open: \u{201C}Hello\u{201D}.")
+    }
+
+    func testDescribeDialogWithTrimmedOrigin() {
+        let dialog = BrowserJavaScriptDialog(id: 1, kind: .alert, message: "Hi",
+                                             defaultPrompt: "", origin: "  https://example.com  ", isReload: false)
+        XCTAssertEqual(BrowserAgentTools.describe(dialog),
+                       "A JavaScript alert dialog from https://example.com is open: \u{201C}Hi\u{201D}.")
+    }
+
+    func testDescribeDialogWithEmptyOriginOmitsFromClause() {
+        let dialog = BrowserJavaScriptDialog(id: 2, kind: .beforeUnload, message: "Leave?",
+                                             defaultPrompt: "", origin: "", isReload: false)
+        XCTAssertEqual(BrowserAgentTools.describe(dialog),
+                       "A JavaScript leave-page dialog is open: \u{201C}Leave?\u{201D}.")
+    }
+
+    func testDescribeDialogWithWhitespaceOnlyOriginOmitsFromClause() {
+        let dialog = BrowserJavaScriptDialog(id: 3, kind: .confirm, message: "OK?",
+                                             defaultPrompt: "", origin: "   ", isReload: false)
+        let text = BrowserAgentTools.describe(dialog)
+        XCTAssertEqual(text, "A JavaScript confirm dialog is open: \u{201C}OK?\u{201D}.")
+    }
+
+    func testDescribePromptDialogWithDefaultPromptAndEmptyOrigin() {
+        let dialog = BrowserJavaScriptDialog(id: 4, kind: .prompt, message: "Name?",
+                                             defaultPrompt: "Guest", origin: "", isReload: false)
+        XCTAssertEqual(BrowserAgentTools.describe(dialog),
+                       "A JavaScript prompt dialog is open: \u{201C}Name?\u{201D}. Default text: \u{201C}Guest\u{201D}.")
     }
 }

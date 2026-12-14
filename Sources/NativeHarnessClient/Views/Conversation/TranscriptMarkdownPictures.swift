@@ -5,30 +5,12 @@ import Markdown
 import SwiftUI
 import UniformTypeIdentifiers
 
-// The pictures an answer's Markdown shows (`![alt](source)`), drawn where they stand between its words, as
-// the Codex and Claude apps draw an image an answer names. One picture is as wide as the conversation allows
-// and no larger than its own size; several in a row wrap, each at most 240 pt tall. A click opens the
-// message's pictures over the window (`openImageViewer`).
-//
-// Only an image on this Mac is drawn: a file (a path relative to the task's folder, absolute, `~/…` or a
-// `file:` address) or an inline `data:` image. Its size is read from its header first, so it takes its place
-// at once; its bitmap is decoded off the main thread while it is on screen and let go once it leaves, so a
-// long conversation holds only the pictures in view (and `TranscriptImageThumbnails`' bounded cache). A web
-// address is never fetched: the picture shows as a link to it, as a video does to its file.
-
-/// Where a picture's source leads, resolved as the window resolves a link (`TranscriptInlineContent.resolved`).
 enum TranscriptPictureTarget: Equatable {
-    /// An image file or an inline `data:` image, drawn in place.
     case image(URL)
-    /// A video file, played in place.
     case movie(URL)
-    /// A sound file, played in place.
     case audio(URL)
-    /// Any other file (a document): a link to it.
     case file(URL)
-    /// A web address: a link to it, fetched only when the person asks (`TranscriptWebImages`).
     case web(URL)
-    /// Nothing this Mac can show.
     case none
 
     init(_ source: String, workspace: URL?) {
@@ -38,9 +20,7 @@ enum TranscriptPictureTarget: Equatable {
             self = .image(url)
             return
         }
-        let escaped = trimmed.replacingOccurrences(of: "%(?![0-9A-Fa-f]{2})", with: "%25", options: .regularExpression)
-        guard let encoded = escaped.addingPercentEncoding(withAllowedCharacters: Self.linkCharacters),
-              let url = URL(string: encoded) else { self = .none; return }
+        guard let url = Self.linkURL(trimmed) else { self = .none; return }
         let file: URL
         switch url.scheme?.lowercased() {
         case "http", "https":
@@ -78,12 +58,18 @@ enum TranscriptPictureTarget: Equatable {
         }
     }
 
+    var isLocalFile: Bool {
+        switch self {
+        case let .image(url), let .movie(url), let .audio(url), let .file(url): url.isFileURL
+        case .web, .none: false
+        }
+    }
+
     var isImage: Bool {
         if case .image = self { return true }
         return false
     }
 
-    /// Whether it is drawn at a size of its own that a row may scale: an image or a video.
     var scales: Bool {
         switch self {
         case .image, .movie: true
@@ -91,14 +77,19 @@ enum TranscriptPictureTarget: Equatable {
         }
     }
 
+    static func linkURL(_ source: String) -> URL? {
+        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        let escaped = trimmed.replacingOccurrences(of: "%(?![0-9A-Fa-f]{2})", with: "%25", options: .regularExpression)
+        guard let encoded = escaped.addingPercentEncoding(withAllowedCharacters: linkCharacters) else { return nil }
+        return URL(string: encoded)
+    }
+
     private static let linkCharacters = CharacterSet(charactersIn:
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?#[]@!$&'()*+,;=%")
 }
 
-/// One block of an answer's pictures.
 struct TranscriptMarkdownPictures: View {
     let pictures: [TranscriptMarkdownPicture]
-    /// The whole message, whose pictures a click opens together.
     let fullSource: String
     let dialect: TranscriptMarkdownDialect
 
@@ -107,12 +98,11 @@ struct TranscriptMarkdownPictures: View {
     @Environment(\.openImageViewer) private var openImageViewer
     @Environment(\.pauseTranscriptFollowing) private var pauseFollowing
     @Environment(\.transcriptWebImages) private var webImages
+    @Environment(\.workspaceMarkdownDocument) private var fileMarkdown
+    @Environment(\.remoteMarkdownImages) private var remoteImages
 
-    /// A picture alone, as tall as this at most: a phone screenshot stays within a screenful.
     static let maximumHeight: CGFloat = 480
-    /// Each of several pictures in a row.
     static let maximumHeightOfSeveral: CGFloat = 240
-    /// Several pictures share a row while they stay at least this tall; past that the row wraps.
     static let minimumRowHeight: CGFloat = 140
 
     var body: some View {
@@ -121,29 +111,40 @@ struct TranscriptMarkdownPictures: View {
                               maximumHeight: (isOneOfSeveral ? Self.maximumHeightOfSeveral : Self.maximumHeight) * interfaceScale,
                               minimumHeight: Self.minimumRowHeight * interfaceScale) {
             ForEach(Array(pictures.enumerated()), id: \.offset) { _, picture in
-                let target = TranscriptPictureTarget(picture.source, workspace: workspaceURL)
-                TranscriptMarkdownPictureView(picture: picture, target: target,
-                                              isOneOfSeveral: isOneOfSeveral) { url in open(url) }
-                    .layoutValue(key: TranscriptPictureRows.Scales.self, value: target.scales)
+                if let remoteImages, let url = TranscriptPictureTarget.linkURL(picture.source), url.scheme == nil {
+                    RemoteMarkdownPicture(picture: picture, source: url, isOneOfSeveral: isOneOfSeveral,
+                                          load: remoteImages.load)
+                } else {
+                    let target = TranscriptPictureTarget(picture.source, workspace: workspaceURL)
+                    let shown = remoteImages != nil && target.isLocalFile ? .none : target
+                    TranscriptMarkdownPictureView(picture: picture, target: shown,
+                                                  isOneOfSeveral: isOneOfSeveral) { url in open(url) }
+                        .layoutValue(key: TranscriptPictureRows.Scales.self, value: shown.scales)
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// Opens the message's images over the window at `url`'s.
     private func open(_ url: URL) {
-        let items = Self.images(in: fullSource, dialect: dialect, workspace: workspaceURL, webImages: webImages)
+        let blocks = fileMarkdown?.blocks ?? TranscriptMarkdownDocument(fullSource, dialect: dialect).blocks
+        let items = Self.images(in: blocks, workspace: workspaceURL, webImages: webImages,
+                                allowsLocalFiles: remoteImages == nil)
         guard let index = items.firstIndex(where: { $0.url == url }) else { return }
         pauseFollowing()
         openImageViewer(ImageViewerRequest(
             items: items.map { ImageViewerItem(name: $0.name, source: .url($0.url)) }, index: index))
     }
 
-    /// The images a message's Markdown shows, in order, that this Mac can read: its files and inline images, and the
-    /// web images the person loaded.
     @MainActor
     static func images(in source: String, dialect: TranscriptMarkdownDialect, workspace: URL?,
                        webImages: TranscriptWebImages? = nil) -> [(name: String, url: URL)] {
+        images(in: TranscriptMarkdownDocument(source, dialect: dialect).blocks, workspace: workspace, webImages: webImages)
+    }
+
+    @MainActor
+    private static func images(in blocks: [TranscriptMarkdownBlock], workspace: URL?,
+                               webImages: TranscriptWebImages?, allowsLocalFiles: Bool = true) -> [(name: String, url: URL)] {
         var found: [(name: String, url: URL)] = []
         func visit(_ blocks: [TranscriptMarkdownBlock]) {
             for block in blocks {
@@ -152,7 +153,7 @@ struct TranscriptMarkdownPictures: View {
                     for picture in pictures {
                         let url: URL
                         switch TranscriptPictureTarget(picture.source, workspace: workspace) {
-                        case let .image(image): url = image
+                        case let .image(image) where allowsLocalFiles || !image.isFileURL: url = image
                         case let .web(web):
                             guard let loaded = webImages?.loaded(web) else { continue }
                             url = loaded
@@ -168,7 +169,7 @@ struct TranscriptMarkdownPictures: View {
                 }
             }
         }
-        visit(TranscriptMarkdownDocument(source, dialect: dialect).blocks)
+        visit(blocks)
         return found
     }
 }
@@ -180,7 +181,45 @@ extension TranscriptImageThumbnails.Preview {
     }
 }
 
-/// One picture: the image in place, or a link chip for what is not drawn.
+private struct RemoteMarkdownPicture: View {
+    let picture: TranscriptMarkdownPicture
+    let source: URL
+    let isOneOfSeveral: Bool
+    let load: @MainActor (URL) async -> URL?
+    @Environment(\.openImageViewer) private var openImageViewer
+    @State private var copy: URL?
+    @State private var isLoading = false
+    @State private var failed = false
+
+    var body: some View {
+        Group {
+            if let copy {
+                TranscriptMarkdownPictureView(picture: picture, target: .image(copy), isOneOfSeveral: isOneOfSeveral) { url in
+                    openImageViewer(ImageViewerRequest(items: [ImageViewerItem(name: picture.label, source: .url(url))], index: 0))
+                }
+            } else {
+                HStack(spacing: 8) {
+                    TranscriptPictureLink(name: picture.label, systemImage: "photo", help: picture.source, action: nil)
+                    if isLoading {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Button(L10n.string(failed ? "Try again" : "Load image")) { isLoading = true }
+                            .parityLinkButton()
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+                .task(id: isLoading) {
+                    guard isLoading else { return }
+                    copy = await load(source)
+                    failed = copy == nil
+                    isLoading = false
+                }
+            }
+        }
+        .layoutValue(key: TranscriptPictureRows.Scales.self, value: copy != nil)
+    }
+}
+
 private struct TranscriptMarkdownPictureView: View {
     let picture: TranscriptMarkdownPicture
     let target: TranscriptPictureTarget
@@ -190,7 +229,6 @@ private struct TranscriptMarkdownPictureView: View {
     @Environment(\.openURL) private var openURL
     @Environment(\.transcriptWorkspaceURL) private var workspaceURL
 
-    /// The link around the picture, resolved as the window resolves a link in the message's words.
     private var link: URL? {
         guard let written = picture.link else { return nil }
         let content = TranscriptInlineContent(markup: Document(parsing: "[link](<\(written)>)"))
@@ -218,12 +256,9 @@ private struct TranscriptMarkdownPictureView: View {
 
 }
 
-/// A web image: its name and host with "Load image" until the person asks for it, then the image drawn in place as a
-/// local one is. Without a conversation to keep it in, and for plain `http`, it stays a link.
 private struct TranscriptPictureWeb: View {
     let url: URL
     let name: String
-    /// The link around the picture, which a click on its name opens instead of the image's address.
     let link: URL?
     let isOneOfSeveral: Bool
     let open: (URL) -> Void
@@ -268,11 +303,9 @@ private struct TranscriptPictureWeb: View {
     }
 }
 
-/// An image file or inline image drawn at its own size within the conversation, and its name where it cannot be read.
 private struct TranscriptPictureImage: View {
     let url: URL
     let name: String
-    /// The link around the picture, which its menu offers.
     let link: URL?
     let isOneOfSeveral: Bool
     let open: () -> Void
@@ -318,7 +351,6 @@ private struct TranscriptPictureImage: View {
         }
     }
 
-    /// The image's size in points once read: nil while reading, `.some(nil)` when it is no image.
     private var size: CGSize?? {
         if let read, read.url == url { return read.size }
         return TranscriptImageThumbnails.shared.cachedPointSize(for: url).map { .some($0) }
@@ -336,7 +368,6 @@ private struct TranscriptPictureImage: View {
     }
 }
 
-/// A picture's bitmap, decoded while it is on screen and let go once it leaves.
 private struct TranscriptPictureBitmap: NSViewRepresentable {
     let url: URL
     let size: TranscriptImageThumbnails.Size
@@ -371,12 +402,10 @@ final class TranscriptPictureBitmapView: ConversationOnScreenView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    /// The button around the picture takes the clicks.
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override var wantsUpdateLayer: Bool { true }
 
-    /// Whether the picture's bitmap is drawn now.
     var isDrawn: Bool { layer?.contents != nil }
 
     func show(_ url: URL, size: TranscriptImageThumbnails.Size) {
@@ -413,8 +442,6 @@ final class TranscriptPictureBitmapView: ConversationOnScreenView {
     }
 }
 
-/// What a picture that is not drawn shows: its name, as a link to where it leads, or as a name alone when it leads
-/// nowhere this Mac can open (a file that is not there).
 private struct TranscriptPictureLink: View {
     let name: String
     let systemImage: String
@@ -462,10 +489,6 @@ private struct TranscriptPictureLink: View {
     }
 }
 
-/// Pictures in rows as wide as the message, each row's images at one height, so two screenshots side by side fill the
-/// row together instead of wrapping one under the other. A row takes pictures while they stay at least
-/// `minimumHeight` tall at the shared height, and is never taller than `maximumHeight` or than an image's own size.
-/// What does not scale (a link to a file) keeps its own size.
 struct TranscriptPictureRows: Layout {
     struct Scales: LayoutValueKey {
         static let defaultValue = false
@@ -527,7 +550,6 @@ struct TranscriptPictureRows: Layout {
                 let item = items[index]
                 let size: CGSize
                 if item.scales {
-                    // Never larger than its own size.
                     let height = min(shared, item.natural.height)
                     size = CGSize(width: (height * item.aspect).rounded(), height: height.rounded())
                 } else {
@@ -542,17 +564,16 @@ struct TranscriptPictureRows: Layout {
         return frames.sorted { $0.index < $1.index }
     }
 
-    /// The height the scaling pictures of `row` share to fill `width` together, at most `maximumHeight`.
     private func height(of row: [Int], items: [Item], width: CGFloat) -> CGFloat {
         let fixed = row.filter { !items[$0].scales }.reduce(0) { $0 + items[$1].natural.width }
         let aspects = row.filter { items[$0].scales }.reduce(0) { $0 + items[$1].aspect }
         let gaps = spacing * CGFloat(max(row.count - 1, 0))
+        guard fixed + gaps <= width else { return 0 }
         guard aspects > 0 else { return maximumHeight }
         return min(maximumHeight, max(0, width - fixed - gaps) / aspects)
     }
 }
 
-/// The video or sound playing in the conversation now: starting another pauses it, as one plays at a time.
 @MainActor
 final class TranscriptMediaPlayback {
     static let shared = TranscriptMediaPlayback()
@@ -565,8 +586,6 @@ final class TranscriptMediaPlayback {
     }
 }
 
-/// A video an answer names: its frame at its own size, with its length and a play button, until it is played in place.
-/// No player exists until then, and the frame is drawn only while it is on screen, as a picture's is.
 private struct TranscriptPictureMovie: View {
     let url: URL
     let name: String
@@ -609,7 +628,6 @@ private struct TranscriptPictureMovie: View {
                     .frame(width: min(maxHeight * 1.6, 360 * interfaceScale), height: maxHeight / 2)
                     .accessibilityLabel(name)
             default:
-                // Not a video this Mac can play: a link that opens it in the Files panel.
                 TranscriptPictureFileLink(url: url, name: name, systemImage: "play.rectangle")
             }
         }
@@ -653,7 +671,6 @@ private struct TranscriptPictureMovie: View {
     }
 }
 
-/// A sound an answer names: a row with its name and length, played in place.
 private struct TranscriptPictureSound: View {
     let url: URL
     let name: String
@@ -712,7 +729,6 @@ private struct TranscriptPictureSound: View {
     }
 }
 
-/// A file the conversation cannot play or draw, as a link that opens it in the Files panel.
 private struct TranscriptPictureFileLink: View {
     let url: URL
     let name: String
@@ -725,7 +741,6 @@ private struct TranscriptPictureFileLink: View {
     }
 }
 
-/// A length as a player shows it: 0:42, 3:05, 1:02:07.
 enum TranscriptMediaDuration {
     static func text(_ seconds: Double) -> String {
         let total = Int(seconds.rounded())

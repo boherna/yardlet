@@ -1,20 +1,16 @@
-# Opens a window build, measures it and types Korean through the Microsoft Korean IME into its composer, then
-# checks that Shift+Enter starts a new line there and sends nothing.
-# It writes screenshots, the window's own event log (YARDLET_QA_EVENT_LOG) and a summary to -OutDirectory.
-# Runs in Windows PowerShell 5.1, which has System.Drawing and the International module; the file stays
-# ASCII because 5.1 reads a script without a byte order mark in the system code page.
 param(
     [Parameter(Mandatory)] [string] $Executable,
     [Parameter(Mandatory)] [string] $Name,
-    [Parameter(Mandatory)] [string] $OutDirectory
+    [Parameter(Mandatory)] [string] $OutDirectory,
+    [version] $MinimumRuntime
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 New-Item -ItemType Directory -Force $OutDirectory | Out-Null
-# The window runs in its own folder, so it gets absolute paths.
 $OutDirectory = (Resolve-Path $OutDirectory).Path
 
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing, UIAutomationClient, UIAutomationTypes
+. (Join-Path $PSScriptRoot 'tray.ps1')
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -84,7 +80,6 @@ function Wait-For([scriptblock] $condition, [int] $seconds) {
 
 $summary = [ordered]@{ name = $Name }
 
-# The Korean keyboard, so the IME is there to switch to.
 $languages = Get-WinUserLanguageList
 if (-not ($languages | Where-Object { $_.LanguageTag -like 'ko*' })) {
     $languages.Add('ko-KR')
@@ -92,31 +87,27 @@ if (-not ($languages | Where-Object { $_.LanguageTag -like 'ko*' })) {
 }
 $summary.languages = ((Get-WinUserLanguageList) | ForEach-Object { "$($_.LanguageTag) [$($_.InputMethodTips -join ', ')]" }) -join '; '
 
-# A crash dump for a window that ends before it shows, read with the Windows SDK's debugger.
 $dumps = Join-Path $env:RUNNER_TEMP "$Name-dumps"
 $dumpKey = "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\$(Split-Path $Executable -Leaf)"
 New-Item -Force $dumpKey | Out-Null
 Set-ItemProperty $dumpKey DumpFolder $dumps
 Set-ItemProperty $dumpKey DumpType 2
 
-# Windows set to Seoul's time zone, which the app must read as Windows names it (Platform/Windows/WindowsTimeZone.swift);
-# the runner's own zone comes back at the end.
 $zoneBefore = (Get-TimeZone).Id
 Set-TimeZone -Id 'Korea Standard Time'
 
 $eventLog = Join-Path $OutDirectory "$Name-events.log"
 $env:YARDLET_QA_EVENT_LOG = $eventLog
 $started = Get-Date
-# A Swift fatal error says why on standard error, which a windowed process still inherits.
 $standardError = Join-Path $OutDirectory "$Name-stderr.txt"
 $process = Start-Process -FilePath $Executable -WorkingDirectory (Split-Path $Executable) -PassThru `
     -RedirectStandardError $standardError -RedirectStandardOutput (Join-Path $OutDirectory "$Name-stdout.txt")
+$null = $process.Handle
 $shown = Wait-For { $process.Refresh(); $process.HasExited -or $process.MainWindowHandle -ne [IntPtr]::Zero } 90
 if ($process.HasExited -or -not $shown) {
     $summary.result = if ($process.HasExited) { "exited with $($process.ExitCode) before showing a window" } else { 'no window within 90 seconds' }
     $summary.events = (Read-Events) -join ' | '
     if (Test-Path $standardError) { $summary.standardError = (Get-Content $standardError -Tail 20) -join "`n" }
-    # A crash before the window leaves its exception in the Application event log.
     $summary.eventViewer = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $started } -ErrorAction SilentlyContinue |
         Select-Object -First 6 | ForEach-Object { "$($_.ProviderName): $($_.Message)" }) -join "`n----`n"
     Save-Screen 'no-window'
@@ -139,20 +130,16 @@ $ready = Wait-For { (Read-Events) -contains 'ready' } 30
 $summary.ready = $ready
 $summary.readySeconds = [math]::Round(((Get-Date) - $started).TotalSeconds, 1)
 
-# Memory once the window has settled.
 Start-Sleep -Seconds 8
 $process.Refresh()
 $summary.workingSetMB = [math]::Round($process.WorkingSet64 / 1MB, 1)
 $summary.privateMB = [math]::Round($process.PrivateMemorySize64 / 1MB, 1)
 $summary.peakWorkingSetMB = [math]::Round($process.PeakWorkingSet64 / 1MB, 1)
-# Processor time while the window sits idle: a message loop that waits uses next to none.
 $busy = $process.TotalProcessorTime
 Start-Sleep -Seconds 5
 $process.Refresh()
 $summary.idleCpuMsIn5s = [math]::Round(($process.TotalProcessorTime - $busy).TotalMilliseconds)
 
-# What the process loaded, by where it came from; the app's folder and the language runtime are what
-# an installer has to carry.
 $appDirectory = Split-Path $Executable
 $groups = [ordered]@{ app = 0L; swiftRuntime = 0L; dotnetRuntime = 0L; windowsAppRuntime = 0L; system = 0L }
 $counts = [ordered]@{ app = 0; swiftRuntime = 0; dotnetRuntime = 0; windowsAppRuntime = 0; system = 0 }
@@ -173,23 +160,27 @@ foreach ($group in @($groups.Keys)) {
 }
 $loaded | Set-Content (Join-Path $OutDirectory "$Name-modules.txt") -Encoding UTF8
 
+if ($MinimumRuntime) {
+    $xaml = $process.Modules | Where-Object ModuleName -eq 'Microsoft.UI.Xaml.dll'
+    $summary.xamlPath = $xaml.FileName
+    $framework = Get-AppxPackage -Name "Microsoft.WindowsAppRuntime.$($MinimumRuntime.Major)" |
+        Where-Object { $_.Architecture -eq 'X64' -and (Join-Path $_.InstallLocation 'Microsoft.UI.Xaml.dll') -eq $xaml.FileName }
+    $summary.frameworkVersion = $framework.Version
+}
+
 $window = $process.MainWindowHandle
 $summary.foreground = [Desktop]::BringForward($window)
-# The window's top left corner at the screen's, so all of it is on the runner's small screen.
 [void][Desktop]::SetWindowPos($window, [IntPtr]::Zero, 0, 0, 0, 0, 0x0001 -bor 0x0004)
 Start-Sleep -Milliseconds 500
 Save-Screen 'window'
 
-# The second session in the sidebar, chosen as a screen reader would.
 try {
     $automation = [System.Windows.Automation.AutomationElement]::FromHandle($window)
     $listItem = New-Object System.Windows.Automation.PropertyCondition(
         [System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::ListItem)
-    # The tasks' rows, not Home above them nor Settings below.
     $sessionItems = @($automation.FindAll([System.Windows.Automation.TreeScope]::Descendants, $listItem) |
-        Where-Object { $_.Current.Name -notin @('Home', 'Settings') })
+        Where-Object { $_.Current.Name -notin @('Home', 'Archived tasks', 'Settings') })
     $summary.sidebarItems = $sessionItems.Count
-    # Each task's row is named by its title, not by its type.
     $summary.sidebarNames = @($sessionItems | ForEach-Object { $_.Current.Name }) -join ' / '
     $summary.sidebarUnnamed = @($sessionItems | Where-Object { $_.Current.Name -in @('NavigationViewItem', 'ListViewItem', '') }).Count
     if ($sessionItems.Count -ge 2) {
@@ -202,10 +193,6 @@ try {
 $summary.showing = @(Read-Events | Where-Object { $_ -like 'showing: *' }) -join ' / '
 Save-Screen 'selected'
 
-# Click into the composer, switch the window to the Korean keyboard and Hangul mode, and type
-# g k s r m f, which the IME composes as two syllables (U+D55C U+AE00), then press Enter. The runner
-# now and then drops injected keys before they reach the window; when no composition began, the
-# window is brought forward and the keys are typed once more.
 $processId = 0
 $thread = [Desktop]::GetWindowThreadProcessId($window, [ref] $processId)
 $korean = [Desktop]::LoadKeyboardLayout('00000412', 1)
@@ -238,11 +225,9 @@ $summary.tasks = @($events | Where-Object { $_ -like 'tasks:*' }) -join ' / '
 $summary.compositionEvents = @($events | Where-Object { $_ -like 'composition*' }).Count
 $summary.korean = if ($sent -contains $expected) { 'sent as typed' } elseif ($sent.Count) { 'sent, but not as typed' } else { 'nothing sent' }
 
-# Shift+Enter starts a new line in the composer and sends nothing; Send stands beside it.
 try {
     $automation = [System.Windows.Automation.AutomationElement]::FromHandle($window)
     $type = [System.Windows.Automation.AutomationElement]::ControlTypeProperty
-    # The composer, not the sidebar's search field above it.
     $edit = $automation.FindFirst([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.AndCondition(
         (New-Object System.Windows.Automation.PropertyCondition($type, [System.Windows.Automation.ControlType]::Edit)),
         (New-Object System.Windows.Automation.NotCondition((New-Object System.Windows.Automation.PropertyCondition(
@@ -266,15 +251,139 @@ try {
 } catch {
     $summary.shiftEnterError = "$_"
 }
+function Find-Exact($root, [string] $text, $type) {
+    $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.AndCondition(
+        (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $text)),
+        (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, $type)))))
+}
+
+function Select-Exact($root, [string] $text) {
+    $item = Find-Exact $root $text ([System.Windows.Automation.ControlType]::ListItem)
+    if (-not $item) { return $false }
+    $item.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    return $true
+}
+
+function Invoke-Exact($root, [string] $text, $type) {
+    $element = Find-Exact $root $text $type
+    if (-not $element) { return $false }
+    if ($element.GetSupportedPatterns() -contains [System.Windows.Automation.TogglePattern]::Pattern) {
+        $element.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle()
+    } else {
+        $element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    }
+    return $true
+}
+
+function Seen([string] $line) { @(Read-Events | Where-Object { $_ -eq $line }).Count -gt 0 }
+
+$button = [System.Windows.Automation.ControlType]::Button
+$menuItem = [System.Windows.Automation.ControlType]::MenuItem
+$sections = @()
+try {
+    $automation = [System.Windows.Automation.AutomationElement]::FromHandle($window)
+    [void][Desktop]::BringForward($window)
+    $archivedBefore = @(Read-Events | Where-Object { $_ -like 'archived: *' }).Count
+    [Desktop]::keybd_event(0x11, 0, 0, [UIntPtr]::Zero)
+    [Desktop]::keybd_event(0x10, 0, 0, [UIntPtr]::Zero)
+    [Desktop]::Press(0x41)
+    [Desktop]::keybd_event(0x10, 0, 2, [UIntPtr]::Zero)
+    [Desktop]::keybd_event(0x11, 0, 2, [UIntPtr]::Zero)
+    $archivedTitle = $null
+    if (Wait-For { @(Read-Events | Where-Object { $_ -like 'archived: *' }).Count -gt $archivedBefore } 5) {
+        $archivedTitle = (Read-Events | Where-Object { $_ -like 'archived: *' } | Select-Object -Last 1).Substring(10)
+    }
+    $summary.archivedTask = "$archivedTitle"
+    if (-not (Wait-For { Select-Exact $automation 'Archived tasks' } 10)) { throw 'no Archived tasks item' }
+    if (-not (Wait-For { Seen 'showing archived tasks' } 10)) { throw 'archived tasks not shown' }
+    [void](Wait-For { Read-Events | Where-Object { $_ -like 'archived tasks: *' } } 15)
+    $summary.archivedTasks = "$(Read-Events | Where-Object { $_ -like 'archived tasks: *' } | Select-Object -Last 1)"
+    Start-Sleep -Milliseconds 800
+    Save-Screen 'archived'
+    if ($archivedTitle) {
+        $row = $null
+        [void](Wait-For {
+            $script:row = @($automation.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+                (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+                    [System.Windows.Automation.ControlType]::ListItem))) |
+                Where-Object { $_.Current.Name.StartsWith("$archivedTitle, ") }) | Select-Object -Last 1
+            [bool]$script:row } 10)
+        if (-not $row) { throw "no archived row for $archivedTitle" }
+        $row.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+        if (-not (Wait-For { Seen "archived task shown: $archivedTitle" } 10)) { throw 'the archived task was not shown' }
+        Start-Sleep -Seconds 2
+        Save-Screen 'archived-preview'
+        if (-not (Wait-For { Invoke-Exact $automation "Unarchive $archivedTitle" $button } 10)) { throw 'no Unarchive button' }
+        if (-not (Wait-For { Seen "unarchived: $archivedTitle" } 20)) { throw 'the task was not unarchived' }
+        $summary.archiveRoundTrip = 'restored'
+        Start-Sleep -Seconds 1
+        Save-Screen 'unarchived'
+    }
+
+    if (-not (Wait-For { Select-Exact $automation 'Settings' } 10)) { throw 'no Settings item' }
+    if (-not (Wait-For { Seen 'showing settings' } 10)) { throw 'settings not shown' }
+    foreach ($section in @(@('General', 'general'), @('Appearance', 'appearance'), @('Harness Accounts', 'accounts'), @('Remote', 'remote'))) {
+        if (-not (Wait-For { Select-Exact $automation $section[0] } 10)) { throw "no $($section[0]) section" }
+        if (-not (Wait-For { Seen "settings section: $($section[1])" } 10)) { throw "$($section[0]) not shown" }
+        Start-Sleep -Milliseconds 1200
+        Save-Screen "settings-$($section[1])"
+        $sections += $section[1]
+        if ($section[1] -eq 'appearance') {
+            if ((Wait-For { Invoke-Exact $automation 'Theme' $button } 10) -and (Wait-For { Invoke-Exact $automation 'Dark' $menuItem } 10) -and
+                (Wait-For { Seen 'theme preference: dark' } 10)) {
+                Start-Sleep -Milliseconds 1200
+                Save-Screen 'settings-appearance-dark'
+                $summary.darkTheme = if (Seen 'theme: dark') { 'dark' } else { 'not applied' }
+                [void]((Wait-For { Invoke-Exact $automation 'Theme' $button } 10) -and (Wait-For { Invoke-Exact $automation 'System' $menuItem } 10))
+                [void](Wait-For { Seen 'theme preference: system' } 10)
+                Start-Sleep -Milliseconds 800
+            } else {
+                $summary.darkTheme = 'not chosen'
+            }
+        }
+    }
+} catch {
+    $summary.settingsError = "$_"
+    Save-Screen 'settings-error'
+}
+$summary.settingsSections = $sections -join ', '
+$summary.yardletAccount = "$(Read-Events | Where-Object { $_ -like 'yardlet account: *' } | Select-Object -Last 1)"
+$summary.links = "$(Read-Events | Where-Object { $_ -like 'links: *' } | Select-Object -First 2)"
+
 $summary.result = 'window shown'
+if ($summary.settingsError) { $summary.result = "settings and archived tasks: $($summary.settingsError)" }
+if ($summary.darkTheme -eq 'not applied') { $summary.result = "dark theme: $($summary.darkTheme)" }
 $summary.timeZone = "$(Read-Events | Where-Object { $_ -like 'time zone: *' } | Select-Object -First 1)"
 if ($summary.timeZone -ne 'time zone: Asia/Seoul') { $summary.result = "the app read another time zone: $($summary.timeZone)" }
 if ($summary.sidebarUnnamed) { $summary.result = "$($summary.sidebarUnnamed) task rows named for their type" }
 
 $process.Refresh()
 $summary.workingSetAfterTypingMB = [math]::Round($process.WorkingSet64 / 1MB, 1)
+$mainWindow = $process.MainWindowHandle
+$tray = [YardletTray]::Window($process.Id)
+$summary.trayIcon = if ($tray -eq [IntPtr]::Zero) { 'no tray window' } elseif ([YardletTray]::HasIcon($tray)) { 'shown' } else { 'not shown' }
 [void]$process.CloseMainWindow()
-if (-not $process.WaitForExit(10000)) { $process.Kill() }
+$hidden = Wait-For { $process.HasExited -or (-not [YardletTray]::IsWindowVisible($mainWindow) -and (Read-Events) -contains 'window: hidden to tray') } 10
+$summary.closeToTray = if ($process.HasExited) { 'quit' } elseif ($hidden) { 'hidden' } else { 'still shown' }
+if ($summary.closeToTray -eq 'hidden') {
+    [void][YardletTray]::Click($tray)
+    $summary.trayRestore = if (Wait-For { [YardletTray]::IsWindowVisible($mainWindow) } 10) { 'shown' } else { 'still hidden' }
+    Save-Screen 'restored-from-tray'
+    [void][YardletTray]::Quit($tray)
+}
+if (-not $process.WaitForExit(10000)) {
+    $process.Kill()
+    $summary.result = 'the app did not quit from the tray in time'
+} elseif ($process.ExitCode -ne 0) {
+    $summary.result = "the app exited with $($process.ExitCode)"
+}
+if ($summary.result -eq 'window shown' -and ($summary.trayIcon -ne 'shown' -or $summary.closeToTray -ne 'hidden' -or $summary.trayRestore -ne 'shown')) {
+    $summary.result = "tray: icon $($summary.trayIcon), close $($summary.closeToTray), restore $($summary.trayRestore)"
+}
+if (-not $ready) { $summary.result = 'the app did not become ready' }
+if ($MinimumRuntime -and (-not $framework -or [version]$framework.Version -lt $MinimumRuntime)) {
+    $summary.result = "expected XAML from runtime $MinimumRuntime or later, loaded $($summary.xamlPath)"
+}
 Set-TimeZone -Id $zoneBefore
 
 $summary | ConvertTo-Json | Set-Content (Join-Path $OutDirectory "$Name-summary.json") -Encoding UTF8

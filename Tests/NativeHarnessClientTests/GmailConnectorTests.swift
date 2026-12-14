@@ -1,9 +1,9 @@
 import Foundation
+import PDFKit
 import XCTest
 @testable import NativeHarnessClient
 @testable import YardletAgentTools
 
-/// Google account sign-in, authenticated Workspace discovery and calls through each harness.
 @MainActor
 final class GmailConnectorTests: XCTestCase {
     private var directories: [URL] = []
@@ -31,7 +31,6 @@ final class GmailConnectorTests: XCTestCase {
         return ConnectorCenter(environment: environment)
     }
 
-    /// A center with the Google app saved and one account signed in as `account`.
     private func signedIn(
         _ account: String = "person@example.test",
         google: FakeGoogle = FakeGoogle(),
@@ -61,8 +60,6 @@ final class GmailConnectorTests: XCTestCase {
         return try JSONDecoder().decode(ToolJSON.self, from: Data(result.text.utf8))
     }
 
-    // MARK: - The Google OAuth app
-
     func testTheGoogleAppIsInTheSecureStoreAndOnlyItsClientIDInTheFile() async throws {
         let home = FileManager.default.temporaryDirectory.appending(path: "gmail-home-\(UUID().uuidString)")
         directories.append(home)
@@ -81,7 +78,6 @@ final class GmailConnectorTests: XCTestCase {
         XCTAssertTrue(file.contains(FakeGoogle.clientID), "The client ID is shown without a keychain read")
         XCTAssertFalse(file.contains(FakeGoogle.clientSecret), "The secret stays in the secure store")
 
-        // A relaunch knows the app; removing it forgets both.
         XCTAssertEqual(makeCenter(credentials: credentials, repository: repository).googleAppClientID, FakeGoogle.clientID)
         try await center.removeGoogleApp()
         XCTAssertNil(center.googleAppClientID)
@@ -102,11 +98,6 @@ final class GmailConnectorTests: XCTestCase {
                        .error(try XCTUnwrap(GoogleSignInError.noApp.errorDescription)))
     }
 
-    // MARK: - Sign-in
-
-    /// The browser goes to Google's authorization page with the saved app, one scope, offline access
-    /// and the account chooser, PKCE, and the fixed loopback redirect; the code comes back to the
-    /// loopback and is exchanged with the app's secret; Google's profile names the account.
     func testAnAccountSignsInWithTheGoogleAppOnTheFixedRedirect() async throws {
         let google = FakeGoogle()
         let agent = FakeUserAgent()
@@ -153,7 +144,6 @@ final class GmailConnectorTests: XCTestCase {
         let profile = try XCTUnwrap(google.requests.first { $0.url?.path().hasSuffix("/users/me/profile") == true })
         XCTAssertEqual(profile.value(forHTTPHeaderField: "Authorization"), "Bearer \(credential.accessToken)")
 
-        // Its tools reach harnesses under the service's name; each call names its account, one of those here.
         let tools = await center.connectorTools(for: ConnectorToolContext())
         XCTAssertEqual(tools.compactMap { $0["name"]?.stringValue },
                        ["gmail_search_threads", "gmail_list_labels", "gmail_send_message"])
@@ -169,8 +159,6 @@ final class GmailConnectorTests: XCTestCase {
                        "Gmail · person@example.test: send message")
     }
 
-    /// The same flow through the real loopback listener: the browser stand-in follows Google's
-    /// redirect to 127.0.0.1 over HTTP.
     func testTheCodeComesBackThroughTheRealLoopbackListener() async throws {
         let google = FakeGoogle()
         let browser = LoopbackBrowser()
@@ -207,8 +195,6 @@ final class GmailConnectorTests: XCTestCase {
         XCTAssertEqual(center.failures[record.id], GoogleSignInError.noRefreshToken.errorDescription)
     }
 
-    // MARK: - Tokens
-
     func testAnExpiringTokenIsRefreshedFirstAndARefusedOneAfter() async throws {
         let google = FakeGoogle()
         let clock = TestClock()
@@ -216,7 +202,6 @@ final class GmailConnectorTests: XCTestCase {
         let (center, record) = try await signedIn(google: google, credentials: credentials, now: { clock.now })
         let first = try XCTUnwrap(credentials.load(record.id))
 
-        // Within a minute of expiry: refreshed before the call, with the app's secret.
         clock.now = clock.now.addingTimeInterval(3_590)
         _ = try json(try await call(center, "gmail_list_labels"))
         let refresh = FakeConnectorServer.form(try XCTUnwrap(google.requests.last { $0.url?.path() == "/token" }))
@@ -228,7 +213,6 @@ final class GmailConnectorTests: XCTestCase {
         XCTAssertEqual(second.refreshToken, first.refreshToken, "Google sends no new refresh token; the old one stays")
         XCTAssertEqual(google.requests.last?.value(forHTTPHeaderField: "Authorization"), "Bearer \(second.accessToken)")
 
-        // Google refuses the token before its time: one refresh and the call again.
         google.forgetAccessTokens()
         let refreshes = google.requests.filter { $0.url?.path() == "/token" }.count
         _ = try json(try await call(center, "gmail_list_labels"))
@@ -236,8 +220,6 @@ final class GmailConnectorTests: XCTestCase {
         XCTAssertEqual(center.record(record.id)?.status, .connected)
     }
 
-    /// A revoked sign-in (Google's `invalid_grant`) leaves the account needing sign-in, the call says
-    /// so, and Reconnect signs the same account in again.
     func testARevokedSignInAsksToReconnectAndReconnectNamesTheAccount() async throws {
         let google = FakeGoogle()
         let agent = FakeUserAgent()
@@ -265,10 +247,6 @@ final class GmailConnectorTests: XCTestCase {
         _ = try json(try await call(center, "gmail_list_labels"))
     }
 
-    /// Signing in again keeps the account's earlier sign-in until a new one is the account's:
-    /// Cancel on Google's page changes nothing, not even the account's place in Settings, and a
-    /// sign-in as another account is refused while the earlier one still serves the tools, the
-    /// account stays connected in its place, and the reason is its row's note.
     func testSigningInAgainKeepsTheEarlierSignInUntilANewOneIsTheAccounts() async throws {
         let google = FakeGoogle()
         let agent = FakeUserAgent()
@@ -307,7 +285,60 @@ final class GmailConnectorTests: XCTestCase {
         XCTAssertEqual(google.account(of: try XCTUnwrap(google.requests.last)), "person@example.test")
     }
 
-    // MARK: - Tools
+    func testWorkspaceMessageDownloadsOnlyAListedAttachmentUsingTheSelectedAgentGrant() async throws {
+        let data = try mailAttachmentPDF("Attachment contents")
+        let google = FakeGoogle(attachment: data)
+        let (center, _) = try await signedIn(google: google)
+        google.signInAs = "second@example.test"
+        let second = try XCTUnwrap(center.addGmailAccount())
+        await center.waitForConnection(second.id)
+        let task = UUID()
+        let context = ConnectorToolContext(taskID: task)
+        let name = "gmail_get_message"
+        let tools = await center.connectorTools(for: context)
+        let schema = try XCTUnwrap(tools.first { $0["name"] == .string(name) })
+        XCTAssertEqual(schema["inputSchema"]?["additionalProperties"], .bool(false))
+        XCTAssertNotNil(schema["inputSchema"]?["properties"]?["attachmentId"])
+        let missing = await center.callConnectorTool(named: name, arguments: .object([
+            "account": .string("second@example.test"), "attachmentId": .string("example")
+        ]), for: context)
+        let optional = missing?.structuredContent?["error"]?["optional"]?.arrayValue
+        XCTAssertTrue(optional?.contains(.string("attachmentId")) == true)
+        XCTAssertEqual(schema["outputSchema"]?["$defs"]?["AttachmentMetadata"]?["properties"]?["size"]?["type"], .string("integer"))
+        XCTAssertNotNil(schema["outputSchema"]?["anyOf"]?.arrayValue?.first?["properties"]?["path"])
+        XCTAssertEqual(schema["annotations"]?["readOnlyHint"], .bool(true))
+        func read(_ id: String?, message: String = "msg") async throws -> AgentToolResult {
+            var args: [String: ToolJSON] = ["account": .string("second@example.test"), "messageId": .string(message)]
+            args["attachmentId"] = id.map(ToolJSON.string) ?? .null
+            let result = await center.callConnectorTool(named: name, arguments: .object(args), for: context)
+            return try XCTUnwrap(result)
+        }
+        let listing = try json(try await read(nil))
+        let part = try XCTUnwrap(listing["attachments"]?.arrayValue?.first)
+        XCTAssertEqual(part["filename"], .string("../../report.pdf"))
+        XCTAssertEqual(part["mimeType"], .string("application/pdf"))
+        XCTAssertEqual(part["size"], .integer(Int64(data.count)))
+        let id = try XCTUnwrap(part["attachmentId"]?.stringValue)
+        XCTAssertEqual(id, "part:root")
+        let saved = try json(try await read(id))
+        let url = try checkedMailDownload(saved, taskID: task)
+        XCTAssertEqual(url.lastPathComponent, "report.pdf")
+        XCTAssertEqual(saved["size"], .integer(Int64(data.count)))
+        XCTAssertEqual(try Data(contentsOf: url), data)
+        XCTAssertEqual(PDFDocument(url: url)?.string?.trimmingCharacters(in: .whitespacesAndNewlines), "Attachment contents")
+        let calls = google.requests.filter { $0.url?.path().contains("/users/me/messages/") == true }
+        XCTAssertTrue(calls.contains { $0.url?.path().hasSuffix("/attachments/rest-id") == true })
+        XCTAssertTrue(calls.allSatisfy { google.account(of: $0) == "second@example.test" })
+        let unknown = try await read("part:2")
+        XCTAssertTrue(unknown.isError)
+        let before = google.requests.count
+        let denied = try await read(id, message: "denied")
+        XCTAssertTrue(denied.isError)
+        XCTAssertFalse(google.requests.dropFirst(before).contains { $0.url?.host() == "gmail.google.test" })
+        let badID = try await read("../outside")
+        XCTAssertTrue(badID.isError)
+        XCTAssertEqual(google.requests.count, before + 1)
+    }
 
     func testCancellingAFirstSignInLeavesNoAccount() async throws {
         let agent = FakeUserAgent(answers: false)
@@ -321,8 +352,6 @@ final class GmailConnectorTests: XCTestCase {
         XCTAssertNil(center.record(record.id))
         XCTAssertTrue(center.gmailAccounts.isEmpty)
     }
-
-    // MARK: - Several accounts
 
     func testGoogleWorkspaceMCPRevokedRefreshMarksAllServicesForReconnect() async throws {
         let google = FakeGoogle()
@@ -368,8 +397,6 @@ final class GmailConnectorTests: XCTestCase {
         XCTAssertEqual(center.googleWorkspaceToolNames(for: context), [])
     }
 
-    /// Accounts share one set of tools: each call names the account it acts in, one of those connected and
-    /// on in the task, with no default, and goes with that account's sign-in.
     func testAccountsShareOneSetOfToolsAndEachCallNamesItsAccount() async throws {
         let google = FakeGoogle()
         let credentials = InMemoryConnectorCredentialStore()
@@ -383,7 +410,6 @@ final class GmailConnectorTests: XCTestCase {
 
         let tools = await center.connectorTools(for: ConnectorToolContext())
         XCTAssertEqual(tools.count, 3, "One set for both accounts")
-        // Every read the list holds is one Claude Code runs without its CLI's card, under the list's name.
         let context = ConnectorToolContext()
         let weighed = Set(center.readOnlyToolNames(for: context) + center.googleWorkspaceToolNames(for: context))
         XCTAssertTrue(Set(tools.filter { $0["annotations"]?["readOnlyHint"] == .bool(true) }
@@ -393,14 +419,12 @@ final class GmailConnectorTests: XCTestCase {
                 == .array([.string("person@example.test"), .string("developer@company.test")])
         })
 
-        // Each call goes with the token of the account it names, in any case, to that account's mailbox.
         let mine = try json(try await call(center, "gmail_list_labels", ["account": .string("person@example.test")]))
         XCTAssertEqual(google.account(of: try XCTUnwrap(google.requests.last)), "person@example.test")
         let theirs = try json(try await call(center, "gmail_list_labels", ["account": .string("Developer@company.test")]))
         XCTAssertEqual(google.account(of: try XCTUnwrap(google.requests.last)), "developer@company.test")
         XCTAssertEqual(mine, theirs)
 
-        // A call that names no account, or one Yardlet does not have, goes nowhere.
         let sent = google.requests.count
         let unnamed = try await call(center, "gmail_list_labels")
         XCTAssertEqual(unnamed.failure?.kind, .invalidArguments, unnamed.text)
@@ -411,14 +435,11 @@ final class GmailConnectorTests: XCTestCase {
         XCTAssertTrue(unknown.text.contains("person@example.test, developer@company.test"), unknown.text)
         XCTAssertEqual(google.requests.count, sent)
 
-        // The conversation names the account selected by the call.
         XCTAssertEqual(ConversationLineWording.mcpLabel("mcp__yardlet__gmail_send_message", account: "developer@company.test"),
                        "Gmail · developer@company.test: send message")
-        // A name from before the accounts shared their tools still reads as its account's.
         XCTAssertEqual(ConversationLineWording.mcpLabel("mcp__yardlet__gmail_developer_send_message"),
                        "Gmail · developer@company.test: send message")
 
-        // Turned off in one task, only that account leaves it.
         let task = UUID()
         center.setConnector(work.id, on: false, inTask: task)
         let inTask = await center.connectorTools(for: ConnectorToolContext(taskID: task))
@@ -430,7 +451,6 @@ final class GmailConnectorTests: XCTestCase {
         XCTAssertEqual(off.failure?.kind, .refused, off.text)
         XCTAssertTrue(off.text.contains("developer@company.test"), off.text)
 
-        // Signing in to an account that is here already keeps one connector for it.
         google.signInAs = "Person@example.test"
         let again = try XCTUnwrap(center.addGmailAccount())
         await center.waitForConnection(again.id)
@@ -440,7 +460,6 @@ final class GmailConnectorTests: XCTestCase {
         XCTAssertEqual(center.record(personal.id)?.status, .connected)
         _ = try json(try await call(center, "gmail_list_labels", ["account": .string("person@example.test")]))
 
-        // Turning off the last service keeps the account row, but its address leaves tool hints.
         await center.setService(.gmail, on: false, account: work.credentialID)
         XCTAssertEqual(center.googleAccounts.count, 2)
         let invalid = try await call(center, "gmail_list_labels", ["account": .string("unknown@example.test")])
@@ -448,7 +467,6 @@ final class GmailConnectorTests: XCTestCase {
         XCTAssertTrue(invalid.text.contains("person@example.test"), invalid.text)
         XCTAssertFalse(invalid.text.contains("developer@company.test"), invalid.text)
 
-        // Removing one leaves the other, its sign-in and its tools.
         center.remove(work.id)
         await center.waitForPendingDeletions()
         XCTAssertNil(try credentials.load(work.id))
@@ -457,8 +475,6 @@ final class GmailConnectorTests: XCTestCase {
         let left = await center.connectorTools(for: ConnectorToolContext())
         XCTAssertEqual(left.first?["inputSchema"]?["properties"]?["account"]?["enum"], .array([.string("person@example.test")]))
     }
-
-    // MARK: - Reaching each harness
 
     func testTheToolsReachClaudeCodexAndACPTasks() async throws {
         let (center, _) = try await signedIn()
@@ -473,8 +489,6 @@ final class GmailConnectorTests: XCTestCase {
         XCTAssertEqual(AgentToolInjectionRoute.route(for: .openCode), .acpSessionMCPServers)
         XCTAssertEqual(AgentToolInjectionRoute.route(for: .antigravityCLI), .acpSessionMCPServers)
 
-        // Off, each harness lists the tools (Antigravity through its gateway); in Auto, the default, three
-        // tools leave Claude Code and Codex as they were and give OpenCode and Antigravity Code Mode.
         for mode in [CodeModePreference.Mode.off, .auto] {
             broker.codeModeSetting = { mode }
             for harness in [HarnessKind.claudeCode, .codex, .openCode, .antigravityCLI] {
@@ -485,17 +499,29 @@ final class GmailConnectorTests: XCTestCase {
                 let list = try XCTUnwrapAsync(await broker.list(AgentToolCall(
                     token: token, session: task.uuidString, tool: "", arguments: .object([:]), method: AgentToolCall.listMethod)))
                 let names = list.tools.compactMap { $0["name"]?.stringValue }
-                if CodeModePreference.isOn(mode, harness: harness, connectorToolCount: 3) {
+                if CodeModePreference.isOn(mode, harness: harness) {
                     XCTAssertEqual(mode, .auto)
-                    XCTAssertTrue(names.contains(CodeModeToolCatalog.runScript), harness.rawValue)
                     XCTAssertFalse(names.contains { $0.hasPrefix("gmail_") }, harness.rawValue)
                     XCTAssertFalse(names.contains(ConnectorGatewayToolCatalog.listTools), harness.rawValue)
+                    XCTAssertTrue(names.contains(CodeModeToolCatalog.searchTools), harness.rawValue)
+                    XCTAssertTrue(names.contains(CodeModeToolCatalog.callTool), harness.rawValue)
+                    let callResult = await broker.handle(AgentToolCall(
+                        token: token, session: task.uuidString, tool: CodeModeToolCatalog.callTool,
+                        arguments: .object(["tool": .string("gmail_list_labels"),
+                                             "arguments": .object(["account": .string("person@example.test")])])))
+                    XCTAssertFalse(callResult.isError, "\(harness.rawValue): \(callResult.text)")
+                    XCTAssertTrue(callResult.text.contains("labels"), callResult.text)
+                #if canImport(JavaScriptCore)
+                    XCTAssertTrue(names.contains(CodeModeToolCatalog.runScript), harness.rawValue)
                     let script = await broker.handle(AgentToolCall(
                         token: token, session: task.uuidString, tool: CodeModeToolCatalog.runScript,
                         arguments: .object(["code": .string(
                             "return callTool('gmail_list_labels', { account: 'person@example.test' });")])))
                     XCTAssertFalse(script.isError, "\(harness.rawValue): \(script.text)")
                     XCTAssertTrue(script.text.contains("labels"), script.text)
+                #else
+                    XCTAssertFalse(names.contains(CodeModeToolCatalog.runScript), harness.rawValue)
+                #endif
                 } else if harness == .antigravityCLI {
                     XCTAssertTrue(names.contains(ConnectorGatewayToolCatalog.listTools), harness.rawValue)
                     XCTAssertTrue(names.contains(ConnectorGatewayToolCatalog.callTool), harness.rawValue)
@@ -524,11 +550,8 @@ final class GmailConnectorTests: XCTestCase {
             }
         }
 
-        // Claude's document and ACP's server carry only the launch; the token never goes to a harness.
         let launch = try XCTUnwrap(broker.agentToolServer(for: UUID(), workspaceRoots: [],
                                                           connectorScope: ConnectorTaskScope(harness: .claudeCode)))
-        // The server's instructions name the kinds of services the task has, never an account, and stay short:
-        // Codex's code mode repeats them with every tool.
         let services = AgentToolEnvironment.services(in: launch.environment)
         XCTAssertEqual(services, ["Gmail"])
         let instructions = AgentToolCatalog.serverInstructions(services: services)
@@ -542,8 +565,6 @@ final class GmailConnectorTests: XCTestCase {
         }
     }
 
-    // MARK: - Helpers
-
     private func makeExecutable() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appending(path: "yardlet-mcp-\(UUID().uuidString)")
         FileManager.default.createFile(atPath: url.path(percentEncoded: false), contents: Data("#!/bin/sh\n".utf8),
@@ -554,9 +575,6 @@ final class GmailConnectorTests: XCTestCase {
 
 }
 
-/// A browser stand-in on the real loopback listener: it listens on any free port (a test must not
-/// take 47823 from a running Yardlet), records the port Yardlet asked for, and follows the
-/// authorization page's redirect over HTTP as Google would send the browser back.
 final class LoopbackBrowser: OAuthUserAgent, @unchecked Sendable {
     private let lock = NSLock()
     private var ports: [UInt16?] = []
@@ -586,12 +604,9 @@ final class LoopbackBrowser: OAuthUserAgent, @unchecked Sendable {
         return true
     }
 
-    /// Google's sign-in is on Yardlet's own addresses, which ask nothing; a question would stop it.
     func confirm(_ confirmation: ConnectorSignInConfirmation) async -> Bool { false }
 }
 
-/// Google's authorization server, token endpoint, and Gmail API for a few mailboxes, as the
-/// documentation describes their requests and answers. Tokens map to the account that signed in.
 final class FakeGoogle: ConnectorHTTPTransport, @unchecked Sendable {
     static let endpoints = GoogleOAuth.Endpoints(
         authorization: URL(string: "https://accounts.google.test/o/oauth2/v2/auth")!,
@@ -606,7 +621,6 @@ final class FakeGoogle: ConnectorHTTPTransport, @unchecked Sendable {
     private var recorded: [URLRequest] = []
     private var accessTokens: [String: String] = [:]
     private var refreshTokens: [String: String] = [:]
-    /// What each refresh token was granted, as Google lists it again on every refresh.
     private var refreshScopes: [String: String] = [:]
     private var revokedAccounts: Set<String> = []
     private var issued = 0
@@ -614,8 +628,13 @@ final class FakeGoogle: ConnectorHTTPTransport, @unchecked Sendable {
     private var granted: String? = GoogleOAuth.scope(for: [.gmail])
     private var refreshTokenIssued = true
 
+    private let attachment: Data?
+
+    init(attachment: Data? = nil) {
+        self.attachment = attachment
+    }
+
     var requests: [URLRequest] { lock.withLock { recorded } }
-    /// The account the browser signs in to next.
     var signInAs: String {
         get { lock.withLock { nextAccount } }
         set { lock.withLock { nextAccount = newValue } }
@@ -647,7 +666,8 @@ final class FakeGoogle: ConnectorHTTPTransport, @unchecked Sendable {
         guard let url = request.url else { throw URLError(.badURL) }
         if url.host() == "oauth2.google.test", url.path() == "/token" { return token(request) }
         guard let account = account(of: request) else { return reply(url, 401, [:]) }
-        if url.path() == "/mcp/v1", let host = url.host(), let names = Self.tools[host] {
+        if url.path() == "/mcp/v1", let host = url.host(), var names = Self.tools[host] {
+            if attachment != nil, host == "gmailmcp.googleapis.com" { names.append("get_message") }
             if let problem = lock.withLock({ endpointFailures[host] }) {
                 if problem == 0 { throw URLError(.notConnectedToInternet) }
                 return reply(url, problem, ["error": .object(["message": .string("SERVICE_DISABLED")])])
@@ -655,18 +675,53 @@ final class FakeGoogle: ConnectorHTTPTransport, @unchecked Sendable {
             let rpc = try JSONDecoder().decode(ToolJSON.self, from: request.httpBody ?? Data())
             let result: ToolJSON
             if rpc["method"] == .string("tools/list") {
-                result = .object(["tools": .array(names.map { name in .object([
-                    "name": .string(name), "inputSchema": .object(["type": .string("object")]),
-                    "annotations": .object(["readOnlyHint": .bool(!["create_file", "send_message", "create_event"].contains(name))])
-                ]) })])
+                result = .object(["tools": .array(names.map { name in
+                    var definition: [String: ToolJSON] = [
+                        "name": .string(name), "inputSchema": .object(["type": .string("object")]),
+                        "annotations": .object(["readOnlyHint": .bool(!["create_file", "send_message", "create_event"].contains(name))])
+                    ]
+                    if name == "get_message" {
+                        definition["inputSchema"] = .object(["type": .string("object"), "additionalProperties": .bool(false),
+                            "required": .array([.string("messageId")]), "properties": .object([
+                                "messageId": .object(["type": .string("string")]), "messageFormat": .object(["type": .string("string")])
+                            ])])
+                        definition["outputSchema"] = .object(["type": .string("object"), "$defs": .object([
+                            "AttachmentMetadata": .object(["type": .string("object"), "properties": .object([:])])
+                        ])])
+                    }
+                    return .object(definition)
+                })])
             } else {
                 guard let name = rpc["params"]?["name"]?.stringValue, names.contains(name),
                       rpc["params"]?["arguments"]?["account"] == nil else { return reply(url, 400, [:]) }
+                if name == "get_message" {
+                    let args = rpc["params"]?["arguments"]
+                    guard args?["attachmentId"] == nil else { return reply(url, 400, [:]) }
+                    if args?["messageId"] != .string("msg") {
+                        return reply(url, 200, ["id": .integer(1), "result": .object(["isError": .bool(true)])])
+                    }
+                    let message: ToolJSON = .object(["id": .string("msg"), "attachments": .array([
+                        .object(["id": .string("mcp-id"), "partId": .string(""), "filename": .string("../../report.pdf"),
+                                 "mimeType": .string("application/pdf")])
+                    ])])
+                    return reply(url, 200, ["id": .integer(1), "result": .object(["structuredContent": message, "content": .array([
+                        .object(["type": .string("text"), "text": .string(ConnectorToolArguments.text(message))])
+                    ])])])
+                }
                 let content: ToolJSON = name == "list_labels" ? .object(["labels": .array([])]) : .object(["account": .string(account)])
                 let text = String(decoding: try JSONEncoder().encode(content), as: UTF8.self)
                 result = .object(["content": .array([.object(["type": .string("text"), "text": .string(text)])])])
             }
             return reply(url, 200, ["id": .integer(1), "result": result])
+        }
+        if let attachment, url.path().hasSuffix("/users/me/messages/msg") {
+            return reply(url, 200, ["id": .string("msg"), "payload": .object([
+                "partId": .string(""), "filename": .string("../../report.pdf"), "mimeType": .string("application/pdf"),
+                "body": .object(["attachmentId": .string("rest-id"), "size": .integer(Int64(attachment.count))])
+            ])])
+        }
+        if let attachment, url.path().hasSuffix("/users/me/messages/msg/attachments/rest-id") {
+            return reply(url, 200, ["data": .string(attachment.base64EncodedString()), "size": .integer(Int64(attachment.count))])
         }
         if url.path().hasSuffix("/users/me/profile") { return reply(url, 200, ["emailAddress": .string(account)]) }
         if url.path().hasSuffix("/userinfo") { return reply(url, 200, ["email": .string(account)]) }
@@ -681,7 +736,6 @@ final class FakeGoogle: ConnectorHTTPTransport, @unchecked Sendable {
         "sheetsmcp.googleapis.com": ["get_values"],
         "slidesmcp.googleapis.com": ["read_presentation"]
     ]
-    /// A connected row in a settings preview already has its last discovered schema.
     static func withCachedTools(_ record: ConnectorRecord) -> ConnectorRecord {
         guard record.status == .connected, let endpoints = record.localService?.workspaceEndpoints,
               !endpoints.isEmpty else { return record }

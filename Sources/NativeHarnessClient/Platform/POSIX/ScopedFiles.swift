@@ -5,9 +5,6 @@ import Glibc
 #endif
 import Foundation
 
-/// openat/O_NOFOLLOW protects every descendant, including directories swapped during a
-/// live append. O_NONBLOCK plus fstat refuses FIFOs/devices before attempting a read.
-/// The Mac app's and the Linux host's, on the same POSIX calls.
 struct ScopedFiles {
     let root: URL
     func open(_ path: [String], directory: Bool) -> Int32 {
@@ -59,7 +56,30 @@ struct ScopedFiles {
         }
         return result
     }
-    /// The regular file at `path`, open for reading parts of it, nil when there is none.
+    func createPrivateFile(_ path: [String]) -> Bool {
+        guard let name = path.last, path.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("/") }) else {
+            return false
+        }
+        var fd = openRoot(root.path)
+        guard fd >= 0 else { return false }
+        let folders = Array(path.dropLast())
+        for (index, component) in folders.enumerated() {
+            let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+            var next = openat(fd, component, flags)
+            if next < 0, errno == ENOENT, index == folders.count - 1 {
+                if mkdirat(fd, component, 0o700) != 0, errno != EEXIST { close(fd); return false }
+                next = openat(fd, component, flags)
+            }
+            close(fd)
+            guard next >= 0 else { return false }
+            fd = next
+        }
+        let file = openat(fd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        close(fd)
+        guard file >= 0 else { return false }
+        close(file)
+        return true
+    }
     func openRegularFile(_ path: [String]) -> OpenFile? {
         let fd = open(path, directory: false)
         guard fd >= 0 else { return nil }
@@ -72,7 +92,6 @@ struct ScopedFiles {
     }
 }
 
-/// The root as it is, a link included; outside `ScopedFiles`, whose own `open` would hide the C library's.
 private func openRoot(_ path: String) -> Int32 {
     open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
 }

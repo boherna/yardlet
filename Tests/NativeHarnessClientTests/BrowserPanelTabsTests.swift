@@ -3,10 +3,6 @@ import SwiftUI
 import XCTest
 @testable import NativeHarnessClient
 
-/// Each of a task's browser tabs is a tab of its side panel, as in the Codex app (docs/BROWSER_HOST.md, section 3, "Tabs"):
-/// the panel's rules for them, a panel saved when one Browser tab held them, the panel and the browser
-/// engine keeping the same tabs, and the panel's tab strip drawn light and dark into
-/// `.build/browser-panel-tabs-render/`.
 @MainActor
 final class BrowserPanelTabsTests: XCTestCase {
     private typealias Navigation = TaskSurfaceNavigationProjection
@@ -15,22 +11,18 @@ final class BrowserPanelTabsTests: XCTestCase {
         var eventHandler: ((BrowserHostEvent) -> Void)?
         var sent: [BrowserHostCommand] = []
         private var open: [BrowserTabID] = []
-        /// Tabs whose pages ask before they are left, as a page with a beforeunload handler does.
         var asksBeforeLeaving: Set<BrowserTabID> = []
-        /// Tabs closed in the host, in order.
         private(set) var closedTabs: [BrowserTabID] = []
         func send(_ command: BrowserHostCommand) {
             sent.append(command)
             switch command {
             case .open(let tab, _, _, _): open.append(tab)
             case .close(let tab): close(tab, reporting: false)
-            // As the host: a page that asks puts its leave-page question, any other closes and says so.
             case .requestClose(let tab) where asksBeforeLeaving.contains(tab):
                 eventHandler?(.javaScriptDialog(tab: tab, dialog: BrowserJavaScriptDialog(
                     id: tab * 10, kind: .beforeUnload, message: "", defaultPrompt: "", origin: "", isReload: false)))
             case .requestClose(let tab): close(tab, reporting: true)
             case .javaScriptDialogResult(let tab, _, true, _) where asksBeforeLeaving.contains(tab): close(tab, reporting: true)
-            // As the host's `shutdown`: it closes every tab, each reporting `closed`, before it exits.
             case .shutdown: open.forEach { eventHandler?(.closed(tab: $0)) }
             default: break
             }
@@ -59,8 +51,6 @@ final class BrowserPanelTabsTests: XCTestCase {
         connection.closedTabs
     }
 
-    // MARK: - The panel's rules
-
     func testABrowserTabIsASidePanelTabOfItsOwn() throws {
         let key = UUID()
         XCTAssertEqual(Navigation.browserKey(inTab: id(key)), key)
@@ -70,8 +60,6 @@ final class BrowserPanelTabsTests: XCTestCase {
         XCTAssertFalse(Navigation.isTab("browser"))
         XCTAssertEqual(Navigation.placement(for: id(key)), .trailing)
 
-        // ⌘4: a new tab when the task has none, the panel hides on a browser tab, and from another tab
-        // the browser tab used last shows.
         let first = UUID(), second = UUID()
         var state = Navigation.toggledPanelState(current: .init(), targetID: "browser", newBrowserKey: first)
         XCTAssertEqual(state.trailingSurfaceID, id(first))
@@ -82,13 +70,11 @@ final class BrowserPanelTabsTests: XCTestCase {
         let onBrowser = Navigation.showing(id(first), in: state)
         XCTAssertNil(Navigation.toggledPanelState(current: onBrowser, targetID: "browser").trailingSurfaceID)
 
-        // New Tab to the Right and Duplicate go right after their tab.
         let right = UUID()
         state = Navigation.showingNewBrowserTab(right, after: id(first), in: state)
         XCTAssertEqual(state.trailingTabs, [id(first), id(right), id(second), "diff"])
         XCTAssertEqual(state.trailingSurfaceID, id(right))
 
-        // A tab the agent or a page opens joins after the browser tab before it, without showing.
         let agent = UUID()
         state = Navigation.addingBrowserTab(agent, after: second, in: state)
         XCTAssertEqual(state.trailingTabs, [id(first), id(right), id(second), id(agent), "diff"])
@@ -97,8 +83,6 @@ final class BrowserPanelTabsTests: XCTestCase {
         XCTAssertEqual(unanchored.trailingTabs.first, "files", "with no browser tab yet, at the end")
         XCTAssertEqual(unanchored.trailingSurfaceID, "files")
 
-        // The browser fronting a tab: a panel showing a browser tab shows it; one showing Review keeps
-        // Review and ⌘4 returns to the fronted tab; a hidden panel shows it when it opens again.
         XCTAssertEqual(Navigation.frontingBrowserTab(agent, in: state).trailingSurfaceID, id(agent))
         let review = Navigation.frontingBrowserTab(agent, in: Navigation.showing("diff", in: state))
         XCTAssertEqual(review.trailingSurfaceID, "diff")
@@ -107,7 +91,6 @@ final class BrowserPanelTabsTests: XCTestCase {
         XCTAssertNil(hidden.trailingSurfaceID)
         XCTAssertEqual(Navigation.reopenedTrailingTab(in: hidden), id(agent))
 
-        // A tab's menu closes several tabs by the rule for one.
         XCTAssertEqual(Navigation.otherTabs(than: id(second), in: state), [id(first), id(right), id(agent), "diff"])
         XCTAssertEqual(Navigation.tabs(rightOf: id(second), in: state), [id(agent), "diff"])
         let closedRight = Navigation.closingTrailingTabs(Navigation.tabs(rightOf: id(first), in: state), in: state)
@@ -117,8 +100,6 @@ final class BrowserPanelTabsTests: XCTestCase {
                      "the last tab closing hides the panel, a browser tab as any other")
     }
 
-    // MARK: - A panel saved when one Browser tab held the task's browser tabs
-
     func testAnOldBrowserTabBecomesOneSidePanelTabPerBrowserTabOnce() throws {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: testDefaultsSuite("BrowserPanelTabsTests")))
         let repository = UserDefaultsTaskWorkspaceRepository(defaults: defaults)
@@ -126,7 +107,6 @@ final class BrowserPanelTabsTests: XCTestCase {
         func save(_ json: String, for id: UUID) {
             defaults.set(Data(json.utf8), forKey: "Yardlet.taskWorkspace.\(id.uuidString)")
         }
-        // As a build before side-panel browser tabs saved them (`panelsRevision` 2).
         save(#"""
         {"version":1,"panelsRevision":2,
          "panels":{"trailingSurfaceID":"browser","isTerminalPresented":false,
@@ -168,10 +148,9 @@ final class BrowserPanelTabsTests: XCTestCase {
         XCTAssertEqual(store.state(for: closedBrowser).panels.trailingTabs, ["diff"],
                        "a Browser tab closed before stays closed")
 
-        // Saved under the new rules, it reads back the same, once.
         store.persistNow()
         let saved = try XCTUnwrap(repository.load(for: several))
-        XCTAssertEqual(saved.panelsRevision, TaskWorkspaceSnapshot.browserTabsPanelsRevision)
+        XCTAssertEqual(saved.panelsRevision, TaskWorkspaceSnapshot.fileTabsPanelsRevision)
         XCTAssertEqual(saved.browser?.pages?.map(\.key), keys)
         XCTAssertEqual(saved.browser?.tabs, ["https://a.test/", "https://b.test/", "https://c.test/"],
                        "a build before side-panel browser tabs still finds the pages")
@@ -180,15 +159,12 @@ final class BrowserPanelTabsTests: XCTestCase {
         XCTAssertEqual(restarted.panels, state.panels)
     }
 
-    // MARK: - The panel and the engine have the same tabs
-
     func testThePanelAndTheEngineKeepTheSameTabs() throws {
         let client = makeClient()
         let task = UUID()
         let store = TaskWorkspaceStore(browserClient: { client })
         let state = store.state(for: task)
 
-        // The launcher's Browser: a panel tab, which opens in the engine when its pane shows it.
         let first = try XCTUnwrap(state.openBrowserTab())
         XCTAssertEqual(state.panels.trailingSurfaceID, id(first))
         XCTAssertTrue(client.tabs(forSession: task).isEmpty, "nothing opens until the pane shows it")
@@ -199,7 +175,6 @@ final class BrowserPanelTabsTests: XCTestCase {
         connection.eventHandler?(.title(tab: firstTab.id, title: "First"))
         XCTAssertEqual(TaskSidePanelTabs.browserTab(first, in: state.browserTabs).title, "First")
 
-        // The agent opens a tab behind: it joins the panel after the first, which stays shown.
         let agentTab = try client.newTab(forSession: task, url: "https://agent.test/", viewport: .offscreenDefault,
                                          select: false)
         XCTAssertEqual(state.panels.trailingTabs, [id(first), id(agentTab.key)])
@@ -209,28 +184,22 @@ final class BrowserPanelTabsTests: XCTestCase {
         XCTAssertEqual(state.browserTabs.tab(agentTab.key)?.isLoading, true)
         XCTAssertEqual(state.browserTabs.tab(agentTab.key)?.favicon, Data([9]))
 
-        // The panel shows Review; the agent fronts its tab (browser_tab_select): Review stays, and ⌘4
-        // returns to the agent's tab.
         state.setPanels(Navigation.showing("diff", in: state.panels))
         agentTab.select()
         XCTAssertEqual(state.panels.trailingSurfaceID, "diff")
         state.setPanels(Navigation.toggledPanelState(current: state.panels, targetID: "browser"))
         XCTAssertEqual(state.panels.trailingSurfaceID, id(agentTab.key))
 
-        // Showing a tab fronts it for the agent's tools; the agent fronting one shows it.
         state.setPanels(Navigation.showing(id(first), in: state.panels))
         XCTAssertTrue(client.tab(forSession: task) === firstTab, "the tab the panel shows is the agent's default")
         agentTab.select()
         XCTAssertEqual(state.panels.trailingSurfaceID, id(agentTab.key))
 
-        // The agent closes the tab shown (browser_tab_close): the panel shows the tab the engine fronted.
         agentTab.close()
         XCTAssertEqual(state.panels.trailingTabs, [id(first), "diff"])
         XCTAssertEqual(state.panels.trailingSurfaceID, id(first))
         XCTAssertNil(state.browserTabs.tab(agentTab.key))
 
-        // A tab closed from the panel closes its page; the panel goes to the tab used before (Review),
-        // not to a browser neighbor.
         let third = try XCTUnwrap(state.openBrowserTab())
         let thirdTab = try XCTUnwrap(try state.openBrowserEngineTab(third, viewport: .offscreenDefault))
         state.setPanels(Navigation.showing("diff", in: state.panels))
@@ -242,8 +211,6 @@ final class BrowserPanelTabsTests: XCTestCase {
         XCTAssertEqual(state.panels.trailingTabs, [id(first), "diff"], "the closed tab does not come back")
         XCTAssertNil(client.tab(key: third, forSession: task))
 
-        // A page that asks before it is left keeps its tab while it asks, as Chrome's "Leave site?" does: Cancel
-        // keeps the tab and its page, Leave closes both and the panel goes to the tab used before.
         let asking = try XCTUnwrap(state.openBrowserTab())
         let askingTab = try XCTUnwrap(try state.openBrowserEngineTab(asking, viewport: .offscreenDefault))
         connection.asksBeforeLeaving.insert(askingTab.id)
@@ -261,28 +228,22 @@ final class BrowserPanelTabsTests: XCTestCase {
         XCTAssertNil(client.tab(key: asking, forSession: task))
         XCTAssertEqual(closed(), [agentTab.id, thirdTab.id, askingTab.id])
 
-        // Close Other Tabs from Review's menu closes the browser tab's page too.
         state.closeSidePanelTabs(Navigation.otherTabs(than: "diff", in: state.panels))
         XCTAssertEqual(state.panels.trailingTabs, ["diff"])
         XCTAssertTrue(client.tabs(forSession: task).isEmpty)
         XCTAssertEqual(closed(), [agentTab.id, thirdTab.id, askingTab.id, firstTab.id])
 
-        // ⌘⇧T opens the closed tab again as a new panel tab.
         try state.reopenClosedBrowserTab(viewport: .offscreenDefault)
         let reopened = try XCTUnwrap(client.tab(forSession: task))
         XCTAssertEqual(state.panels.trailingTabs, ["diff", id(reopened.key)])
         XCTAssertNotEqual(reopened.key, first)
 
-        // Nine tabs at most, as before.
         while Navigation.browserKeys(in: state.panels).count < BrowserHostClient.maxTabsPerSession {
             XCTAssertNotNil(state.openBrowserTab())
         }
         XCTAssertNil(state.openBrowserTab(), "a tenth does not open")
     }
 
-    /// The launcher and a new tab's start page offer the pages a task's tabs showed (docs/BROWSER_HOST.md, section 3,
-    /// "Start page"): closed tabs first, then pages the tabs moved on from, none a tab shows; never an address that
-    /// carries a value the vault filled; saved with the task; and with "Suggest pages on new tabs" off, nothing.
     func testATasksTabsOfferThePagesTheyShowedAgain() throws {
         let client = makeClient()
         client.carriesFilledValue = { $0.contains("hunter22") }
@@ -308,7 +269,6 @@ final class BrowserPanelTabsTests: XCTestCase {
         XCTAssertNotNil(offered[0].closed)
         XCTAssertFalse(state.browserTabs.visited.contains { $0.address.contains("hunter22") || $0.address.contains("pw@") })
 
-        // Opened again, a closed page is a page a tab shows; another task has its own.
         let third = try XCTUnwrap(state.openBrowserTab(address: "https://issues.test/42"))
         let thirdTab = try XCTUnwrap(try state.openBrowserEngineTab(third, viewport: .offscreenDefault))
         connection.eventHandler?(.address(tab: thirdTab.id, url: "https://issues.test/42"))
@@ -316,13 +276,11 @@ final class BrowserPanelTabsTests: XCTestCase {
         XCTAssertNil(state.browserTabs.visited.first { $0.address == "https://issues.test/42" }?.closed)
         XCTAssertTrue(store.state(for: UUID()).browserTabs.suggestedPages(limit: 6).isEmpty)
 
-        // Saved with the task, and read back with it.
         store.persistNow()
         let saved = try XCTUnwrap(repository.snapshots[task]?.browser?.visited)
         XCTAssertEqual(saved.map(\.address), state.browserTabs.visited.map(\.address))
         XCTAssertEqual(TaskWorkspaceState(snapshot: try XCTUnwrap(repository.snapshots[task])).browserTabs.visited, saved)
 
-        // Turned off: nothing is kept or offered, and the task's next save drops what it kept.
         UserDefaults.yardlet.set(false, forKey: BrowserPageSuggestionPreference.key)
         defer { UserDefaults.yardlet.removeObject(forKey: BrowserPageSuggestionPreference.key) }
         connection.eventHandler?(.address(tab: firstTab.id, url: "https://docs.test/later"))
@@ -356,6 +314,20 @@ final class BrowserPanelTabsTests: XCTestCase {
         await model.shutdown()
     }
 
+    func testALocalPageOpensInANewShownTab() throws {
+        let client = makeClient()
+        let state = TaskWorkspaceStore(browserClient: { client }).state(for: UUID())
+        let page = URL(filePath: "/tmp/site/index.html")
+        XCTAssertTrue(state.openBrowserPage(page))
+        let key = try XCTUnwrap(Navigation.browserKeys(in: state.panels).last)
+        XCTAssertEqual(state.panels.trailingSurfaceID, id(key))
+        _ = try XCTUnwrap(try state.openBrowserEngineTab(key, viewport: .offscreenDefault))
+        XCTAssertTrue(BrowserURLPolicy.isAllowed(page.absoluteString))
+        XCTAssertTrue(connection.sent.contains { command in
+            if case .open(_, "file:///tmp/site/index.html", _, _) = command { return true } else { return false }
+        })
+    }
+
     func testTabsLostWithTheHostStayAsTabsAndComeBackTogether() throws {
         let client = makeClient()
         let task = UUID()
@@ -371,7 +343,6 @@ final class BrowserPanelTabsTests: XCTestCase {
         connection.eventHandler?(.terminated(reason: "crashed"))
         XCTAssertEqual(state.panels, panels, "the panel keeps the tabs the host lost")
 
-        // Showing one opens them all again under their keys, the one shown in front.
         state.setPanels(Navigation.showing(id(first), in: state.panels))
         let shown = try XCTUnwrap(try state.openBrowserEngineTab(first, viewport: .offscreenDefault))
         XCTAssertEqual(client.tabs(forSession: task).map(\.key), [first, second])
@@ -389,9 +360,6 @@ final class BrowserPanelTabsTests: XCTestCase {
         let first = try XCTUnwrap(state.openBrowserTab(address: "https://a.test/"))
         let blank = try XCTUnwrap(state.openBrowserTab())
         let second = try XCTUnwrap(state.openBrowserTab(address: "https://b.test/"))
-        // Showing one opens the saved pages together and the agent opens another: all three are open in
-        // the engine as Yardlet quits, and its host closes them on its way out. They are lost with the
-        // host, not closed, and saved as the task's tabs (2026-10-25, the panel lost them).
         let shown = try XCTUnwrap(try state.openBrowserEngineTab(first, viewport: .offscreenDefault))
         connection.eventHandler?(.address(tab: shown.id, url: "https://a.test/next"))
         let agentTab = try before.newTab(forSession: task, url: "https://c.test/", viewport: .offscreenDefault,
@@ -403,7 +371,6 @@ final class BrowserPanelTabsTests: XCTestCase {
         store.persistNow()
         let c = agentTab.key
 
-        // Yardlet starts again: the panel's tabs are there, with no page open yet.
         let after = makeClient()
         let restarted = TaskWorkspaceStore(repository: repository, browserClient: { after })
         let tabs = BrowserAgentTabs { after }
@@ -417,10 +384,6 @@ final class BrowserPanelTabsTests: XCTestCase {
                        ["https://a.test/next", "https://b.test/", "https://c.test/"], "each at the page it showed")
         XCTAssertTrue(after.tabs(forSession: task).isEmpty)
 
-        // The agent's first call opens them, the one used last in front: listing them too, so the ids
-        // it lists are ones the other tools take. Only the one in front loads its page; the others load
-        // as a tool names them or selects them.
-        // The pages the new host was asked to open (each host start has a connection of its own).
         let loaded: () -> [String] = {
             self.connection.sent.compactMap { command -> String? in
                 if case .open(_, let url, _, _) = command { url } else { nil }
@@ -437,7 +400,6 @@ final class BrowserPanelTabsTests: XCTestCase {
         XCTAssertEqual(loaded(), ["https://b.test/", "https://a.test/next", "https://c.test/"])
         XCTAssertEqual(Navigation.browserKeys(in: restored.panels), [first, blank, second, c], "the same panel tabs")
 
-        // The blank tab opens when shown, between the first two.
         _ = try restored.openBrowserEngineTab(blank, viewport: .offscreenDefault)
         XCTAssertEqual(after.tabs(forSession: task).map(\.key), [first, blank, second, c])
     }
@@ -466,11 +428,6 @@ final class BrowserPanelTabsTests: XCTestCase {
         XCTAssertEqual(connection.sent.count, sent, "nothing reaches the host; the pages go on")
     }
 
-    // MARK: - Drawn
-
-    /// The launcher's Browser opens a blank tab with its address field ready. As in Chrome, a field the
-    /// person has not typed in follows the page another opens there (the agent's browser_navigate); one
-    /// they typed in keeps their text.
     func testANewTabsAddressFieldFollowsThePageUntilThePersonTypes() throws {
         let client = makeClient()
         let task = UUID()
@@ -498,9 +455,6 @@ final class BrowserPanelTabsTests: XCTestCase {
         XCTAssertEqual(controller.addressInput, "http://localhost:3100/erp/next")
     }
 
-    /// What the panel shows of a link and offers from the page's menu keeps the vault's values and local files in: a
-    /// link address that carries a filled password shows no status and its menu action stops with the notice, a long
-    /// address is cut, and only a `file:` page offers `file:` links; `javascript:` and other schemes are never offered.
     func testThePagesStatusAndMenuKeepFilledValuesAndLocalFilesIn() throws {
         let client = makeClient()
         client.carriesFilledValue = { $0.contains("s3cret") }
@@ -546,15 +500,10 @@ final class BrowserPanelTabsTests: XCTestCase {
         controller.pageMenuItems(for: secretSearch).following.first?.action?()
         XCTAssertFalse(connection.sent.dropFirst(sent).contains { if case .open = $0 { true } else { false } })
 
-        // A file: page's own files are offered, as Chromium lets a local page link to them.
         connection.eventHandler?(.address(tab: tab.id, url: "file:///Users/a/page.html"))
         XCTAssertEqual(offered(BrowserContextMenu(id: 1, x: 0, y: 0, items: [], linkURL: "file:///Users/a/next.html")).count, 2)
     }
 
-    /// The pane shows the tab the panel shows however quickly the panel changes: it follows the
-    /// workspace itself. Through SwiftUI's `onChange(of:)`, which runs once a frame, a second change
-    /// before the window drew again left the pane on a tab the panel had left (the browser QA's window,
-    /// which is never drawn, hit it in most runs).
     func testThePaneFollowsThePanelWithoutTheWindowDrawing() async throws {
         let client = makeClient()
         let task = UUID()
@@ -567,7 +516,6 @@ final class BrowserPanelTabsTests: XCTestCase {
         defer { withExtendedLifetime(window) {} }
         controller.attach(view)
 
-        // The agent opens a tab in front and closes it, then ⌘T, with nothing drawn in between.
         let agentTab = try client.newTab(forSession: task, url: "https://agent.test/", viewport: .offscreenDefault,
                                          select: true)
         agentTab.close()
@@ -578,9 +526,6 @@ final class BrowserPanelTabsTests: XCTestCase {
         XCTAssertTrue(controller.isEditingAddress, "a new tab's address field is ready")
     }
 
-    /// A task's views out of the window, kept while another task shows (`TaskSurfaceHostings`), show no tab: the
-    /// panel lets its tab go as a tab no panel shows, so the memory saver's discard stands, and takes it again when
-    /// the task shows, its page loading again. A kept panel held its tab, which the saver then never discarded.
     func testAPanelOutOfTheWindowLetsItsTabGoUntilItIsBack() throws {
         let client = makeClient()
         client.isMemorySaverOn = true
@@ -612,10 +557,6 @@ final class BrowserPanelTabsTests: XCTestCase {
         XCTAssertFalse(tab.isPanelAttached)
     }
 
-    /// The same task's views drawn twice, as the app does: kept out of the window (the task shown alone before, made
-    /// first) while a split view's pane shows the task. Both panels follow the side panel; only the one in the window
-    /// opens and shows the tabs. Before, the kept panel took each tab's handlers and frames, so the shown panel kept
-    /// the previous tab's picture and went white when a tab closed, and it opened new tabs itself.
     func testAKeptPanelLeavesTheShownPanelItsTabs() async throws {
         let client = makeClient()
         let task = UUID()
@@ -635,7 +576,6 @@ final class BrowserPanelTabsTests: XCTestCase {
         try await waitUntil { kept.tab === firstTab }
         XCTAssertTrue(firstTab.panel === shown)
 
-        // A new tab (+ or ⌘T): the shown panel opens it at its own size, its address field ready.
         let second = try XCTUnwrap(workspace.openBrowserTab())
         try await waitUntil { shown.key == second && kept.key == second && shown.tab != nil }
         let secondTab = try XCTUnwrap(shown.tab)
@@ -648,7 +588,6 @@ final class BrowserPanelTabsTests: XCTestCase {
         }
         XCTAssertEqual(opened.map(\.width), [800], "opened at the shown panel's size")
 
-        // Back and forth: the tab shown is the shown panel's each time.
         for (key, tab) in [(first, firstTab), (second, secondTab), (first, firstTab)] {
             workspace.setPanels(Navigation.showing(id(key), in: workspace.panels))
             try await waitUntil { shown.tab === tab && kept.tab === tab }
@@ -658,7 +597,6 @@ final class BrowserPanelTabsTests: XCTestCase {
             XCTAssertNil(keptView.tabID)
         }
 
-        // The second tab closes from the panel: the shown panel shows the first again.
         workspace.setPanels(Navigation.showing(id(second), in: workspace.panels))
         try await waitUntil { shown.tab === secondTab }
         workspace.closeSidePanelTabs([id(second)])
@@ -668,8 +606,6 @@ final class BrowserPanelTabsTests: XCTestCase {
         XCTAssertEqual(view.tabID, firstTab.id)
     }
 
-    /// A panel that does not show the tab (kept out of the window) leaves the shown panel's handlers and keyboard alone
-    /// when it lets the tab go or its view's keyboard changes.
     func testAPanelThatDoesNotShowTheTabLeavesItsHandlers() async throws {
         let client = makeClient()
         let task = UUID()
@@ -684,7 +620,6 @@ final class BrowserPanelTabsTests: XCTestCase {
         let tab = try XCTUnwrap(client.tab(key: key, forSession: task))
         client.setPanelKeyboard(true, on: tab)
 
-        // A second panel of the task shows it, then leaves the window: the first takes it again from its window.
         let other = BrowserHostPaneController(session: task, key: key, workspace: workspace, client: client)
         let otherView = BrowserHostView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
         let otherWindow = NSWindow(contentRect: otherView.frame, styleMask: [.borderless], backing: .buffered, defer: false)
@@ -707,8 +642,6 @@ final class BrowserPanelTabsTests: XCTestCase {
         XCTAssertEqual(view.tabID, tab.id)
     }
 
-    /// The host ends while the task's views are out of the window: back in it, the panel opens its tab again, not an
-    /// empty page with nothing to retry.
     func testAPanelBackInTheWindowOpensATabTheHostLost() async throws {
         let client = makeClient()
         let task = UUID()
@@ -736,9 +669,6 @@ final class BrowserPanelTabsTests: XCTestCase {
         XCTAssertTrue(connection.sent.contains { if case .open(tab.id, _, _, _) = $0 { true } else { false } })
     }
 
-    /// A tab a remote device sized while its panel's view was out of the window keeps that size when the view comes back
-    /// to a window resized meanwhile: the view reports its new size before the panel shows the tab again, and no resize
-    /// to the view's size goes.
     func testAPanelBackInTheWindowKeepsAnEmulatedViewport() async throws {
         let answering = AnsweringHostConnection()
         let client = BrowserHostClient(idleGrace: .seconds(60)) { answering }
@@ -755,7 +685,6 @@ final class BrowserPanelTabsTests: XCTestCase {
         controller.attach(view)
         let tab = try XCTUnwrap(client.tab(key: key, forSession: task))
 
-        // While the task's views are out of the window, a remote device sizes the tab and the window is resized.
         view.removeFromSuperview()
         tab.sizeForRemote(BrowserViewportEmulation(width: 390, height: 844, mobile: true, owner: .remote))
         await tab.waitForEmulation()
@@ -786,14 +715,12 @@ final class BrowserPanelTabsTests: XCTestCase {
         controller.attach(view)
         let tab = try XCTUnwrap(client.tab(key: key, forSession: task))
 
-        // Remote phone emulates the tab while the host panel is attached.
         tab.sizeForRemote(BrowserViewportEmulation(width: 390, height: 844, mobile: true, owner: .remote))
         await tab.waitForEmulation()
         XCTAssertEqual(tab.viewport?.width, 390)
         XCTAssertEqual(tab.viewport?.height, 844)
         XCTAssertEqual(tab.viewport?.scale, 2)
 
-        // Detaching the host panel must not emit a host-bounds resize that clobbers the active remote width.
         let sentBefore = answering.sent.count
         controller.detach()
         let resizesAfterRelease = answering.sent.dropFirst(sentBefore).compactMap { command -> BrowserViewport? in
@@ -813,17 +740,23 @@ final class BrowserPanelTabsTests: XCTestCase {
         tabs.update(keys[1], address: "http://localhost:3000/", title: "", favicon: nil, isLoading: false)
         tabs.update(keys[2], address: "https://example.com/", title: "Example Domain", favicon: nil, isLoading: true)
         tabs.update(keys[3], address: nil, title: "about:blank", favicon: nil, isLoading: false)
+        tabs.mark(keys[0], wait: nil, site: nil, isAgentUsing: false, audio: .playing)
+        tabs.mark(keys[1], wait: nil, site: nil, isAgentUsing: false, audio: .muted, isMuted: true)
+        tabs.mark(keys[2], wait: nil, site: nil, isAgentUsing: false, isMuted: true)
+        let muting = MuteRecorder()
         let ids = keys.map(id)
         let titles = keys.map { TaskSidePanelTabs.browserTab($0, in: tabs).title }
         XCTAssertEqual(titles, ["example/yardlet", "localhost", "Example Domain", L10n.string("New tab")])
-        let review = try XCTUnwrap(TaskSidePanelTabs.tab("diff", selectedFilePath: nil))
+        let review = try XCTUnwrap(TaskSidePanelTabs.tab("diff"))
         let navigation = WorkSurfaceNavigation(
             tabs: [review] + keys.map { TaskSidePanelTabs.browserTab($0, in: tabs) },
             activeID: ids[0],
             choices: TaskSidePanelTabs.choices(canOpenSideChat: true),
             select: { _ in }, open: { _ in }, closeTab: { _ in }, closeTabs: { _ in }, closePanel: {},
             browserMenu: BrowserTabMenuActions(address: { _ in nil }, isOpen: { _ in true }, newTabToTheRight: { _ in },
-                                               reload: { _ in }, duplicate: { _ in }))
+                                               reload: { _ in }, duplicate: { _ in },
+                                               setMuted: { key, muted in muting.calls.append((key, muted)) },
+                                               canMute: { _ in true }))
         for appearance in WindowlessRender.Appearance.allCases {
             let header = WorkSurfaceHeader(title: titles[0], systemName: "globe", favicon: Self.icon(.systemPurple),
                                            workspaceURL: URL(filePath: "/tmp/yardlet"), status: L10n.string("Ready"),
@@ -837,11 +770,28 @@ final class BrowserPanelTabsTests: XCTestCase {
             let labels = host.accessibilityElements().map(\.label)
             for title in titles.dropFirst() { XCTAssertTrue(labels.contains(title), "tab \(title): \(labels)") }
             XCTAssertTrue(labels.contains(L10n.string("Review")))
+            XCTAssertTrue(labels.contains(L10n.format("Mute tab %@", titles[0])), "\(labels)")
+            XCTAssertTrue(labels.contains(L10n.format("Unmute tab %@", titles[1])), "\(labels)")
+            XCTAssertFalse(labels.contains(L10n.format("Unmute tab %@", titles[2])), "a silent muted tab shows no speaker")
+            XCTAssertFalse(labels.contains(L10n.format("Mute tab %@", titles[3])), "a silent tab shows no speaker")
+            for (index, muted) in [(2, true), (3, false)] {
+                let menu = try host.contextMenu(forAccessibilityLabel: titles[index])
+                let item = try XCTUnwrap(menu.items.first { [L10n.string("Mute Tab"), L10n.string("Unmute Tab")].contains($0.title) },
+                                         "\(menu.items.map(\.title))")
+                XCTAssertEqual(item.title, L10n.string(muted ? "Unmute Tab" : "Mute Tab"), titles[index])
+                muting.calls.removeAll()
+                menu.performActionForItem(at: menu.index(of: item))
+                XCTAssertEqual(muting.calls.map(\.0), [keys[index]])
+                XCTAssertEqual(muting.calls.map(\.1), [!muted], titles[index])
+            }
             host.close()
         }
     }
 
-    /// A 32-pixel page icon.
+    @MainActor final class MuteRecorder {
+        var calls: [(UUID, Bool)] = []
+    }
+
     static func icon(_ color: NSColor) -> Data {
         let image = NSImage(size: NSSize(width: 32, height: 32), flipped: false) { rect in
             color.setFill()

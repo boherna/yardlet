@@ -3,8 +3,6 @@ import SwiftUI
 import XCTest
 @testable import NativeHarnessClient
 
-/// Help › Report a Problem… opens GitHub's bug report form with only environment facts filled in, and
-/// from an error card that error's message with what would identify the person taken out.
 @MainActor final class ProblemReportTests: XCTestCase {
     private let facts = ProblemReport.Facts(
         yardlet: "0.11.10 (32), commit 1c1a2901", macOS: "macOS 26.1 (25B78)", isAppleSilicon: true,
@@ -29,7 +27,6 @@ import XCTest
             Claude Code exited: /Users/jdoe/.local/bin/claude could not read /Users/shared-mac/work/plan.md \
             for jane.doe+work@example.com (Jane Doe, jdoe) with key sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789 C++
             """
-        // Hardened fork: the error's message stays out of the address; the redaction is still kept for any later use.
         let url = ProblemReport.url(facts: facts, problem: .init(harness: "Claude Code", message: message),
                                     redaction: redaction)
         let report = try fields(url)
@@ -51,8 +48,6 @@ import XCTest
 
 }
 
-/// The error card and the new-task start failure offer the same form and the private report, drawn in an unshown window into
-/// `.build/report-a-problem-qa`. They draw in the Mac's language; `QA_LANGUAGE` names the files.
 @MainActor final class ProblemReportRenderingTests: XCTestCase {
     func testErrorsOfferTheReportWithTheirMessage() throws {
         let directory = try WindowlessRender.directory("report-a-problem-qa")
@@ -84,12 +79,12 @@ import XCTest
                 XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Report a Problem…")))
                 XCTAssertEqual(reported.map(\.0), [.codex])
                 XCTAssertEqual(reported.map(\.1), [message])
-                // The private report names the error's kind and the agent, never its message.
                 XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Send problem report")))
                 XCTAssertEqual(sent.map(\.kind), [.problem])
                 XCTAssertEqual(sent.first?.harness, HarnessKind.codex.displayName)
                 XCTAssertEqual(sent.first?.failure, .init(kind: "actionFailed", code: nil))
                 XCTAssertEqual(sent.first?.surface, .localTask)
+                XCTAssertEqual(sent.first?.errorSummary, message)
                 XCTAssertNotNil(sent.first?.macOS)
             }
         }

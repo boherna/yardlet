@@ -2,10 +2,6 @@ import Foundation
 import XCTest
 @testable import NativeHarnessClient
 
-/// The one follow-up queue Codex and Claude Code tasks share (plan B1): its order and each
-/// provider's rule for moving messages, the pause an interrupt sets, the claim that keeps two
-/// actions off one message, and the saved copies, which keep the keys and the form Codex's queue
-/// has always had (plan A8), including the rule that a relaunch holds again what a provider held.
 @MainActor
 final class FollowUpQueueStoreTests: XCTestCase {
     private let task = UUID()
@@ -17,13 +13,11 @@ final class FollowUpQueueStoreTests: XCTestCase {
         let third = queue("third", in: store)
         XCTAssertEqual(texts(store), ["first", "second", "third"])
 
-        // Codex: Yardlet holds every message, so any of them moves anywhere.
         XCTAssertTrue(store.move(third, in: task, to: 0, policy: .codex))
         XCTAssertEqual(texts(store), ["third", "first", "second"])
         XCTAssertTrue(store.move(third, in: task, to: 99, policy: .codex))
         XCTAssertEqual(texts(store), ["first", "second", "third"])
 
-        // Claude Code reads what it holds in order: those stay ahead and do not move.
         store.markSent(second, messageID: "m-2", first: false, in: task)
         XCTAssertEqual(texts(store), ["second", "first", "third"], "Written to the provider, after any it holds")
         XCTAssertEqual(store.queue(for: task).first?.providerMessageID, "m-2")
@@ -41,7 +35,6 @@ final class FollowUpQueueStoreTests: XCTestCase {
         var ended: [UUID] = []
         store.pauseDidEnd = { ended.append($0) }
         XCTAssertFalse(store.pause(task), "Nothing to hold back")
-        // Another task's message is not the person's to manage, and is not listed with the pause.
         let fromTask = queue(TaskMessage(senderID: UUID().uuidString, senderName: "Child", body: "Done").text(in: .yardlet),
                              in: store)
         XCTAssertFalse(store.pause(task), "None of the person's to hold back")
@@ -55,7 +48,6 @@ final class FollowUpQueueStoreTests: XCTestCase {
         XCTAssertFalse(store.resume(task))
         XCTAssertFalse(repository.isPaused(for: task))
 
-        // The person's last message leaving ends the pause; what another task sent goes on.
         store.pause(task)
         store.remove(only, from: task)
         XCTAssertFalse(store.isPaused(task))
@@ -70,7 +62,6 @@ final class FollowUpQueueStoreTests: XCTestCase {
         XCTAssertFalse(store.isPaused(task), "The next queued message starts a fresh queue")
         XCTAssertFalse(repository.isPaused(for: task))
 
-        // A pause an earlier build saved over another task's message alone is let go.
         repository.save([QueuedFollowUp(draft: CodexComposerDraft(inputs: [.text(
             TaskMessage(senderID: UUID().uuidString, senderName: "Child", body: "Done").text(in: .yardlet))]))], for: task)
         repository.setPaused(true, for: task)
@@ -139,7 +130,6 @@ final class FollowUpQueueStoreTests: XCTestCase {
         store.pause(task)
         store.saveShellDeliveries([ClaudeShellDelivery(entryID: UUID(), text: "<bash-input>ls</bash-input>")], for: task)
 
-        // The changes are set on the writer's queue, which quitting waits for.
         StateFileWriter.shared.flush()
         let saved = try XCTUnwrap(defaults.data(forKey: "NativeHarnessClient.codexQueue.\(task.uuidString)"))
         XCTAssertTrue(defaults.bool(forKey: "NativeHarnessClient.codexQueue.paused.\(task.uuidString)"))
@@ -147,7 +137,6 @@ final class FollowUpQueueStoreTests: XCTestCase {
         let objects = try XCTUnwrap(JSONSerialization.jsonObject(with: saved) as? [[String: Any]])
         XCTAssertEqual(Set(objects[0].keys), ["id", "draft", "enqueuedAt", "state", "failureMessage", "providerMessageID"])
         XCTAssertEqual(objects[0]["state"] as? String, "sent")
-        // The form an earlier launch wrote under the Codex name reads as the shared one.
         XCTAssertEqual(try JSONDecoder().decode([CodexQueuedSubmission].self, from: saved),
                        try JSONDecoder().decode([QueuedFollowUp].self, from: saved))
 
@@ -161,7 +150,6 @@ final class FollowUpQueueStoreTests: XCTestCase {
         XCTAssertTrue(relaunched.isPaused(task))
         XCTAssertEqual(relaunched.savedShellDeliveries(for: task).map(\.text), ["<bash-input>ls</bash-input>"])
 
-        // The follow-up setting saved under its earlier key is carried over, and Claude Code reads the same value.
         XCTAssertEqual(FollowUpMode.current(in: defaults), .steer)
         defaults.set("queue", forKey: "Yardlet.codexFollowUpMode")
         PreferenceKeyCarryOver.run(in: defaults)
@@ -184,7 +172,6 @@ final class FollowUpQueueStoreTests: XCTestCase {
         XCTAssertTrue(store.queue(for: task).allSatisfy { $0.providerMessageID == nil })
         XCTAssertEqual(store.queue(for: task).last?.failureMessage, "No")
         XCTAssertFalse(store.isPaused(other), "A pause without messages holds nothing")
-        // Loading changes nothing saved until the queue itself changes.
         XCTAssertEqual(UserDefaultsCodexQueueRepository(defaults: defaults, keyPrefix: "queue.").load(for: task).first?.state,
                        .sent)
     }
@@ -223,11 +210,8 @@ final class FollowUpQueueStoreTests: XCTestCase {
     func testEachProviderKeepsItsOwnRulesAndWords() {
         XCTAssertEqual(FollowUpPolicy(harness: .codex), .codex)
         XCTAssertEqual(FollowUpPolicy(harness: .claudeCode), .claudeCode)
-        // A harness that takes nothing while its turn runs holds every message for the next turn.
         XCTAssertEqual(FollowUpPolicy(harness: .cursorAgent), .afterTurn)
         XCTAssertEqual(FollowUpPolicy(harness: .antigravityCLI, antigravitySteers: false), .afterTurn)
-        // With "Steer Antigravity turns" on, its hook holds a steered message as Claude Code does, and
-        // Stop and send ends the turn for the message rather than asking the agent to read it at once.
         let antigravity = FollowUpPolicy(harness: .antigravityCLI, antigravitySteers: true)
         XCTAssertEqual(antigravity, .antigravity)
         XCTAssertTrue(FollowUpPolicy.antigravity.holdsSentMessages)
@@ -242,7 +226,6 @@ final class FollowUpQueueStoreTests: XCTestCase {
         XCTAssertTrue(FollowUpPolicy.codex.canReorderSent)
         XCTAssertTrue(FollowUpPolicy.claudeCode.holdsSentMessages)
         XCTAssertFalse(FollowUpPolicy.claudeCode.canReorderSent)
-        // The send that leaves the turn running, and the one action that stops it, named for it.
         XCTAssertEqual(FollowUpPolicy.codex.sendLabel, L10n.string("Send now"))
         XCTAssertEqual(FollowUpPolicy.claudeCode.sendLabel, L10n.string("Send now"))
         XCTAssertNil(FollowUpPolicy.afterTurn.sendHelp)
@@ -252,7 +235,6 @@ final class FollowUpQueueStoreTests: XCTestCase {
         XCTAssertEqual(FollowUpPolicy.codex.removeLabel, L10n.string("Delete queued message"))
         XCTAssertEqual(FollowUpPolicy.claudeCode.removeLabel, L10n.string("Remove from queue"))
 
-        // Where Return and ⌘Return send a message while a turn runs, in each harness's words.
         XCTAssertEqual(FollowUpPolicy.codex.runningPlaceholder(preferred: .steer, keys: .return),
                        "↩ \(L10n.string("Add to the running task")) · ⌘↩ \(L10n.string("Send when this turn ends"))")
         XCTAssertEqual(FollowUpPolicy.claudeCode.runningPlaceholder(preferred: .steer, keys: .return),
@@ -263,7 +245,97 @@ final class FollowUpQueueStoreTests: XCTestCase {
                        "↩ \(L10n.string("Send when this turn ends"))")
     }
 
-    // MARK: - Helpers
+    func testIsNotFromPersonIsCachedAndSurvivesRoundTrip() throws {
+        let taskText = TaskMessage(senderID: UUID().uuidString, senderName: "Child", body: "Report").text(in: .yardlet)
+        let fromTask = QueuedFollowUp(draft: CodexComposerDraft(inputs: [.text(taskText)]))
+        let fromPerson = QueuedFollowUp(draft: CodexComposerDraft(inputs: [.text("Hello")]))
+
+        XCTAssertTrue(fromTask.isNotFromPerson)
+        XCTAssertFalse(fromTask.isListedInComposer)
+        XCTAssertFalse(fromPerson.isNotFromPerson)
+        XCTAssertTrue(fromPerson.isListedInComposer)
+        let notice = QueuedFollowUp(draft: CodexComposerDraft(inputs: [.text(YardletSystemNotice.browserHandoffDeclined.text)]))
+        XCTAssertTrue(notice.isNotFromPerson)
+        XCTAssertFalse(notice.isListedInComposer)
+        XCTAssertEqual(ComposerQueueChip.title(of: notice.draft), L10n.string("Declined browser request"))
+
+        var failed = fromTask
+        failed.state = .failed
+        XCTAssertTrue(failed.isNotFromPerson)
+        XCTAssertTrue(failed.isListedInComposer)
+
+        let encoded = try JSONEncoder().encode([fromTask, fromPerson])
+        let decoded = try JSONDecoder().decode([QueuedFollowUp].self, from: encoded)
+        XCTAssertEqual(decoded.count, 2)
+        XCTAssertTrue(decoded[0].isNotFromPerson)
+        XCTAssertFalse(decoded[1].isNotFromPerson)
+        XCTAssertEqual(decoded, [fromTask, fromPerson])
+    }
+
+    func testIsNotFromPersonSurvivesSaveAndLoad() {
+        let (store, repository, _) = makeStore()
+        let taskText = TaskMessage(senderID: UUID().uuidString, senderName: "Child", body: "Done").text(in: .yardlet)
+        queue(taskText, in: store)
+        queue("person message", in: store)
+
+        let reloaded = FollowUpQueueStore(repository: repository)
+        reloaded.load(for: [task])
+        let items = reloaded.queue(for: task)
+        XCTAssertEqual(items.count, 2)
+        XCTAssertTrue(items[0].isNotFromPerson)
+        XCTAssertFalse(items[1].isNotFromPerson)
+        XCTAssertFalse(items[0].isListedInComposer)
+        XCTAssertTrue(items[1].isListedInComposer)
+    }
+
+    func testDraftMutationResyncsCachedIsNotFromPerson() {
+        let taskText = TaskMessage(senderID: UUID().uuidString, senderName: "Child", body: "Report").text(in: .yardlet)
+        var item = QueuedFollowUp(draft: CodexComposerDraft(inputs: [.text("Hello")]))
+        XCTAssertFalse(item.isNotFromPerson)
+
+        item.draft = CodexComposerDraft(inputs: [.text(taskText)])
+        XCTAssertTrue(item.isNotFromPerson)
+
+        item.draft.inputs = [.text("Back to normal")]
+        XCTAssertFalse(item.isNotFromPerson)
+    }
+
+    func testEditTextResyncsCachedIsFromAnotherTask() throws {
+        let (store, _, _) = makeStore()
+        let itemID = queue("Person message", in: store)
+        let before = try XCTUnwrap(store.queue(for: task).first(where: { $0.id == itemID }))
+        XCTAssertFalse(before.isNotFromPerson)
+
+        let taskText = TaskMessage(senderID: UUID().uuidString, senderName: "Child", body: "Report").text(in: .yardlet)
+        store.editText(itemID, in: task, text: taskText)
+        let after = try XCTUnwrap(store.queue(for: task).first(where: { $0.id == itemID }))
+        XCTAssertTrue(after.isNotFromPerson)
+    }
+
+    func testCustomEquatableDistinguishesByField() {
+        let a = QueuedFollowUp(draft: CodexComposerDraft(inputs: [.text("A")]))
+        var b = QueuedFollowUp(id: a.id, draft: CodexComposerDraft(inputs: [.text("A")]),
+                               enqueuedAt: a.enqueuedAt, state: .pending)
+        XCTAssertEqual(a, b)
+
+        b.state = .failed
+        XCTAssertNotEqual(a, b)
+    }
+
+    func testSteeredTrueSurvivesRoundTrip() throws {
+        var item = QueuedFollowUp(draft: CodexComposerDraft(inputs: [.text("Go")]), steered: true)
+        XCTAssertEqual(item.steered, true)
+
+        let encoded = try JSONEncoder().encode(item)
+        let decoded = try JSONDecoder().decode(QueuedFollowUp.self, from: encoded)
+        XCTAssertEqual(decoded.steered, true)
+        XCTAssertEqual(decoded, item)
+
+        item.steered = nil
+        let encoded2 = try JSONEncoder().encode(item)
+        let decoded2 = try JSONDecoder().decode(QueuedFollowUp.self, from: encoded2)
+        XCTAssertNil(decoded2.steered)
+    }
 
     private func makeStore(
         keyPrefix: String? = "queue."

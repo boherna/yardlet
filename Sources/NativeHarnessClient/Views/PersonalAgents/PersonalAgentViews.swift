@@ -1,140 +1,11 @@
 import AppKit
 import SwiftUI
 
-/// The personal agents inner left rail inside the detail surface: account selector, refresh, and
-/// each dot in the account.
-struct PersonalAgentsListRail: View {
-    @Environment(\.yardletInterfaceScale) private var interfaceScale
-    @Bindable var center: PersonalAgentCenter
-    let accounts: [AccountChoice]
-    @Binding var accountID: String
-    let onAccounts: () -> Void
-    let onRefresh: () -> Void
-
-    var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: SidebarMetrics.rowSpacing) {
-                accountHeading
-                    .padding(.horizontal, 13 - SidebarMetrics.rowInset)
-                    .padding(.bottom, 4)
-                ForEach(center.agents) { agent in
-                    PersonalAgentRow(center: center, agent: agent)
-                }
-                if center.hasLoaded, center.agents.isEmpty, center.failure == nil {
-                    Text(L10n.string("No dots in this account"))
-                        .font(.system(size: 12 * interfaceScale)).foregroundStyle(.secondary).padding(10)
-                }
-            }
-            .padding(.horizontal, SidebarMetrics.rowInset + 2)
-            .padding(.top, 12)
-            .padding(.bottom, 12)
-        }
-        .background(ParityTheme.innerRail)
-    }
-
-    /// The account the dots are read from, as a section heading like Projects: a menu of the accounts
-    /// when there are several, its name alone otherwise, and the refresh button where Projects has Add.
-    private var accountHeading: some View {
-        HStack(spacing: 8) {
-            let title = accounts.first { $0.id == accountID }?.title ?? "ChatGPT"
-            if accounts.count > 1 {
-                Menu {
-                    ForEach(accounts) { account in
-                        Button(account.title) { accountID = account.id }
-                    }
-                    Divider()
-                    Button(L10n.string("Accounts…"), action: onAccounts)
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(title).lineLimit(1)
-                        Image(systemName: "chevron.down").font(.system(size: 8 * interfaceScale, weight: .semibold))
-                    }
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .accessibilityLabel(L10n.string("ChatGPT account"))
-                .accessibilityValue(title)
-            } else {
-                Text(title).lineLimit(1)
-            }
-            Spacer()
-            Group {
-                if center.isLoading {
-                    ProgressView().controlSize(.mini)
-                } else {
-                    Button(action: onRefresh) {
-                        Image(systemName: "arrow.clockwise").font(.yardlet(.caption, scale: interfaceScale).weight(.semibold))
-                    }
-                    .buttonStyle(.borderless)
-                    .parityPointer()
-                    .help(L10n.string("Refresh"))
-                    .accessibilityLabel(L10n.string("Refresh personal agents"))
-                }
-            }
-            .frame(width: 22, height: 22)
-        }
-        .font(.yardlet(.caption, scale: interfaceScale).weight(.semibold))
-        .foregroundStyle(.secondary)
-    }
-}
-
-/// A dot in the list. Whether its room has it at work reaches the row itself, so only a change of
-/// that redraws it.
-private struct PersonalAgentRow: View {
-    let center: PersonalAgentCenter
-    let agent: PersonalAgent
-    @State private var isHovering = false
-    @Environment(\.yardletInterfaceScale) private var scale
-    @Environment(\.personalAgentWatch) private var watch
-
-    var body: some View {
-        let isSelected = center.selectedID == agent.id
-        Button { Task { await center.select(agent.id) } } label: {
-            HStack(spacing: 8) {
-                PersonalAgentAvatarView(name: agent.name, data: center.avatar(for: agent),
-                                        sheet: center.spriteSheet(for: agent),
-                                        motion: center.motion(for: agent), size: 22)
-                Text(agent.name)
-                    .font(.system(size: 13 * scale, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                if center.isPaused(agent) {
-                    Text(L10n.string("Paused")).font(.system(size: 11 * scale)).foregroundStyle(.secondary)
-                }
-                if let watch { PersonalAgentUnreadMark(watch: watch, agent: agent.id) }
-            }
-            .padding(.horizontal, 8)
-            .frame(height: 32 * scale)
-            .background(isSelected ? AnyShapeStyle(ParityTheme.selectedFill)
-                        : (isHovering ? AnyShapeStyle(ParityTheme.hoverFill) : AnyShapeStyle(.clear)),
-                        in: SidebarMetrics.rowShape())
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .parityPointer()
-        .onHover { isHovering = $0 }
-        .accessibilityLabel(agent.name)
-        // Whether it is paused or at work, not the room's words for the work, which change far more often.
-        .accessibilityValue([center.isPaused(agent) ? L10n.string("Paused")
-                             : center.motion(for: agent) == .working ? L10n.string("Working") : "",
-                             watch?.unread[agent.id]?.accessibilityName ?? ""]
-            .filter { !$0.isEmpty }.joined(separator: ", "))
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-    }
-}
-
-/// The parts of a dot's header and details that follow its room: its pet's motion, the words for
-/// what it is doing, and its pause. Each reads the window's state itself, so a new state of the room
-/// redraws only them, never the conversation around them. Without that state (a render of the
-/// conversation alone) the dot is idle and paused as its profile says.
 private struct PersonalAgentLiveAvatar: View {
     let live: PersonalAgentCenter?
     let agent: PersonalAgent
     let data: Data?
     let sheet: PersonalAgentSpriteSheet?
-    /// Whether the pet plays: not in a header an Activity task covers.
     var plays = true
     let size: CGFloat
 
@@ -170,16 +41,11 @@ private struct PersonalAgentLivePause: View {
     }
 }
 
-/// A dot's profile picture: its pet, where a sheet is given, playing or, beside a message and with
-/// Reduce Motion, still on its first frame; else the provider's static snapshot, or its initial while
-/// there is none. The bytes are bounded by the transport; a picture larger than any avatar is not drawn.
 struct PersonalAgentAvatarView: View {
     let name: String
     let data: Data?
     var sheet: PersonalAgentSpriteSheet? = nil
-    /// The row the pet plays: its working row only while the dot is at work.
     var motion: PersonalAgentSpriteLayout.Motion = .idle
-    /// Whether the pet plays here; a message's picture holds its first frame.
     var plays = true
     let size: CGFloat
     @State private var image: NSImage?
@@ -193,7 +59,6 @@ struct PersonalAgentAvatarView: View {
         let _ = ViewBodyCensus.note(.personalAgentAvatar)
 #endif
         Group {
-            // The pet stands in its square uncut, with nothing behind it, as the provider's app shows it.
             if let frames, plays, !reduceMotion {
                 PersonalAgentSpriteAvatar(frames: frames, motion: motion, size: size)
             } else if let frames {
@@ -216,8 +81,6 @@ struct PersonalAgentAvatarView: View {
         .accessibilityHidden(true)
         .task(id: data) { image = data.flatMap(Self.decode) }
         .task(id: sheet.map(ObjectIdentifier.init)) {
-            // A sheet that comes in place of another shows nothing of the old one while it decodes, and
-            // a decoding that ends after the sheet was replaced (its task cancelled) shows nothing.
             frames = nil
             guard let sheet else { return }
             let decoded = await PersonalAgentSpriteFrames.decoded(sheet)
@@ -236,31 +99,32 @@ struct PersonalAgentAvatarView: View {
 struct PersonalAgentsContent: View {
     @Environment(\.yardletInterfaceScale) private var interfaceScale
     @Bindable var center: PersonalAgentCenter
-    /// The account the dots belong to, as the account menu names it.
+    var showing: PersonalAgentIdentity? = nil
+    var showingName: String? = nil
     var accountTitle: String? = nil
+    var showsDetails: Binding<Bool>? = nil
     let onRetry: () -> Void
     let onAccounts: () -> Void
     @State private var preview: PersonalAgentPreviewFile?
     @State private var attachmentFailure: PersonalAgentFailure?
-    /// Why the output last opened from the Outputs did not open, shown there, where it was chosen.
     @State private var outputFailure: PersonalAgentOutputFailure?
-    /// The file being read for a preview, and which reading it is: one that a later one, another dot or
-    /// another connection replaced changes nothing when it ends.
     @State private var opening: Task<Void, Never>?
     @State private var openingEpoch = 0
     @Environment(\.personalAgentOriginalOpener) private var opener
     @State private var loadingAttachment = false
     @State private var width: CGFloat = 0
-    /// The person hid the details beside a conversation wide enough for them.
-    @State private var hidesDetails = false
-    /// The person raised the details over a conversation too narrow to keep them beside it.
+    @State private var ownDetails = false
     @State private var raisesDetails = false
+    @Environment(\.personalAgentHeaderChrome) private var chrome
 
-    /// The details sit beside the conversation while both keep comfortable reading width beside the inner rail.
     private var detailsFit: Bool {
         width >= 500 + PersonalAgentDetailsPanel.width
     }
-    private var showsDetailsBeside: Bool { detailsFit && !hidesDetails }
+    private var detailsShown: Bool {
+        get { showsDetails?.wrappedValue ?? ownDetails }
+        nonmutating set { if let showsDetails { showsDetails.wrappedValue = newValue } else { ownDetails = newValue } }
+    }
+    private var showsDetailsBeside: Bool { detailsFit && detailsShown }
     private var showsDetailsRaised: Bool { !detailsFit && raisesDetails }
 
     var body: some View {
@@ -268,11 +132,9 @@ struct PersonalAgentsContent: View {
         let _ = ViewBodyCensus.note(.personalAgentContent)
 #endif
         Group {
-            if let agent = center.selected, let conversation = center.conversation {
+            if let agent = center.selected, let conversation = center.conversation, showing.map({ $0 == agent.id }) ?? true {
                 HStack(spacing: 0) {
                     let reading = center.activityReading.flatMap { $0.agentID == agent.id ? $0 : nil }
-                    // The conversation stays under an open task, so it is where it was read when the
-                    // person comes back; it takes no input meanwhile.
                     ZStack {
                         PersonalAgentConversationView(agent: agent, conversation: conversation,
                             avatar: center.avatar(for: agent),
@@ -280,7 +142,7 @@ struct PersonalAgentsContent: View {
                             live: center,
                             playsPet: reading == nil,
                             reconnecting: center.isReconnecting,
-                            connectionFailure: center.failure,
+                            connectionFailure: center.providerFailures[agent.provider] ?? center.failure,
                             showsDetails: showsDetailsBeside || showsDetailsRaised,
                             isLoadingAttachment: loadingAttachment,
                             attachmentFailure: attachmentFailure,
@@ -297,7 +159,7 @@ struct PersonalAgentsContent: View {
                                 load: { await center.thumbnail(of: $0, size: $1, for: agent.id) },
                                 retry: { center.retryThumbnail(of: $0, size: $1, for: agent.id) }),
                             refresh: {
-                                if center.failure != nil { onRetry() }
+                                if center.failure ?? center.providerFailures[agent.provider] != nil { onRetry() }
                                 else {
                                     Task { await center.refreshConversation() }
                                     center.refreshDetails()
@@ -332,53 +194,76 @@ struct PersonalAgentsContent: View {
                     }
                 }
                 .overlay(alignment: .topTrailing) {
-                    // Below the conversation's header, whose button still hides them, raised as a task's
-                    // rail is in a narrow window: a click outside or Escape puts them away.
                     if showsDetailsRaised {
                         SessionRailRaisedLayer(onDismiss: dismissRaisedDetails) {
                             details(agent: agent, conversation: conversation, close: dismissRaisedDetails)
                         }
-                        .padding(.top, PersonalAgentConversationView.headerHeight)
+                        .padding(.top, chrome?.height ?? PersonalAgentConversationView.headerHeight)
                         .transition(.move(edge: .trailing).combined(with: .opacity))
                     }
                 }
+                .background(PersonalAgentWindowVisibility { [center] in center.setVisible($0, reporter: $1) })
             } else {
-                VStack(spacing: 14) {
-                    Image(systemName: "circle.dotted").font(.system(size: 38 * interfaceScale)).foregroundStyle(.secondary)
-                    Text("Dots").font(.yardlet(.title2, scale: interfaceScale).weight(.medium))
-                    if center.isLoading {
-                        ProgressView().controlSize(.small)
-                        Text(L10n.string("Loading your dots…")).foregroundStyle(.secondary)
-                    } else if let failure = center.failure {
-                        Text(failure.message).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                            .frame(maxWidth: 360)
-                        if failure == .signInRequired || failure == .runtimeUnavailable {
-                            Button(L10n.string("Open Accounts"), action: onAccounts)
-                        } else {
-                            Button(failure == .accountChanged ? L10n.string("Reconnect") : L10n.string("Try again"),
-                                   action: onRetry)
+                VStack(spacing: 0) {
+                    if let showingName {
+                        PersonalAgentHeader {
+                            Text(showingName).font(.parity(.control, weight: .semibold, scale: interfaceScale)).lineLimit(1)
+                            PersonalAgentHeaderGap()
                         }
-                    } else if center.hasLoaded {
-                        Text(L10n.string("Create your dot in ChatGPT, then refresh here."))
-                            .foregroundStyle(.secondary).multilineTextAlignment(.center)
                     }
+                    placeholder
                 }
-                .font(.system(size: 13 * interfaceScale))
-                .padding(32)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .background(ParityTheme.canvas)
-        // The selected room is observed only while the window shows it.
-        .background(PersonalAgentWindowVisibility { [center] in center.setVisible($0, reporter: $1) })
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .onChange(of: detailsFit) { _, _ in raisesDetails = false }
         .sheet(item: $preview) { file in
             PersonalAgentAttachmentPreview(file: file) { preview = nil }
         }
-        // A reading for another dot or connection is not this one's.
         .onChange(of: center.selected?.id) { _, _ in stopOpening() }
         .onChange(of: center.isLoading) { _, loading in if loading { stopOpening() } }
+    }
+
+    private var shownFailure: PersonalAgentFailure? {
+        showing.flatMap { center.providerFailures[$0.provider] } ?? center.failure
+    }
+
+    private var isMissing: Bool {
+        guard let showing, center.hasLoaded, !center.isLoading, shownFailure == nil else { return false }
+        return !center.agents.contains { $0.id == showing }
+    }
+
+    private var placeholder: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "circle.dotted").font(.system(size: 38 * interfaceScale)).foregroundStyle(.secondary)
+            Text(showingName ?? L10n.string("Personal agents")).font(.yardlet(.title2, scale: interfaceScale).weight(.medium))
+            if isMissing {
+                Text(L10n.string("This personal agent is not in the chosen account."))
+                    .foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 360)
+                Button(L10n.string("Open Accounts"), action: onAccounts)
+            } else if center.isLoading || (showing != nil && !center.hasLoaded && shownFailure == nil) {
+                ProgressView().controlSize(.small)
+                Text(L10n.string("Loading personal agents…")).foregroundStyle(.secondary)
+            } else if let failure = shownFailure {
+                Text(failure.message).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    .frame(maxWidth: 360)
+                if failure == .signInRequired || failure == .runtimeUnavailable {
+                    Button(L10n.string("Open Accounts"), action: onAccounts)
+                } else {
+                    Button(failure == .accountChanged ? L10n.string("Reconnect") : L10n.string("Try again"),
+                           action: onRetry)
+                }
+            } else if center.hasLoaded, center.agents.isEmpty {
+                Text(L10n.string("Create your dot in ChatGPT, then refresh here."))
+                    .foregroundStyle(.secondary).multilineTextAlignment(.center)
+            } else if showing != nil {
+                ProgressView().controlSize(.small)
+            }
+        }
+        .font(.system(size: 13 * interfaceScale))
+        .padding(32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func details(agent: PersonalAgent, conversation: PersonalAgentConversation,
@@ -405,31 +290,26 @@ struct PersonalAgentsContent: View {
             respond: { item, result in Task { await center.respond(to: item, with: result) } },
             check: { item in Task { await center.checkInputRequest(item) } },
             choose: { id, index in Task { await center.chooseOption(index, in: id) } },
-            retryOption: { Task { await center.retryOptionReply() } })
+            retryOption: { Task { await center.retryOptionReply() } },
+            openLink: { url in (opener ?? .live).openWeb(url) })
     }
 
-    /// Puts the raised details away, once: a click outside or Escape during the closing animation does
-    /// not raise them again.
     private func dismissRaisedDetails() {
-        guard raisesDetails else { return }
+        guard showsDetailsRaised else { return }
         withAnimation(.easeInOut(duration: 0.18)) { raisesDetails = false }
     }
 
     private func toggleDetails() {
         withAnimation(.easeInOut(duration: 0.18)) {
-            if detailsFit { hidesDetails.toggle() } else { raisesDetails.toggle() }
+            if detailsFit { detailsShown.toggle() } else { raisesDetails.toggle() }
         }
     }
 
-    /// Reads a file attachment and shows it in a native preview; saving it stays the person's action.
     private func open(_ attachment: PersonalAgentAttachment) {
         guard let agent = center.selected else { return }
         preview(for: agent, failed: { attachmentFailure = $0 }) { try await center.download(attachment, for: agent.id) }
     }
 
-    /// Opens an output from where it came from: a room file as an attachment is, a file on the dot's
-    /// computer read from there into the same preview, a web page in the browser. Nothing on this Mac
-    /// is read for a file on the dot's computer.
     private func openOutput(_ output: PersonalAgentOutput) {
         guard let agent = center.selected else { return }
         outputFailure = nil
@@ -438,14 +318,11 @@ struct PersonalAgentsContent: View {
         case let .messageFile(attachment): preview(for: agent, failed: failed) { try await center.download(attachment, for: agent.id) }
         case let .remoteFile(file, _): preview(for: agent, failed: failed) { try await center.download(file, for: agent.id) }
         case let .link(url):
-            // Localhost on the dot's computer is another service on this Mac.
             if PersonalAgentOutputScan.namesItsOwnComputer(url) { failed(.remoteAddress) }
             else if !(opener ?? .live).openWeb(url) { failed(.unavailable) }
         }
     }
 
-    /// Shows what `read` returns in a preview, or says why it could not through `failed`, only while
-    /// the same reading, dot and connection are current when it ends.
     private func preview(for agent: PersonalAgent, failed: @escaping (PersonalAgentFailure) -> Void,
                          _ read: @escaping @MainActor () async throws -> PersonalAgentDownload) {
         guard !loadingAttachment else { return }
@@ -468,7 +345,6 @@ struct PersonalAgentsContent: View {
         }
     }
 
-    /// Ends the reading under way: nothing it returns is shown, and another can start.
     private func stopOpening() {
         opening?.cancel()
         opening = nil
@@ -478,12 +354,9 @@ struct PersonalAgentsContent: View {
     }
 }
 
-/// Opens a dot's own surfaces when the person asks: the dot's page on the provider's website, and the
-/// Dots home in the provider's app where it is installed (`DotsApp`). Renders put in one that opens nothing.
 @MainActor
 struct PersonalAgentOriginalOpener {
     var appLocation: @MainActor () -> URL?
-    /// Whether the address was handed on.
     var openWeb: @MainActor (URL) -> Bool
     var openApp: @MainActor (URL, @escaping @MainActor (Bool) -> Void) -> Void
 
@@ -500,29 +373,24 @@ private struct PersonalAgentWatchKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
-    /// The app's watch, whose unread marks the sidebar shows.
     var personalAgentWatch: PersonalAgentWatch? {
         get { self[PersonalAgentWatchKey.self] }
         set { self[PersonalAgentWatchKey.self] = newValue }
     }
 }
 
-/// The dot that marks something new: the accent for a message, orange for a request waiting on the
-/// person, as a task's row marks them. It reads the watch itself, so a new mark redraws only it.
 extension PersonalAgentUnread {
     var accessibilityName: String { L10n.string(self == .request ? "Needs your input" : "Unread") }
 }
 
 struct PersonalAgentUnreadMark: View {
     let watch: PersonalAgentWatch
-    /// One dot's mark; nil marks whether any dot has one.
     var agent: PersonalAgentIdentity?
     @Environment(\.yardletInterfaceScale) private var scale
 
     var body: some View {
         let mark: PersonalAgentUnread? = if let agent { watch.unread[agent] } else { watch.hasUnread ? .message : nil }
         if let mark {
-            // Its row or word says it in words (`accessibilityName`).
             Circle()
                 .fill(mark == .request ? Color.orange : ParityTheme.accent)
                 .frame(width: 6 * scale, height: 6 * scale)
@@ -543,12 +411,8 @@ struct PersonalAgentConversationView: View {
     let agent: PersonalAgent
     @Bindable var conversation: PersonalAgentConversation
     var avatar: Data?
-    /// The pet the header's picture plays; each message's picture holds its first frame.
     var sheet: PersonalAgentSpriteSheet?
-    /// The window's state, which only the header's picture and words read: what the dot is doing,
-    /// as its room says, never redraws the conversation.
     var live: PersonalAgentCenter?
-    /// Whether the header's pet plays: not while an Activity task covers the conversation.
     var playsPet = true
     var reconnecting = false
     var connectionFailure: PersonalAgentFailure?
@@ -558,7 +422,6 @@ struct PersonalAgentConversationView: View {
     let send: () -> Void
     var files = PersonalAgentComposerFiles()
     let open: (PersonalAgentAttachment) -> Void
-    /// The thumbnails of the conversation's pictures.
     var images = PersonalAgentImageLoader()
     let refresh: () -> Void
     let loadOlder: () -> Void
@@ -567,15 +430,11 @@ struct PersonalAgentConversationView: View {
     var replyActions = PersonalAgentReplyActions()
     @Environment(\.yardletInterfaceScale) private var scale
     @Environment(\.personalAgentOriginalOpener) private var opener
-    /// The height of the history, which an open reply dialog never grows past.
     @State private var historyHeight: CGFloat = 0
-    /// The provider's app, where it is installed, looked up once the conversation shows.
     @State private var dotsApp: URL?
     @State private var openFailed = false
 
-    /// The pane header's height, as a task pane's toolbar is (`ParityTheme.paneToolbarHeight`).
     static let headerHeight: CGFloat = ParityTheme.paneToolbarHeight
-    /// Between two messages of one author's run; a new author or day takes `ConversationLayout.turnSpacing`.
     static let runSpacing: CGFloat = 4
 
     private var original: PersonalAgentOriginalOpener { opener ?? .live }
@@ -585,21 +444,22 @@ struct PersonalAgentConversationView: View {
         let _ = ViewBodyCensus.note(.personalAgentConversation)
 #endif
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                PersonalAgentLiveAvatar(live: live, agent: agent, data: avatar, sheet: sheet, plays: playsPet, size: 22)
-                Text(agent.name).font(.parity(.control, weight: .semibold, scale: scale)).lineLimit(1)
-                PersonalAgentLiveLabel(live: live, agent: agent, reconnecting: reconnecting)
-                Spacer(minLength: 8)
-                originalMenu
+            PersonalAgentHeader {
+                PersonalAgentLiveAvatar(live: live, agent: agent, data: avatar, sheet: sheet, plays: playsPet, size: 24)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(agent.name).font(.parity(.control, weight: .semibold, scale: scale)).lineLimit(1)
+                    PersonalAgentLiveLabel(live: live, agent: agent, reconnecting: reconnecting)
+                }
+                PersonalAgentHeaderGap()
+                if agent.capabilities.contains(.originalApp) { originalMenu }
                 ParityHeaderButton(systemName: "arrow.clockwise", help: L10n.string("Refresh"), action: refresh)
                     .disabled(conversation.isLoading)
                     .accessibilityLabel(L10n.string("Refresh conversation"))
                 ParityHeaderButton(systemName: "sidebar.right",
-                                   help: L10n.string(showsDetails ? "Hide dot details" : "Show dot details"),
+                                   help: L10n.string(showsDetails ? "Hide details" : "Show details"),
                                    isOn: showsDetails, action: toggleDetails)
+                    .accessibilityLabel(L10n.string(showsDetails ? "Hide details" : "Show details"))
             }
-            .padding(.leading, 16).padding(.trailing, 8).frame(height: Self.headerHeight)
-            .environment(\.parityHeaderControls, true)
             if let failure = conversation.failure ?? connectionFailure {
                 PersonalAgentNotice(text: failure.message) {
                     Button(L10n.string("Try again"), action: refresh)
@@ -611,7 +471,6 @@ struct PersonalAgentConversationView: View {
                     if conversation.before != nil || conversation.olderFailure != nil {
                         olderMessages
                     }
-                    // Messages kept from an earlier reading stay in place while the room is read.
                     if !conversation.loaded, conversation.isLoading, conversation.messages.isEmpty {
                         ProgressView().controlSize(.small).frame(maxWidth: .infinity).padding(.vertical, 30)
                     }
@@ -635,7 +494,7 @@ struct PersonalAgentConversationView: View {
                 }
                 .scrollTargetLayout()
                 .conversationColumn()
-                .padding(.top, 8)
+                .padding(.top, 16)
                 .padding(.bottom, ConversationLayout.bottomPadding)
             }
             .defaultScrollAnchor(.bottom)
@@ -662,9 +521,9 @@ struct PersonalAgentConversationView: View {
                             sheet: sheet.map(ObjectIdentifier.init), isLoadingAttachment: isLoadingAttachment),
                 inputs: { replyRowInputs($0, startsRun: $1) },
                 content: { AnyView(messageRow($0, startsRun: $1, inThread: true)) })) { focus, keys, escape in
-                PersonalAgentComposer(draft: conversation.draft, send: send, files: files,
-                                      allowsFiles: conversation.allowsAttachments, focusRequest: focus, replyKeys: keys,
-                                      onEscape: escape)
+                PersonalAgentComposer(draft: conversation.draft, agentName: agent.name, send: send, files: files,
+                                      allowsFiles: conversation.allowsAttachments && agent.capabilities.contains(.attachments), focusRequest: focus, replyKeys: keys,
+                                      onEscape: escape, stops: agent.capabilities.contains(.stopTurn) ? live : nil)
             }
                 .conversationColumn().padding(.top, 6).padding(.bottom, 16)
         }
@@ -672,9 +531,6 @@ struct PersonalAgentConversationView: View {
         .task { dotsApp = original.appLocation() }
     }
 
-    /// The dot where the provider shows it: its page on the web, which opens this dot, and, with the
-    /// provider's app installed, the app's Dots home, which names no dot. Each opens with the sign-in
-    /// its browser or app already has.
     private var originalMenu: some View {
         ParityHeaderMenu(systemName: "arrow.up.right.square", help: L10n.string("Open in Dots")) {
             if let page = DotsLinks.web(for: agent) {
@@ -693,18 +549,15 @@ struct PersonalAgentConversationView: View {
         openFailed = !original.openWeb(page)
     }
 
-    /// Under something Yardlet does not show yet, a way to it on the dot's page.
     @ViewBuilder
     private func unsupportedLink(_ message: PersonalAgentMessage) -> some View {
         if !message.isDeleted, message.isUnsupported || message.attachments.contains(where: { !$0.opensHere && $0.url == nil }),
-           let page = DotsLinks.web(for: agent) {
+           agent.capabilities.contains(.originalApp), let page = DotsLinks.web(for: agent) {
             PersonalAgentChip(title: L10n.string("Open This Dot on the Web"), systemName: "arrow.up.right.square",
                               alignsTrailing: message.author == .person) { openWeb(page) }
         }
     }
 
-    /// The top of the loaded history: earlier pages load when it comes into view, once each time, and
-    /// stay where the person was reading; a failure waits for the person to try again.
     private var olderMessages: some View {
         HStack(spacing: 8) {
             if conversation.isLoading, conversation.loaded {
@@ -728,18 +581,14 @@ struct PersonalAgentConversationView: View {
 
     private func readEarlier() {
         guard !conversation.isLoading else { return }
-        // Prepending keeps the message read first in its place.
         conversation.anchor = conversation.visibleMessages.first?.id
         loadOlder()
     }
 
-    /// Whether the person can reply to `message` here: a message of the room, not deleted, in a room
-    /// that takes replies. Inside a thread no reply nests, as in the provider's app.
     private func canReply(to message: PersonalAgentMessage, inThread: Bool) -> Bool {
-        !inThread && !message.isDeleted && conversation.allowsReplies
+        !inThread && !message.isDeleted && conversation.allowsReplies && agent.capabilities.contains(.replies)
     }
 
-    /// Above a reply in the room, what it answers, unless the message before is of its own thread.
     @ViewBuilder
     private func quote(of message: PersonalAgentMessage, inThread: Bool) -> some View {
         if !inThread, conversation.replies.quoted.contains(message.id), let quote = conversation.replies.quote(for: message) {
@@ -749,7 +598,6 @@ struct PersonalAgentConversationView: View {
         }
     }
 
-    /// Under a message of the room with replies, their number or View replies.
     @ViewBuilder
     private func replyIndicator(of message: PersonalAgentMessage, inThread: Bool) -> some View {
         if !inThread, let count = conversation.replies.indicators[message.id] {
@@ -775,45 +623,37 @@ struct PersonalAgentConversationView: View {
         }
     }
 
-    /// Under a message, shown on hover or focus as a task's messages show theirs: its copy, Reply where
-    /// the room takes one, and when it was sent.
     private func messageActions(_ message: PersonalAgentMessage, inThread: Bool) -> PersonalAgentMessageActions {
         PersonalAgentMessageActions(
-            copyText: message.isDeleted ? "" : message.text, sentAt: message.createdAt,
+            copyText: message.isDeleted ? "" : message.text,
+            sentAt: !message.isDeleted && message.text.isEmpty ? message.createdAt : nil,
             reply: canReply(to: message, inThread: inThread) ? { replyActions.open(message.id, nil) } : nil,
             timeFirst: message.author == .person)
     }
 
     @ViewBuilder
     private func personRow(_ message: PersonalAgentMessage, inThread: Bool) -> some View {
-        VStack(alignment: .trailing, spacing: 6) {
+        VStack(alignment: .trailing, spacing: 4) {
             quote(of: message, inThread: inThread)
-            // The pictures above the words, as a sent request's images are.
             images(of: message)
                 .padding(.leading, ConversationLayout.sentMessageLeadingSpace)
-            // A message of pictures or files alone has no empty bubble.
             if message.isDeleted || !message.text.isEmpty {
-                // The bubble as a task's sent message draws it; its actions are this row's own.
-                HStack(spacing: 0) {
+                HStack(alignment: .bottom, spacing: 8) {
                     Spacer(minLength: ConversationLayout.sentMessageLeadingSpace)
+                    if let sentAt = message.createdAt { PersonalAgentBubbleTime(date: sentAt, alignsTrailing: true) }
                     Group {
                         if message.isDeleted {
-                            Text(L10n.string("Message deleted")).italic().foregroundStyle(.secondary)
+                            Text(L10n.string("Message deleted")).italic().foregroundStyle(ParityTheme.onAccentButton.opacity(0.75))
                         } else {
-                            Text(message.text).textSelection(.enabled)
+                            Text(message.text).textSelection(.enabled).foregroundStyle(ParityTheme.onAccentButton)
                         }
                     }
                     .font(ParityTheme.conversationFont(scale: scale))
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(ConversationLayout.sentBubblePadding)
-                    .background(ParityTheme.userBubbleFill,
-                                in: RoundedRectangle(cornerRadius: ConversationLayout.sentBubbleCornerRadius, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: ConversationLayout.sentBubbleCornerRadius, style: .continuous)
-                            .strokeBorder(ParityTheme.separator, lineWidth: 1)
-                            .allowsHitTesting(false)
-                    }
-                    .frame(maxWidth: ConversationLayout.sentBubbleMaximumWidth, alignment: .trailing)
+                    .padding(PersonalAgentBubble.padding)
+                    .background(ParityTheme.accentButtonFill, in: PersonalAgentBubble.shape)
+                    .frame(maxWidth: PersonalAgentBubble.maximumWidth, alignment: .trailing)
+                    .layoutPriority(1)
                 }
             }
             attachments(of: message)
@@ -829,39 +669,63 @@ struct PersonalAgentConversationView: View {
 
     @ViewBuilder
     private func otherRow(_ message: PersonalAgentMessage, startsRun: Bool, inThread: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            // The first of an author's run says who wrote it; the ones after read on as its continuation,
-            // their times with their actions.
-            if startsRun {
-                HStack(spacing: 8) {
+        HStack(alignment: .top, spacing: 10) {
+            Group {
+                if startsRun {
                     PersonalAgentAvatarView(name: author(message.author),
                                             data: message.author == .agent ? avatar : nil,
-                                            sheet: message.author == .agent ? sheet : nil, plays: false, size: 20)
-                    Text(author(message.author)).font(.parity(.control, weight: .semibold, scale: scale))
+                                            sheet: message.author == .agent ? sheet : nil, plays: false,
+                                            size: PersonalAgentBubble.avatarSize)
+                } else {
+                    Color.clear
                 }
-                .padding(.bottom, 2)
             }
-            quote(of: message, inThread: inThread)
-            if message.isDeleted {
-                Text(L10n.string("Message deleted")).foregroundStyle(.secondary).italic()
-            } else if !message.text.isEmpty {
-                TranscriptMarkdownText(text: message.text)
-                    .font(ParityTheme.conversationFont(scale: scale))
-                    .textSelection(.enabled)
+            .frame(width: PersonalAgentBubble.avatarSize, height: PersonalAgentBubble.avatarSize)
+            VStack(alignment: .leading, spacing: 4) {
+                if startsRun {
+                    Text(author(message.author))
+                        .font(.parity(.caption, weight: .semibold, scale: scale))
+                        .foregroundStyle(.secondary)
+                        .padding(.leading, 2)
+                }
+                quote(of: message, inThread: inThread)
+                if message.isDeleted || !message.text.isEmpty {
+                    HStack(alignment: .bottom, spacing: 8) {
+                        PersonalAgentBubbleWidth(maximum: PersonalAgentBubble.maximumWidth) {
+                            Group {
+                                if message.isDeleted {
+                                    Text(L10n.string("Message deleted")).foregroundStyle(.secondary).italic()
+                                } else {
+                                    TranscriptMarkdownText(text: message.text)
+                                        .font(ParityTheme.conversationFont(scale: scale))
+                                        .textSelection(.enabled)
+                                }
+                            }
+                            .padding(PersonalAgentBubble.padding)
+                            .background(ParityTheme.elevated, in: PersonalAgentBubble.shape)
+                            .overlay {
+                                PersonalAgentBubble.shape.strokeBorder(ParityTheme.separator, lineWidth: 1).allowsHitTesting(false)
+                            }
+                        }
+                        .layoutPriority(1)
+                        if let sentAt = message.createdAt { PersonalAgentBubbleTime(date: sentAt) }
+                        Spacer(minLength: 0)
+                    }
+                }
+                images(of: message)
+                attachments(of: message)
+                requests(in: message)
+                unsupportedLink(message)
+                replyIndicator(of: message, inThread: inThread)
+                messageActions(message, inThread: inThread)
             }
-            images(of: message)
-            attachments(of: message)
-            requests(in: message)
-            unsupportedLink(message)
-            replyIndicator(of: message, inThread: inThread)
-            messageActions(message, inThread: inThread)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .modifier(RevealsActionsOnHover())
         .accessibilityElement(children: .contain)
     }
 
-    /// Whether the question a waiting option answer replies to is drawn, with its own way to stop waiting.
     private var showsWaitingQuestion: Bool {
         let id = conversation.optionReply.pending?.replyToMessageID
         return conversation.visibleMessages.contains {
@@ -869,13 +733,13 @@ struct PersonalAgentConversationView: View {
         }
     }
 
-    /// What the dot's message asks of the person: an input request to answer, or an option question.
     @ViewBuilder
     private func requests(in message: PersonalAgentMessage) -> some View {
         if !message.isDeleted, message.author == .agent {
             if let item = conversation.requests[message.id] {
                 PersonalAgentRequestCard(item: item, actions: requestActions,
-                                         openWeb: DotsLinks.web(for: agent).map { page in { openWeb(page) } })
+                                         openWeb: agent.capabilities.contains(.originalApp)
+                                             ? DotsLinks.web(for: agent).map { page in { openWeb(page) } } : nil)
             }
             if let option = optionState(of: message) {
                 PersonalAgentOptionQuestion(messageID: message.id, picker: option.picker, chosen: option.chosen,
@@ -884,8 +748,6 @@ struct PersonalAgentConversationView: View {
         }
     }
 
-    /// An option question's options and what was chosen: the provider's record, or the last reply that
-    /// chose one, an answer read only in its reply thread counting as one read in the room.
     private func optionState(of message: PersonalAgentMessage)
         -> (picker: DotsOptionPicker, chosen: Int?, isAnswered: Bool)? {
         guard let picker = DotsOptionPicker(metadata: message.metadata) else { return nil }
@@ -896,8 +758,6 @@ struct PersonalAgentConversationView: View {
         return (picker, chosen, picker.selected != nil || !replies.isEmpty)
     }
 
-    /// What a message drawn in the reply dialog shows, beyond the dialog's shared look: the row is drawn
-    /// again only when this changes, or when a card or an option it holds changes on its own.
     private func replyRowInputs(_ message: PersonalAgentMessage, startsRun: Bool) -> PersonalAgentReplyRowInputs {
         let option = message.isDeleted || message.author != .agent ? nil : optionState(of: message)
         return .init(message: message, startsRun: startsRun,
@@ -905,7 +765,6 @@ struct PersonalAgentConversationView: View {
                      optionChosen: option?.chosen, optionAnswered: option?.isAnswered ?? false)
     }
 
-    /// The message's pictures in place (`PersonalAgentImageAttachments`).
     @ViewBuilder
     private func images(of message: PersonalAgentMessage) -> some View {
         let pictures = message.isDeleted ? [] : message.attachments.filter(\.isImage)
@@ -915,7 +774,6 @@ struct PersonalAgentConversationView: View {
         }
     }
 
-    /// The message's other attachments, each by its name.
     @ViewBuilder
     private func attachments(of message: PersonalAgentMessage) -> some View {
         let files = message.attachments.filter { !$0.isImage }
@@ -929,7 +787,6 @@ struct PersonalAgentConversationView: View {
                                           alignsTrailing: trailing) { open(attachment) }
                             .disabled(isLoadingAttachment)
                     } else if let url = attachment.url {
-                        // A link the dot attached opens in the browser, as a link in its words does.
                         PersonalAgentChip(title: attachment.name, systemName: "link", isFile: true,
                                           alignsTrailing: trailing) { openWeb(url) }
                             .help(url.absoluteString)
@@ -953,9 +810,6 @@ struct PersonalAgentConversationView: View {
     }
 }
 
-/// What the stock app shows beside a dot's conversation, as far as Yardlet reads it: the dot, its
-/// Activity, its schedules, the computers its root thread can use, and its Outputs as far as they were
-/// read. Every part reads only; none starts work, connects a computer or changes the dot.
 struct PersonalAgentDetailsPanel: View {
     @Environment(\.yardletInterfaceScale) private var interfaceScale
     static let width: CGFloat = SessionRailPlacement.width
@@ -963,25 +817,18 @@ struct PersonalAgentDetailsPanel: View {
     let agent: PersonalAgent
     let avatar: Data?
     var sheet: PersonalAgentSpriteSheet?
-    /// The window's state, which only the picture and the pause read.
     var live: PersonalAgentCenter?
     let accountTitle: String?
     let details: PersonalAgentDetails?
     let isLoadingAttachment: Bool
     let outputActions: PersonalAgentOutputActions
-    /// Why an output chosen here did not open.
     var outputFailure: PersonalAgentOutputFailure? = nil
     let retry: () -> Void
     let loadMoreActivity: () -> Void
-    /// The Activity task read in place of the conversation, if any.
     var openedActivityID: String? = nil
-    /// Opens an Activity task's execution record.
     var openActivity: (String) -> Void = { _ in }
-    /// Reads the dot's bound threads, once the details show.
     var startThreads: () -> Void = {}
-    /// Opens a task the dot spawned, in the same reader as an Activity task.
     var openThread: (String) -> Void = { _ in }
-    /// Hides the details raised over a narrow conversation.
     var close: (() -> Void)? = nil
     @Environment(\.yardletInterfaceScale) private var scale
 
@@ -989,15 +836,29 @@ struct PersonalAgentDetailsPanel: View {
         ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: SessionRailPlacement.cardSpacing) {
                 profile
-                section(L10n.string("Activity")) { activity }
-                if let threads = details?.threads {
+                if agent.capabilities.contains(.cloudActivity) {
+                    section(L10n.string("Activity")) { activity }
+                }
+                if agent.capabilities.contains(.threads), let threads = details?.threads {
                     spawnedTasks(threads)
                 }
-                section(L10n.string("Scheduled")) { schedules }
-                if agent.rootThreadID != nil {
+                if agent.capabilities.contains(.schedules) {
+                    section(L10n.string("Scheduled")) { schedules }
+                }
+                if agent.capabilities.contains(.computers), agent.rootThreadID != nil {
                     section(L10n.string("Computers")) { computers }
                 }
-                if let outputs = details?.outputs {
+                if agent.capabilities.contains(.memoryFiles) {
+                    section(L10n.string("Memory")) {
+                        state(details?.memory, empty: "", isEmpty: { _ in false }) { files in
+                            if let details, let live {
+                                PersonalAgentMemoryEditor(files: files, details: details, center: live)
+                                    .id(agent.id)
+                            }
+                        }
+                    }
+                }
+                if agent.capabilities.contains(.attachments), let outputs = details?.outputs {
                     section(L10n.string("Outputs")) {
                         PersonalAgentOutputsList(outputs: outputs, isOpening: isLoadingAttachment, actions: outputActions,
                                                  openFailure: outputFailure)
@@ -1005,13 +866,11 @@ struct PersonalAgentDetailsPanel: View {
                 }
             }
             .font(.parity(.caption, scale: scale))
-            // The cards take the column's width, as a task's rail cards do (`SessionRailView`).
             .frame(width: Self.width - (isRaised ? ParitySpace.s12 : ParitySpace.s4) - ParitySpace.s12, alignment: .leading)
             .padding(.top, ParitySpace.s12)
             .padding(.bottom, ParitySpace.s16)
             .padding(.leading, isRaised ? ParitySpace.s12 : ParitySpace.s4)
             .padding(.trailing, ParitySpace.s12)
-            // Read when the details first show, not with every refresh of a hidden panel.
             .task(id: details?.threads.map(ObjectIdentifier.init)) { startThreads() }
         }
         .scrollIndicators(.automatic)
@@ -1019,10 +878,9 @@ struct PersonalAgentDetailsPanel: View {
         .frame(maxHeight: .infinity, alignment: .top)
         .background(isRaised ? ParityTheme.elevated : ParityTheme.canvas)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(L10n.string("Dot details"))
+        .accessibilityLabel(L10n.string("Details"))
     }
 
-    /// Raised over a narrow conversation, on the floating card's elevated fill.
     private var isRaised: Bool { close != nil }
 
     private var profile: some View {
@@ -1037,8 +895,8 @@ struct PersonalAgentDetailsPanel: View {
             }
             Spacer(minLength: 0)
             if let close {
-                ParityHeaderButton(systemName: "xmark", help: L10n.string("Hide dot details"), action: close)
-                    .accessibilityLabel(L10n.string("Hide dot details"))
+                ParityHeaderButton(systemName: "xmark", help: L10n.string("Hide details"), action: close)
+                    .accessibilityLabel(L10n.string("Hide details"))
                     .frame(maxHeight: .infinity, alignment: .top)
             }
         }
@@ -1050,8 +908,6 @@ struct PersonalAgentDetailsPanel: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    /// A card of the details, in the look of a task's rail cards (`SessionRailCard`): its title in the
-    /// header row, its rows under it.
     private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(title)
@@ -1121,7 +977,6 @@ struct PersonalAgentDetailsPanel: View {
         }
     }
 
-    /// The Codex tasks the dot's conversations started, shown once read and only when there are any.
     @ViewBuilder
     private func spawnedTasks(_ list: PersonalAgentThreadList) -> some View {
         switch list.state {
@@ -1175,14 +1030,68 @@ struct PersonalAgentDetailsPanel: View {
 
     private var schedules: some View {
         state(details?.schedules, empty: L10n.string("No scheduled tasks."), isEmpty: \.isEmpty) { items in
-            SessionRailLimitedList(items: items, limit: 5) { item in
-                SessionRailRow(systemName: "clock", title: item.title ?? L10n.string("Scheduled task")) {
-                    if item.isEnabled == false {
-                        Text(L10n.string("Off")).font(.yardlet(.caption, scale: interfaceScale)).foregroundStyle(.tertiary)
-                    }
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(items.filter { $0.kind == .heartbeat }) { heartbeatRow($0) }
+                let jobs = items.filter { $0.kind == .scheduled }
+                if !jobs.isEmpty {
+                    SessionRailLimitedList(items: jobs, limit: 5) { scheduleRow($0) }
                 }
             }
         }
+    }
+
+    private func heartbeatRow(_ item: PersonalAgentSchedule) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            SessionRailRow(systemName: "heart", title: item.title ?? L10n.string("Heartbeat")) {
+                Text(item.isEnabled == false ? L10n.string("Paused") : Self.every(item.interval))
+                    .font(.yardlet(.caption, scale: interfaceScale)).foregroundStyle(.tertiary)
+            }
+            scheduleNote(L10n.string("Heartbeat · checks in this conversation when it's idle"), systemName: nil)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func scheduleRow(_ item: PersonalAgentSchedule) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            SessionRailRow(systemName: "clock", title: item.title ?? L10n.string("Scheduled task")) {
+                if item.isEnabled == false {
+                    Text(L10n.string("Off")).font(.yardlet(.caption, scale: interfaceScale)).foregroundStyle(.tertiary)
+                } else if let timing = item.timing {
+                    Text(timing).font(.yardlet(.caption, scale: interfaceScale)).foregroundStyle(.tertiary).lineLimit(1)
+                }
+            }
+            if let model = item.model {
+                scheduleNote(L10n.format("Runs on its own with %@", model), systemName: "pin")
+            }
+            if let reason = item.blockedReason {
+                Label {
+                    Text(reason.isEmpty ? L10n.string("Setup needed. It won't run until its setup is fixed.")
+                         : L10n.format("Setup needed: %@", reason))
+                        .lineLimit(3).fixedSize(horizontal: false, vertical: true)
+                } icon: { Image(systemName: "exclamationmark.triangle.fill") }
+                    .font(.yardlet(.caption, scale: interfaceScale))
+                    .foregroundStyle(.orange)
+                    .padding(.leading, 24 * interfaceScale)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func scheduleNote(_ text: String, systemName: String?) -> some View {
+        HStack(spacing: 4) {
+            if let systemName { Image(systemName: systemName).accessibilityHidden(true) }
+            Text(text).lineLimit(1).truncationMode(.middle)
+        }
+        .font(.yardlet(.caption, scale: interfaceScale))
+        .foregroundStyle(.secondary)
+        .padding(.leading, 24 * interfaceScale)
+    }
+
+    static func every(_ interval: TimeInterval?) -> String {
+        guard let interval, interval.isFinite, interval > 0 else { return L10n.string("On") }
+        let minutes = Int((interval / 60).rounded())
+        if minutes >= 60, minutes % 60 == 0 { return L10n.format("Every %lld h", Int64(minutes / 60)) }
+        return L10n.format("Every %lld min", Int64(max(1, minutes)))
     }
 
     private var computers: some View {
@@ -1226,7 +1135,6 @@ struct PersonalAgentDetailsPanel: View {
         }
     }
 
-    /// The provider's availability when it gives one; otherwise only whether the dot may use the computer.
     static func statusText(_ computer: PersonalAgentComputer) -> String? {
         switch computer.availability {
         case .connected: L10n.string("Connected")
@@ -1237,12 +1145,9 @@ struct PersonalAgentDetailsPanel: View {
     }
 }
 
-/// What the dot's composer does with files: each goes to the dot the conversation shows.
 struct PersonalAgentComposerFiles {
-    /// Where the files go, taken before choosing or reading them.
     var target: () -> PersonalAgentFileTarget? = { nil }
     var attach: ([PersonalAgentFileSource], PersonalAgentFileTarget) -> Void = { _, _ in }
-    /// A pasted picture, as what makes its PNG bytes.
     var attachImage: (@escaping @Sendable () -> Data?, PersonalAgentFileTarget) -> Void = { _, _ in }
     var retry: () -> Void = {}
     var remove: (UUID) -> Void = { _ in }
@@ -1251,21 +1156,19 @@ struct PersonalAgentComposerFiles {
 private struct PersonalAgentComposer: View {
     @Environment(\.yardletInterfaceScale) private var interfaceScale
     @Bindable var draft: PersonalAgentDraft
+    var agentName = ""
     let send: () -> Void
     var files = PersonalAgentComposerFiles()
-    /// The room takes files; otherwise the file button and drops are off, and files already here wait.
     var allowsFiles = true
-    /// The reply thread just opened over the composer, whose opening gives the field focus.
     var focusRequest: String? = nil
-    /// The reply dialog's record of where focus was before it opened.
     var replyKeys: PersonalAgentReplyKeys? = nil
     var onEscape: () -> Void = {}
+    var stops: PersonalAgentCenter? = nil
     @AppStorage(SendShortcut.preferenceKey) private var sendShortcut = SendShortcut.return
     @FocusState private var focused: Bool
     @State private var confirmsEditing = false
     @State private var confirmsRecovery = false
 
-    /// Words or files: a file alone is a message, and Send waits for one still uploading.
     private var hasMessage: Bool {
         !draft.editor.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draft.files.isEmpty
     }
@@ -1298,7 +1201,8 @@ private struct PersonalAgentComposer: View {
                     if allowsFiles { Button(L10n.string("Retry upload"), action: files.retry) }
                 }
             }
-            ComposerEditor(draft: draft.editor, placeholder: L10n.string("Message your dot…"),
+            ComposerEditor(draft: draft.editor, placeholder: agentName.isEmpty ? L10n.string("Message your personal agent…")
+                                                                   : L10n.format("Message %@…", agentName),
                 accessibilityHint: (sendShortcut.sendKeyName.isEmpty ? nil : L10n.format("Press %@ to send", sendShortcut.sendKeyName)), metrics: .task(),
                 input: nil, onExternalInput: externalInput, mentionRoots: [], commands: nil,
                 isCommandMenuOpen: false, isMenuOpen: false, showsChips: !draft.files.isEmpty,
@@ -1314,6 +1218,7 @@ private struct PersonalAgentComposer: View {
                             .accessibilityLabel(L10n.string("Add files or photos"))
                             .disabled(!allowsFiles || draft.files.count >= PersonalAgentFileRules.maximumCount)
                         Spacer()
+                        if let stops { PersonalAgentStopButton(center: stops) }
                         if draft.isSending { ProgressView().controlSize(.small) }
                         if draft.pending == nil {
                             ParityIconButton(systemName: "arrow.up", help: L10n.string("Send"), isProminent: true,
@@ -1325,11 +1230,9 @@ private struct PersonalAgentComposer: View {
                     }
                     .padding(.leading, 10).padding(.trailing, 9).padding(.bottom, 9)
                 }
-                // A pending result is resolved with the original request, text and files.
                 .disabled(draft.isSending || draft.pending != nil)
                 .shadow(color: .black.opacity(0.05), radius: 10, y: 3)
         }
-        // A thread opened over the composer gives its field focus, with the caret after the draft.
         .background(PersonalAgentComposerFocus(request: focusRequest, keys: replyKeys).accessibilityHidden(true))
         .onChange(of: focusRequest) { _, request in
             if request != nil, !focused { focused = true }
@@ -1353,7 +1256,6 @@ private struct PersonalAgentComposer: View {
         return { receive($0) }
     }
 
-    /// A paste or drop on the composer: files as they are, a picture as PNG, made off the main thread.
     private func receive(_ input: ComposerExternalInput) {
         guard draft.pending == nil, !draft.isSending, let target = files.target() else { return }
         switch input {
@@ -1381,8 +1283,6 @@ private struct PersonalAgentComposer: View {
     }
 }
 
-/// A file in the dot's composer: a picture as its thumbnail, anything else by name, each with its
-/// upload shown over it (a spinner while it goes up, a warning when it did not) and a remove button.
 private struct PersonalAgentFileChip: View {
     @Environment(\.yardletInterfaceScale) private var interfaceScale
     let file: PersonalAgentDraftFile
@@ -1445,6 +1345,122 @@ private struct PersonalAgentFileChip: View {
         case .queued, .uploading: L10n.string("Uploading")
         case .uploaded: nil
         case let .failed(failure): failure == .uploadInterrupted ? L10n.string("Not uploaded") : L10n.string("Upload failed")
+        }
+    }
+}
+
+enum PersonalAgentBubble {
+    static let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+    static let padding = EdgeInsets(top: 8, leading: 13, bottom: 8, trailing: 13)
+    static let maximumWidth: CGFloat = 520
+    static let avatarSize: CGFloat = 28
+}
+
+struct PersonalAgentBubbleWidth: Layout {
+    let maximum: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let child = subviews.first else { return .zero }
+        let width = self.width(for: proposal, child: child)
+        return child.sizeThatFits(ProposedViewSize(width: width, height: nil))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let child = subviews.first else { return }
+        child.place(at: bounds.origin, anchor: .topLeading,
+                    proposal: ProposedViewSize(width: bounds.width, height: bounds.height))
+    }
+
+    private func width(for proposal: ProposedViewSize, child: LayoutSubview) -> CGFloat {
+        let available = min(proposal.width ?? maximum, maximum)
+        let ideal = child.sizeThatFits(.unspecified).width
+        return ideal.isFinite ? min(ideal.rounded(.up) + 1, available) : available
+    }
+}
+
+struct PersonalAgentBubbleTime: View {
+    let date: Date
+    var alignsTrailing = false
+    @Environment(\.yardletInterfaceScale) private var scale
+
+    var body: some View {
+        ZStack(alignment: alignsTrailing ? .bottomTrailing : .bottomLeading) {
+            Text(ConversationMessageTime.text(for: date))
+                .font(.yardlet(.caption, scale: scale))
+                .monospacedDigit()
+                .lineLimit(1)
+                .hidden()
+                .accessibilityHidden(true)
+            ConversationMessageTime(date: date)
+        }
+        .fixedSize()
+        .padding(.bottom, 2)
+    }
+}
+
+struct PersonalAgentHeaderChrome {
+    let height: CGFloat
+    var isTitleBar = false
+    let wrap: @MainActor (AnyView) -> AnyView
+}
+
+private struct PersonalAgentHeaderChromeKey: EnvironmentKey {
+    static var defaultValue: PersonalAgentHeaderChrome? { nil }
+}
+
+extension EnvironmentValues {
+    var personalAgentHeaderChrome: PersonalAgentHeaderChrome? {
+        get { self[PersonalAgentHeaderChromeKey.self] }
+        set { self[PersonalAgentHeaderChromeKey.self] = newValue }
+    }
+}
+
+struct PersonalAgentHeaderGap: View {
+    @Environment(\.personalAgentHeaderChrome) private var chrome
+
+    var body: some View {
+        if chrome?.isTitleBar == true {
+            WindowDragRegion().frame(minWidth: 8, maxWidth: .infinity)
+        } else {
+            Spacer(minLength: 8)
+        }
+    }
+}
+
+struct PersonalAgentHeader<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    @Environment(\.personalAgentHeaderChrome) private var chrome
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let chrome {
+                chrome.wrap(AnyView(row.environment(\.parityHeaderControls, true)))
+                    .frame(height: chrome.height)
+            } else {
+                row.padding(.leading, 16).padding(.trailing, 8)
+                    .frame(height: PersonalAgentConversationView.headerHeight)
+                    .environment(\.parityHeaderControls, true)
+            }
+            Rectangle().fill(ParityTheme.separator).frame(height: 1)
+        }
+        .accessibilityElement(children: .contain)
+    }
+
+    private var row: some View {
+        HStack(spacing: 8) { content() }
+    }
+}
+
+struct PersonalAgentTabAvatar: View {
+    let center: PersonalAgentCenter
+    let identity: PersonalAgentIdentity
+
+    var body: some View {
+        if let agent = center.agents.first(where: { $0.id == identity }) {
+            PersonalAgentAvatarView(name: agent.name, data: center.avatar(for: agent), sheet: center.spriteSheet(for: agent),
+                                    plays: false, size: 16)
+        } else {
+            Image(systemName: "circle.dotted").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
         }
     }
 }
