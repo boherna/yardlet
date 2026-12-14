@@ -15,6 +15,7 @@ struct ClaudeAppActivity: Equatable, Sendable {
     }
 
     func describes(taskActivity: Date) -> Bool {
+        if isWorking { return true }
         guard let lastSeenAt else { return false }
         return lastSeenAt.addingTimeInterval(ClaudeAppActivity.tolerance) >= taskActivity
     }

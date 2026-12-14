@@ -330,6 +330,8 @@ final class HardenedForkTests: XCTestCase {
         let activity = ClaudeAppActivity(lastActivityAt: seen, turnEndedAt: seen)
         XCTAssertTrue(activity.describes(taskActivity: seen))
         XCTAssertFalse(activity.describes(taskActivity: seen.addingTimeInterval(60)), "A task Yardlet went on with is its own")
+        XCTAssertTrue(ClaudeAppActivity(isWorking: true, lastActivityAt: seen).describes(taskActivity: seen.addingTimeInterval(60)),
+                      "A turn the Claude app is running writes the conversation ahead of the app's own times")
     }
 
     func testTheClaudeAppsUnreadListIsReadFromItsStorage() throws {
@@ -391,5 +393,14 @@ final class HardenedForkTests: XCTestCase {
         current = try XCTUnwrap(model.store.sessions.first)
         XCTAssertFalse(current.hasUnreadUpdate, "Read in the Claude app")
         XCTAssertNil(model.taskAttentionDetails[task.id])
+
+        await model.followClaudeAppActivity([conversation: ClaudeAppActivity(
+            waitsOnPerson: true, isUnread: true, lastActivityAt: ended, turnEndedAt: ended)])
+        let later = ended.addingTimeInterval(600)
+        _ = try await model.store.moveLastActivity(id: task.id, forwardTo: later)
+        await model.followClaudeAppActivity([conversation: ClaudeAppActivity(
+            isWorking: true, isUnread: false, lastActivityAt: later.addingTimeInterval(-300))])
+        current = try XCTUnwrap(model.store.sessions.first)
+        XCTAssertFalse(current.hasUnreadUpdate, "Read and answered in the Claude app, in a turn still running")
     }
 }
