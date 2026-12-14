@@ -44,6 +44,12 @@ enum ClaudeDesktopSessionCatalog {
         /// The conversations the session was on before this one (`priorCliSessionIds`), each with when it left it
         /// (`priorCliSessionLeftAt`): a session moves to a new conversation when it is cleared, for one.
         var earlierConversations: [EarlierConversation] = []
+        /// When its latest turn ended (`lastTurnEdgeAt`).
+        var lastTurnEndedAt: Date? = nil
+        /// The latest turn ended on a question for the person, which the app's list marks as waiting
+        /// on them until they answer: a standing ask (`standingAsk`), or the summary the app wrote of
+        /// that turn (`postTurnSummary` for `lastAssistantUuid`) says it asks the person.
+        var waitsOnPerson = false
     }
 
     struct EarlierConversation: Equatable, Sendable {
@@ -99,7 +105,16 @@ enum ClaudeDesktopSessionCatalog {
                 : text((value["spawnedFrom"] as? [String: Any])?["sessionId"]) ?? text(value["forkedFromSessionId"]),
             additionalDirectories: additionalDirectories(value["additionalDirectories"], besides: workspace),
             scheduledTaskID: text(value["scheduledTaskId"]), createdAt: time("createdAt"),
-            earlierConversations: earlier)
+            earlierConversations: earlier, lastTurnEndedAt: time("lastTurnEdgeAt"),
+            waitsOnPerson: waitsOnPerson(value))
+    }
+
+    /// Whether the session's latest turn asks the person something (`Session.waitsOnPerson`).
+    private static func waitsOnPerson(_ value: [String: Any]) -> Bool {
+        if value["standingAsk"] is [String: Any] { return true }
+        guard let summary = value["postTurnSummary"] as? [String: Any], summary["asks_user"] as? Bool == true,
+              let about = text(value["postTurnSummaryFor"]), about == text(value["lastAssistantUuid"]) else { return false }
+        return true
     }
 
     /// The absolute folders of an `additionalDirectories` array, each once and without the session's
@@ -132,6 +147,11 @@ enum ClaudeDesktopSessionCatalog {
     /// Every session file under `root` (`<organization>/<account>/local_*.json`). Links, other
     /// files and files that do not parse are skipped.
     static func sessions(in root: URL) -> [Session] {
+        sessionFiles(in: root).compactMap { file in (try? Data(contentsOf: file)).flatMap(session(from:)) }
+    }
+
+    /// The session files under every organization and account, within the size and count limits.
+    static func sessionFiles(in root: URL) -> [URL] {
         let manager = FileManager.default
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey]
         func entries(_ folder: URL) -> [URL] {
@@ -150,11 +170,11 @@ enum ClaudeDesktopSessionCatalog {
                     guard let values = try? file.resourceValues(forKeys: keys), values.isRegularFile == true,
                           values.isSymbolicLink != true, (values.fileSize ?? 0) <= maximumFileBytes else { continue }
                     files.append(file)
-                    if files.count >= maximumFiles { break }
+                    if files.count >= maximumFiles { return files }
                 }
             }
         }
-        return files.compactMap { file in (try? Data(contentsOf: file)).flatMap(session(from:)) }
+        return files
     }
 
     /// The session whose app ID (`local_…`) is `desktopSessionID`, from its own file under any

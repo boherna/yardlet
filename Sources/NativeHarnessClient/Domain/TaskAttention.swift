@@ -29,6 +29,8 @@ struct TaskAttentionDetail: Equatable, Sendable {
     /// A tab of the task's browser waits on the person (a passkey, a site's sign-in, a dialog, a file chooser, a
     /// permission, the agent's handoff), whatever its turn does: the live browser says so, not the transcript.
     var browserWait: BrowserPersonWait?
+    /// The Claude app runs a turn in the task's conversation (`ClaudeAppActivity.isWorking`).
+    var isRunningElsewhere = false
 
     static let none = TaskAttentionDetail()
 
@@ -36,7 +38,7 @@ struct TaskAttentionDetail: Equatable, Sendable {
     /// or plan limit, no lost connection, no browser tab waiting.
     var leavesOnlyAResult: Bool {
         pendingRequest == nil && idleRequest == nil && usageLimit == nil && errorMessage == nil && !isReconnecting
-            && browserWait == nil
+            && browserWait == nil && !isRunningElsewhere
     }
 
     /// The latest turn of a transcript: everything after the last request the person sent. A
@@ -154,7 +156,8 @@ struct TaskAttentionDetail: Equatable, Sendable {
             errorMessage: errorMessage ?? other.errorMessage,
             idleRequest: idleRequest ?? other.idleRequest,
             isReconnecting: isReconnecting || other.isReconnecting,
-            browserWait: browserWait ?? other.browserWait
+            browserWait: browserWait ?? other.browserWait,
+            isRunningElsewhere: isRunningElsewhere || other.isRunningElsewhere
         )
     }
 }

@@ -87,7 +87,8 @@ enum SidebarRowTrailingItem: Equatable, Sendable {
 
 enum SidebarTaskIndicatorProjection {
     /// The state a task row shows. A request waiting on the person comes first; then a turn still
-    /// working (a bash-mode command counts, whatever the provider status); then how the latest turn
+    /// working (a bash-mode command counts, whatever the provider status, and so does a turn the
+    /// Claude app runs in the conversation); then how the latest turn
     /// ended, a plan limit before another failure; then an unread result.
     static func status(
         of session: SessionRecord,
@@ -98,7 +99,7 @@ enum SidebarTaskIndicatorProjection {
             return request == .input ? .needsInput : .awaitingApproval
         }
         if detail?.browserWait != nil { return .waitingInBrowser }
-        if session.status == .running || isShellBusy { return .running }
+        if session.status == .running || isShellBusy || detail?.isRunningElsewhere == true { return .running }
         if detail?.isReconnecting == true { return .reconnecting }
         if let limit = detail?.usageLimit { return .usageLimit(limit) }
         if session.status == .failed || session.completionState == .failed {

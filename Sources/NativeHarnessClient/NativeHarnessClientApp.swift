@@ -479,6 +479,8 @@ struct NativeHarnessClientApp: App {
                         // Hardened fork: Claude app sessions by repository, each schedule's runs under its latest.
                         await model.mergeSubfolderProjectsIntoRepositoriesOnce()
                         await model.groupScheduledRunsFromTheClaudeApp()
+                        // Hardened fork: the Claude app's running, waiting and unread marks on its sessions' rows.
+                        if !QABackground.isOn { model.startClaudeAppActivityWatch() }
                         // The Claude app's and Codex's lists, now that the index is loaded.
                         Task {
                             await newestRuntimes.value

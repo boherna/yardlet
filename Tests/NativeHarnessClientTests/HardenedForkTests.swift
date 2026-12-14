@@ -299,4 +299,127 @@ final class HardenedForkTests: XCTestCase {
                                          inTranscript: #"<cross-session-message from="uds:/tmp/cc-socks/1.sock" from-name="A B">"#),
                        "A B", "Unescaped too")
     }
+
+    // MARK: The Claude app's marks on its sessions' rows
+
+    func testTheCatalogReadsWhenATurnEndedAndWhetherItAsks() throws {
+        let data = Data(#"""
+        {"cliSessionId": "11111111-2222-4333-8444-555555555555", "cwd": "/tmp/w", "lastActivityAt": 1797261407233,
+         "lastTurnEdgeAt": 1797261407237, "standingAsk": {"at": 1797261407237}}
+        """#.utf8)
+        let session = try XCTUnwrap(ClaudeDesktopSessionCatalog.session(from: data))
+        XCTAssertEqual(session.lastTurnEndedAt, Date(timeIntervalSince1970: 1_797_261_407.237))
+        XCTAssertTrue(session.waitsOnPerson)
+        let answered = try XCTUnwrap(ClaudeDesktopSessionCatalog.session(from: Data(#"""
+        {"cliSessionId": "11111111-2222-4333-8444-555555555555", "cwd": "/tmp/w", "standingAsk": null}
+        """#.utf8)))
+        XCTAssertFalse(answered.waitsOnPerson)
+        let summaryAsks = try XCTUnwrap(ClaudeDesktopSessionCatalog.session(from: Data(#"""
+        {"cliSessionId": "11111111-2222-4333-8444-555555555555", "cwd": "/tmp/w", "lastAssistantUuid": "a2",
+         "postTurnSummary": {"status_category": "blocked", "asks_user": true}, "postTurnSummaryFor": "a2"}
+        """#.utf8)))
+        XCTAssertTrue(summaryAsks.waitsOnPerson, "The summary of the latest turn asks the person")
+        let earlierSummary = try XCTUnwrap(ClaudeDesktopSessionCatalog.session(from: Data(#"""
+        {"cliSessionId": "11111111-2222-4333-8444-555555555555", "cwd": "/tmp/w", "lastAssistantUuid": "a3",
+         "postTurnSummary": {"status_category": "blocked", "asks_user": true}, "postTurnSummaryFor": "a2"}
+        """#.utf8)))
+        XCTAssertFalse(earlierSummary.waitsOnPerson, "A summary of an earlier turn says nothing of the latest")
+    }
+
+    func testATurnTheClaudeAppRunsShowsTheRunningMark() {
+        let task = SessionRecord(harness: .claudeCode, workspaceURL: URL(filePath: "/tmp"),
+                                 runtimeExecutableURL: URL(filePath: "/tmp/c"), title: "CTO")
+        var detail = TaskAttentionDetail()
+        detail.isRunningElsewhere = true
+        XCTAssertEqual(SidebarTaskIndicatorProjection.status(of: task, detail: detail), .running)
+        XCTAssertFalse(detail.leavesOnlyAResult)
+    }
+
+    /// A session going onto the Claude app's unread list makes its task unread once, not while the person has it in
+    /// front of them; reading the task in Yardlet keeps it read; leaving the list reads it; and a list that could not
+    /// be read changes nothing.
+    func testTheClaudeAppsUnreadListFollowsTheTaskOnce() {
+        func change(_ isUnread: Bool?, mirrored: Bool, isShown: Bool = false,
+                    hasUnread: Bool = false) -> ClaudeAppActivity.ReadingChange? {
+            ClaudeAppActivity.readingChange(ClaudeAppActivity(isUnread: isUnread), mirrored: mirrored, isShown: isShown,
+                                            hasUnread: hasUnread)
+        }
+        XCTAssertEqual(change(true, mirrored: false), .unread(marksUnread: true))
+        XCTAssertEqual(change(true, mirrored: false, isShown: true), .unread(marksUnread: false))
+        XCTAssertNil(change(true, mirrored: true), "Read in Yardlet while still on the list stays read")
+        XCTAssertEqual(change(false, mirrored: true, hasUnread: true), .readElsewhere)
+        XCTAssertEqual(change(false, mirrored: true), .forget)
+        XCTAssertNil(change(false, mirrored: false, hasUnread: true), "An unread of Yardlet's own stays")
+        XCTAssertNil(change(nil, mirrored: true, hasUnread: true), "No list read: nothing changes")
+        let seen = Date(timeIntervalSince1970: 1_000)
+        let activity = ClaudeAppActivity(lastActivityAt: seen, turnEndedAt: seen)
+        XCTAssertTrue(activity.describes(taskActivity: seen))
+        XCTAssertFalse(activity.describes(taskActivity: seen.addingTimeInterval(60)), "A task Yardlet went on with is its own")
+    }
+
+    /// The Claude app's list in its web storage: a write in a log and in a table, the later sequence winning, a
+    /// deletion meaning an empty list, and Snappy's literals and copies.
+    func testTheClaudeAppsUnreadListIsReadFromItsStorage() throws {
+        let key = [UInt8](ClaudeAppUnreadList.key)
+        let value = [UInt8]([1]) + Array(#"{"state":{"unreadIds":["local_a","local_b","other"]},"version":0}"#.utf8)
+        XCTAssertEqual(ClaudeAppUnreadList.unreadIDs(in: Data(value)), ["local_a", "local_b"])
+        func varint(_ number: Int) -> [UInt8] {
+            var bytes: [UInt8] = [], rest = number
+            while rest >= 0x80 { bytes.append(UInt8(rest & 0x7f) | 0x80); rest >>= 7 }
+            return bytes + [UInt8(rest)]
+        }
+        func little(_ number: UInt64, _ width: Int) -> [UInt8] { (0..<width).map { UInt8((number >> (8 * UInt64($0))) & 0xff) } }
+        // A log record holding one write batch: sequence 7, an unrelated write, then the list.
+        let batch = little(7, 8) + little(2, 4) + [1] + varint(3) + Array("abc".utf8) + varint(1) + [0]
+            + [1] + varint(key.count) + key + varint(value.count) + value
+        let log = Data([0, 0, 0, 0] + little(UInt64(batch.count), 2) + [1] + batch)
+        XCTAssertEqual(LevelDBFile.logWrite(of: ClaudeAppUnreadList.key, in: log),
+                       ClaudeAppUnreadList.Write(sequence: 8, value: Data(value)))
+        // A table of one data block and its index, both uncompressed, with the list deleted at sequence 9.
+        let internalKey = key + little(9 << 8, 8)
+        let data = varint(0) + varint(internalKey.count) + varint(0) + internalKey + little(0, 4) + little(1, 4)
+        let handle = varint(0) + varint(data.count)
+        let index = varint(0) + varint(internalKey.count) + varint(handle.count) + internalKey + handle
+            + little(0, 4) + little(1, 4)
+        var footer = varint(0) + varint(0) + varint(data.count + 5) + varint(index.count)
+        footer += [UInt8](repeating: 0, count: 40 - footer.count) + [0x57, 0xfb, 0x80, 0x8b, 0x24, 0x75, 0x47, 0xdb]
+        let table = Data(data + [0, 0, 0, 0, 0] + index + [0, 0, 0, 0, 0] + footer)
+        XCTAssertEqual(LevelDBFile.tableWrite(of: ClaudeAppUnreadList.key, in: table),
+                       ClaudeAppUnreadList.Write(sequence: 9, value: nil))
+        // "abcabcabcd": a three-byte literal, a copy of six at distance three, then a one-byte literal.
+        XCTAssertEqual(LevelDBFile.snappy([10, 2 << 2, 97, 98, 99, 1 | (2 << 2), 3, 0, 100]), Array("abcabcabcd".utf8))
+        XCTAssertNil(LevelDBFile.snappy([10, 2 << 2, 97]), "A cut-off block is no block")
+    }
+
+    func testATaskFollowsTheClaudeAppsRunningQuestionAndUnreadMarks() async throws {
+        let suite = "yardlet-claude-app-activity-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
+        let conversation = "11111111-2222-4333-8444-555555555555"
+        let before = Date(timeIntervalSince1970: 1_000)
+        let task = SessionRecord(harness: .claudeCode, workspaceURL: URL(filePath: "/tmp"),
+                                 runtimeExecutableURL: URL(filePath: "/tmp/c"), title: "Tofuli CTO",
+                                 updatedAt: before, providerSessionID: conversation)
+        let model = AppModel(store: SessionStore(sessions: [task]),
+                             runtimeSelections: RuntimeSelectionStore(discoversRuntimes: false),
+                             preferences: defaults, restoresIndexOnLaunch: false)
+        model.store.selectedSessionID = nil
+        await model.followClaudeAppActivity([conversation: ClaudeAppActivity(isWorking: true, lastActivityAt: before)])
+        XCTAssertEqual(model.taskAttentionDetails[task.id]?.isRunningElsewhere, true)
+
+        let ended = before.addingTimeInterval(120)
+        await model.followClaudeAppActivity([conversation: ClaudeAppActivity(
+            waitsOnPerson: true, isUnread: true, lastActivityAt: ended, turnEndedAt: ended)])
+        var current = try XCTUnwrap(model.store.sessions.first)
+        XCTAssertEqual(SidebarTaskIndicatorProjection.status(of: current, detail: model.taskAttentionDetails[task.id]),
+                       .needsInput)
+        XCTAssertTrue(current.hasUnreadUpdate)
+        XCTAssertEqual(current.updatedAt, ended, "The task moves up as the Claude app's row does")
+
+        await model.followClaudeAppActivity([conversation: ClaudeAppActivity(
+            isUnread: false, lastActivityAt: ended, turnEndedAt: ended)])
+        current = try XCTUnwrap(model.store.sessions.first)
+        XCTAssertFalse(current.hasUnreadUpdate, "Read in the Claude app")
+        XCTAssertNil(model.taskAttentionDetails[task.id])
+    }
 }
