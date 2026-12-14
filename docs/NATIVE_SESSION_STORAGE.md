@@ -690,8 +690,10 @@ homes, and stores the provider session ID, the `.native` scope and the account b
   the runs apart. The tasks made unread so are kept in `Yardlet.claudeAppActivity.mirroredUnread` in Yardlet's
   defaults, so a task read in Yardlet stays read while the session stays on the list, and one the person reads in
   the Claude app is read in Yardlet too. A list that cannot be read changes no task. Once Yardlet has worked in the
-  conversation after the Claude app's last activity, only the running dot still follows. Nothing is written to the
-  Claude app.
+  conversation after the Claude app's last activity, only the running dot still follows. While the Claude app's
+  process is `busy`, its marks are current whatever its times say: the app moves `lastActivityAt` and
+  `lastTurnEdgeAt` at the edges of a turn, while the conversation Yardlet reads grows all through it. Nothing is
+  written to the Claude app.
 - **Processes a Yardlet that has gone left behind:** the CLI keeps running after its standard input closes while a tool
   call or a background command runs, so when Yardlet crashes or is killed, such a process is adopted by launchd and
   stays registered with Yardlet's entrypoint (`native-harness-client`). Nothing reads it any more, so it is not taken
