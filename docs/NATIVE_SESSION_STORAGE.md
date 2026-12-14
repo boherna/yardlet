@@ -590,6 +590,22 @@ homes, and stores the provider session ID, the `.native` scope and the account b
   in the Claude app. It continues here once you close it there." on the task. The draft stays and the task state does
   not change. Import itself is not blocked. Once that process ends, sending attaches as usual. A registration whose
   process started at another time than its `procStart` says belongs to a process that has gone and holds nothing.
+- **The Claude app's row marks (hardened fork):** while Yardlet runs, every 3 seconds it reads the same session files
+  (only those whose size or modification date changed), the `status` of the other apps' `sessions/<pid>.json`
+  registrations (`ClaudeAppActivityReader`), and the Claude app's unread list (`ClaudeAppUnreadList`): the
+  `epitaxy-unread-v1` entry of its web storage, `{"state":{"unreadIds":["local_…"]}}`, in
+  `~/Library/Application Support/Claude/Local Storage/leveldb`. That folder is a LevelDB database the app owns, so it is
+  only read, without its lock: each table and log is searched for the entry (a file again only when its size or date
+  changed), and the write with the highest sequence number is the list. A task on a conversation Yardlet is not
+  running itself shows the running dot while that process is `busy`, and the waiting mark while its latest turn asks
+  the person something: `standingAsk` is set, or the app's summary of that turn (`postTurnSummary` for
+  `lastAssistantUuid`) has `asks_user`. A session going onto the unread list moves its task's activity forward to the
+  turn and makes the task unread, unless it is in front of the person; a scheduled run is left out, as Yardlet lists
+  the runs apart. The tasks made unread so are kept in `Yardlet.claudeAppActivity.mirroredUnread` in Yardlet's
+  defaults, so a task read in Yardlet stays read while the session stays on the list, and one the person reads in
+  the Claude app is read in Yardlet too. A list that cannot be read changes no task. Once Yardlet has worked in the
+  conversation after the Claude app's last activity, only the running dot still follows. Nothing is written to the
+  Claude app.
 - **Processes a Yardlet that has gone left behind:** the CLI keeps running after its standard input closes while a tool
   call or a background command runs, so when Yardlet crashes or is killed, such a process is adopted by launchd and
   stays registered with Yardlet's entrypoint (`native-harness-client`). Nothing reads it any more, so it is not taken

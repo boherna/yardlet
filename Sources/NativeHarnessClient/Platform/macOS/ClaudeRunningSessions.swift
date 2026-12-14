@@ -15,6 +15,8 @@ extension ClaudeConversationCatalog {
         /// The CLI keeps running after its input closes while a tool call or a background command
         /// runs, so such a process can outlive its Yardlet with nothing left to read it.
         let isYardletLeftover: Bool
+        /// The CLI says a turn is running (`status` "busy"), as the Claude app's list reads it.
+        var isBusy = false
     }
 
     /// Claude Code registers each running process as `sessions/<pid>.json` with its session ID.
@@ -25,6 +27,14 @@ extension ClaudeConversationCatalog {
     static func runningSessionIDs(configDirectory: URL, excludingProcessesOf owner: pid_t = getpid()) -> Set<String> {
         Set(runningProcesses(configDirectory: configDirectory)
             .filter { !$0.isYardletLeftover && !isDescendant($0.pid, of: owner) }
+            .map(\.sessionID))
+    }
+
+    /// The conversations another app's Claude Code process is running a turn in now: those of
+    /// `runningSessionIDs` whose process says it is busy.
+    static func busySessionIDs(configDirectory: URL, excludingProcessesOf owner: pid_t = getpid()) -> Set<String> {
+        Set(runningProcesses(configDirectory: configDirectory)
+            .filter { $0.isBusy && !$0.isYardletLeftover && !isDescendant($0.pid, of: owner) }
             .map(\.sessionID))
     }
 
@@ -46,7 +56,8 @@ extension ClaudeConversationCatalog {
             }
             return RunningProcess(pid: pid_t(number), sessionID: session.lowercased(), started: started,
                                   isYardletLeftover: info.kp_eproc.e_ppid == 1
-                                      && value["entrypoint"]?.stringValue == yardletEntrypoint)
+                                      && value["entrypoint"]?.stringValue == yardletEntrypoint,
+                                  isBusy: value["status"]?.stringValue == "busy")
         }
     }
 

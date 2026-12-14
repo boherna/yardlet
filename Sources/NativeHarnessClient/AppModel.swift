@@ -303,6 +303,8 @@ final class AppModel {
     /// Hardened fork: the Claude app's scheduled tasks and their runs (`groupScheduledRunsFromTheClaudeApp`), which the
     /// Scheduled tasks list shows by project and the task list leaves out.
     var claudeAppSchedules = ClaudeAppSchedules()
+    /// Hardened fork: what the Claude app's list marks for the sessions it runs (`refreshClaudeAppActivity`).
+    @ObservationIgnored var claudeAppActivity = ClaudeAppActivityFollow()
     /// When the next pass following the Claude app's and Codex's lists may run (`SessionListFollow`).
     @ObservationIgnored var sessionListFollowSchedule = SessionListFollow.Schedule()
     /// Set once the index is restored: a pass compares the sources with the tasks Yardlet has.
@@ -2256,6 +2258,7 @@ final class AppModel {
         if continuations.asksRestartQuestion(in: id) { detail.idleRequest = .input }
         if continuations.connectionResumes[id]?.isWaiting == true { detail.isReconnecting = true }
         if let wait = browserWaits[id] { detail.browserWait = wait.wait }
+        applyClaudeAppActivity(to: &detail, of: id)
         // A question asked while a Codex turn runs leaves its status as it was.
         if taskAttentionDetails[id]?.pendingRequest != detail.pendingRequest { continuations.restartRecordMayHaveChanged() }
         if detail == .none {
