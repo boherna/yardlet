@@ -403,4 +403,31 @@ final class HardenedForkTests: XCTestCase {
         current = try XCTUnwrap(model.store.sessions.first)
         XCTAssertFalse(current.hasUnreadUpdate, "Read and answered in the Claude app, in a turn still running")
     }
+
+    func testASelectedTaskIsOnlySeenWhileYardletIsInFront() async throws {
+        let suite = "yardlet-claude-app-front-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
+        let conversation = "11111111-2222-4333-8444-555555555555"
+        let ended = Date(timeIntervalSince1970: 2_000)
+        let task = SessionRecord(harness: .claudeCode, workspaceURL: URL(filePath: "/tmp"),
+                                 runtimeExecutableURL: URL(filePath: "/tmp/c"), title: "Yardlet",
+                                 updatedAt: ended, providerSessionID: conversation)
+        let attention = MenuBarRecordingAttention()
+        attention.isActive = false
+        let model = AppModel(store: SessionStore(sessions: [task]),
+                             runtimeSelections: RuntimeSelectionStore(discoversRuntimes: false),
+                             preferences: defaults, applicationAttention: attention, restoresIndexOnLaunch: false)
+        model.store.selectedSessionID = task.id
+        await model.followClaudeAppActivity([conversation: ClaudeAppActivity(
+            isUnread: true, lastActivityAt: ended, turnEndedAt: ended)])
+        XCTAssertEqual(model.store.sessions.first?.hasUnreadUpdate, true, "Selected in a Yardlet in the background")
+
+        attention.isActive = true
+        await model.readClaudeAppTaskInFront()
+        XCTAssertEqual(model.store.sessions.first?.hasUnreadUpdate, false, "Seen once Yardlet comes to the front")
+        await model.followClaudeAppActivity([conversation: ClaudeAppActivity(
+            isUnread: true, lastActivityAt: ended.addingTimeInterval(1), turnEndedAt: ended)])
+        XCTAssertEqual(model.store.sessions.first?.hasUnreadUpdate, false, "Stays read while still on the app's list")
+    }
 }
