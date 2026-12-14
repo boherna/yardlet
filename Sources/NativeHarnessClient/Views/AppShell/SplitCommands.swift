@@ -1,13 +1,10 @@
 import SwiftUI
 
-/// A pinned sidebar row the menu can open with `⌃1`–`⌃9`.
 struct PinnedRowMenuItem: Identifiable, Equatable {
     let id: WindowItem
     let title: String
 }
 
-/// The window-layer actions the shell exposes to the menu bar. Panes have no toolbar of their
-/// own; the menu, the command palette, and the sidebar rows are the entry points.
 struct YardletSplitCommandSet {
     var canSplitRight = false
     var canSplitDown = false
@@ -18,33 +15,36 @@ struct YardletSplitCommandSet {
     var splitDown: () -> Void = {}
     var closePane: () -> Void = {}
     var dissolve: () -> Void = {}
-    /// The shown split view's sidebar row actions, which its window tab's name also opens.
     var isSplitPinned = false
     var renameSplit: () -> Void = {}
     var togglePinnedSplit: () -> Void = {}
     var archiveSplit: () -> Void = {}
     var focusPane: (PaneFocusDirection) -> Void = { _ in }
-    /// The focused pane is shown alone over its split view for now.
     var isPaneMaximized = false
     var toggleMaximizedPane: () -> Void = {}
     var activate: (WindowItem) -> Void = { _ in }
     var tabs = YardletTabCommandSet()
 }
 
-/// The window's task tabs (`SplitStore.tabs`) for the File and Window menus.
 struct YardletTabCommandSet {
     var canCloseTab = false
+    var canSelectTab = false
     var canReopenClosedTab = false
     var newTab: () -> Void = {}
     var closeTab: () -> Void = {}
     var selectNextTab: () -> Void = {}
     var selectPreviousTab: () -> Void = {}
     var reopenClosedTab: () -> Void = {}
+
+    func closeAction(focusedFile: (() -> Void)?) -> (() -> Void)? {
+        focusedFile ?? (canCloseTab ? closeTab : nil)
+    }
 }
 
 struct YardletTabCommands: Commands {
     @FocusedValue(\.yardletSplitCommands) private var split
     @FocusedValue(\.yardletTaskCommands) private var task
+    @FocusedValue(\.yardletCloseFileTab) private var focusedFile
 
     private var tabs: YardletTabCommandSet? { split?.tabs }
 
@@ -55,8 +55,8 @@ struct YardletTabCommands: Commands {
                 .disabled(tabs == nil)
         }
         CommandGroup(replacing: .saveItem) {
-            if let tabs, tabs.canCloseTab {
-                Button(L10n.string("Close Tab")) { tabs.closeTab() }
+            if let close = tabs?.closeAction(focusedFile: focusedFile) {
+                Button(L10n.string("Close Tab"), action: close)
                     .keyboardShortcut(MacShortcut.closeTab.menuBinding)
                 Button(L10n.string("Close Window")) { NSApp.keyWindow?.performClose(nil) }
                     .keyboardShortcut(MacShortcut.closeWindow.menuBinding)
@@ -69,7 +69,7 @@ struct YardletTabCommands: Commands {
                 .disabled(!(tabs?.canReopenClosedTab ?? false))
         }
         CommandGroup(before: .windowArrangement) {
-            if tabs?.canCloseTab ?? false {
+            if tabs?.canSelectTab ?? false {
                 Button(L10n.string("Show Previous Tab")) { tabs?.selectPreviousTab() }
                     .keyboardShortcut(MacShortcut.previousTab.menuBinding)
                 Button(L10n.string("Show Next Tab")) { tabs?.selectNextTab() }
@@ -95,7 +95,16 @@ private struct YardletSplitCommandsKey: FocusedValueKey {
     typealias Value = YardletSplitCommandSet
 }
 
+private struct YardletCloseFileTabKey: FocusedValueKey {
+    typealias Value = () -> Void
+}
+
 extension FocusedValues {
+    var yardletCloseFileTab: (() -> Void)? {
+        get { self[YardletCloseFileTabKey.self] }
+        set { self[YardletCloseFileTabKey.self] = newValue }
+    }
+
     var yardletSplitCommands: YardletSplitCommandSet? {
         get { self[YardletSplitCommandsKey.self] }
         set { self[YardletSplitCommandsKey.self] = newValue }
@@ -121,7 +130,6 @@ enum SplitCommandTitle {
         }
     }
 
-    /// Maximize pane, or Restore split view while a pane is shown alone.
     static func maximize(isMaximized: Bool) -> String {
         L10n.string(isMaximized ? "Restore split view" : "Maximize pane")
     }

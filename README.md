@@ -18,24 +18,26 @@
 >   setting and the release/staging scripts are gone. Yardlet never checks for, downloads or installs a build. To
 >   change versions, rebuild from source and replace the app (see [Development](#development)).
 >
-> The downloads and Homebrew cask under [Install](#install) are upstream's builds, not this fork.
+> [docs/HARDENED_FORK.md](docs/HARDENED_FORK.md) describes each change. The downloads and Homebrew cask under
+> [Install](#install) are upstream's builds, not this fork.
 
 [![CI](https://github.com/zzunkie/yardlet/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/zzunkie/yardlet/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/zzunkie/yardlet?label=release)](https://github.com/zzunkie/yardlet/releases/latest)
 [![License: MIT](https://img.shields.io/github/license/zzunkie/yardlet)](LICENSE)
 [![macOS 15+](https://img.shields.io/badge/macOS-15%2B-000000?logo=apple&logoColor=white)](#requirements)
 
-Lightweight, non-intrusive, yet versatile ADE. Yardlet is a native macOS app that runs the real agent
-CLIs you already use, Codex, Claude Code, OpenCode, Antigravity CLI and others, side by side in one
-window of projects and tasks, each with the agent loop, sign-in and session history it already has.
-By default it adds no agent layer of its own: no hooks, no wrappers around the agent commands, and
-nothing written into the agents' settings. The few options that go further are off until you turn
-them on (see [Off by default](#off-by-default)).
+English | [한국어](docs/i18n/README.ko.md) | [日本語](docs/i18n/README.ja.md) | [简体中文](docs/i18n/README.zh-CN.md) | [繁體中文](docs/i18n/README.zh-TW.md) | [Español](docs/i18n/README.es.md) | [Deutsch](docs/i18n/README.de.md) | [Français](docs/i18n/README.fr.md) | [Português](docs/i18n/README.pt-BR.md)
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/main-dark.png">
-  <img alt="A Codex task in Yardlet: the conversation, with the changes, pull request checks, progress and settings beside it" src="docs/images/main-light.png">
-</picture>
+**The lightest desktop app for coding agents.**
+Yardlet is a native macOS Agentic Development Environment (ADE) and coding agent multiplexer that runs the real agent CLIs you already use, Codex, Claude Code, OpenCode, Antigravity CLI and others, side by side in one window of projects and tasks, each with the loop, sign-in and session history it already has. By default it adds no agent layer of its own: no hooks, no wrappers around the agent commands, and nothing written into the agents' settings (see [Off by default](#off-by-default)).
+
+```sh
+brew install --cask zzunkie/tap/yardlet
+```
+
+[Download for Mac (Apple silicon)](https://dl.yardlet.app/readme/arm64) · [Intel (.dmg)](https://dl.yardlet.app/readme/x86_64) · [Website (yardlet.app)](https://yardlet.app) · [Releases](https://github.com/zzunkie/yardlet/releases/latest)
+
+[![Watch the 36-second Yardlet demo (with audio)](docs/images/demo-cover.jpg)](https://yardlet.app/?demo=1)
 
 Yardlet is written in Swift and SwiftUI; it is not a web view. It uses 53 MiB of memory at rest after a
 first launch and 214 MiB with ten tasks streaming at once, not counting the agents' own CLIs (Yardlet
@@ -44,6 +46,11 @@ proxy their accounts: it starts the CLI you already use, with the account you al
 
 Most of us will end up with an agent workbench of our own. Yardlet began as one, built for working with
 several agents and accounts every day, and it is shared for anyone who doesn't have one yet.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/main-dark.png">
+  <img alt="A Codex task in Yardlet: the conversation, with the changes, pull request checks, progress and settings beside it" src="docs/images/main-light.png">
+</picture>
 
 ## What it does
 
@@ -57,8 +64,8 @@ several agents and accounts every day, and it is shared for anyone who doesn't h
   them its tools when it starts them. Quit it or remove it, and each agent, its sign-in and its
   sessions are as they were, ready in the original app or CLI (see [Uninstall](#uninstall)).
 - **Several accounts.** Register more than one account per provider and start a task on the one
-  with quota left; Yardlet shows each account's session and weekly limits, and the tokens the agents'
-  own transcripts on your Mac record, by day, model, project and task (see [Token usage](docs/TOKEN_USAGE.md)).
+  with quota left; Yardlet shows each account's session and weekly limits, plus token usage read from
+  the agents' own transcripts on your Mac, by day, model, project and task (see [Token usage](docs/TOKEN_USAGE.md)).
 - **Review the work.** Diffs of the last turn, file restore and fork, a pull request tab with checks
   through your own `gh`, a terminal, and a files pane next to the conversation.
   Local file previews include images (including animation), PDFs, and movies and audio supported by macOS.
@@ -68,9 +75,9 @@ several agents and accounts every day, and it is shared for anyone who doesn't h
   with one sign-in. A connector set up once is offered to the agents you run, and can be turned off
   per task.
 - **Built-in browser.** A Chromium panel the agents can drive through browser tools while you watch.
-- **iOS simulators, Android emulators and Android devices.** A Simulator tab in the side panel shows a simulator
-  of your own Xcode, an emulator of your own Android SDK or a phone its adb reaches live and takes your clicks,
-  trackpad and keys, without opening Simulator.app or an emulator window (see [Simulators](docs/SIMULATOR.md)).
+- **iOS simulators, Android emulators and Android devices.** A Simulator tab in the side panel shows your
+  Xcode simulator, your Android SDK emulator or any phone reachable via adb live, and forwards your clicks,
+  trackpad and keyboard input without opening Simulator.app or an emulator window (see [Simulators](docs/SIMULATOR.md)).
 - **Personal agents.** Chat with your existing ChatGPT dots alongside coding tasks, with saved drafts
   and native file previews. The account stays with its Codex runtime; no browser needs to stay open
   (see [Personal agents](docs/PERSONAL_AGENTS.md) for current limits).
@@ -93,8 +100,8 @@ and turning it off undoes it.
 
 - **Send now in Antigravity tasks (experimental)** (Settings > General): a message sent while an
   Antigravity task works reaches it at its next step. While it is on, Yardlet adds a plugin folder under
-  `~/.gemini/config/plugins/` that `agy` reads in every conversation, also outside Yardlet; turning it
-  off removes the folder, which removing Yardlet alone does not.
+  `~/.gemini/config/plugins/` that `agy` reads in every conversation, including outside Yardlet; turning it
+  off removes the folder, whereas removing Yardlet alone does not.
 - **Keep tasks working with the lid closed** (Settings > General): registers a helper that runs as root
   and keeps the Mac awake with its lid closed while tasks work (see [Permissions](#permissions)). Turn
   it off before removing Yardlet, as macOS keeps an app's background item after the app is deleted.
@@ -140,8 +147,8 @@ working with the lid closed** is on, turn it off first: macOS keeps an app's bac
 the app is deleted. It has nothing left to run then, and you can also turn Yardlet off in **System
 Settings > General > Login Items & Extensions**. Turn off **Send now in Antigravity tasks
 (experimental)** too if it is on, which removes its plugin folder from `~/.gemini/config/plugins/`.
-Passwords saved in Yardlet can be kept first with **Export** in **Settings > Passwords**: an encrypted
-backup Yardlet imports again, or a CSV file for another password manager (passkeys stay behind). To
+To keep passwords saved in Yardlet, use **Export** in **Settings > Passwords** first: an encrypted
+backup that Yardlet can re-import, or a CSV file for another password manager (passkeys are not exported). To
 remove Yardlet's own data as well:
 
 - `~/.yardlet` (task list, drafts, reading state) and `~/Library/Application Support/Yardlet`
@@ -157,26 +164,28 @@ remove Yardlet's own data as well:
 ## Privacy
 
 Yardlet has no analytics: the app collects and sends no usage data, and no server receives your work.
-Task metadata, drafts and reading caches live under `~/.yardlet`; agent sessions stay in each agent's own store. If you pair a phone
-or another Mac with the remote and it is away from your network, its end-to-end encrypted messages pass
+Task metadata, drafts and reading caches live under `~/.yardlet`; agent sessions stay in each agent's own store.
+
+If you pair a phone or another Mac with the remote and it is away from your network, its end-to-end encrypted messages pass
 through Yardlet's relay at `relay.yardlet.app`, which cannot read them and stores none
 ([relay/README.md](relay/README.md)). The Mac also reaches the same relay at `yardlet-relay-pages.pages.dev`, which
-is often nearer, and keeps whichever answers first. Connector sign-ins are kept in the
+is often closer, and keeps whichever answers first. Connector sign-ins are kept in the
 macOS Keychain, and connector calls go straight from your Mac to the service. What an agent reads
 through a connector is sent to that agent's provider under your account with it. This fork makes no update
 check. On their side, upstream's servers count what reaches them anyway, anonymously: relay connections and
 pushes, remote sign-ins and registered Macs, and downloads through `dl.yardlet.app` by link and architecture. The counts hold no IP address, device, account, room or message
 ([relay/README.md](relay/README.md#what-is-counted)). Feedback you write and send from the app goes
 privately to the Yardlet team by email, with what the window shows it will include (the app version and
-screen, and for a problem report the macOS version, agent and error code) and the reply address if you
-give one; the relay forwards it, keeps no copy and stores no IP address
-([relay/README.md](relay/README.md#feedback)). When Yardlet's main thread stays
-busy for more than 250 ms, it writes the time and the stack (function names only) to
+screen, and for a problem report the macOS version, agent and error code). You can review the redacted
+error summary and choose whether to include it. To receive a reply, enter your email address.
+The relay forwards the report, keeps no copy and stores no IP address
+([relay/README.md](relay/README.md#feedback)).
+
+When Yardlet's main thread stays busy for more than 250 ms, it writes the time and the stack (function names only) to
 `~/Library/Logs/Yardlet/hangs.log`, with earlier entries in `hangs.1.log` to `hangs.4.log`, kept to
 about 20 MB in all and sent nowhere;
 `defaults write com.zzunkie.yardlet Yardlet.debug.hangLog -bool NO` turns it off from the next
-launch. See the
-[privacy policy](https://yardlet.app/privacy.html).
+launch. See the [privacy policy](https://yardlet.app/privacy.html).
 
 ## Permissions
 
@@ -192,14 +201,14 @@ macOS asks you the first time:
   you turn them on.
 - **Local network:** your phone finding this Mac on the same Wi-Fi, when the phone remote is on.
 
-Agents ask in their own name. The agents Yardlet starts, and the local MCP servers it starts for them,
-do not use the permissions you gave Yardlet: Claude Code asks as itself, as it does in the Claude app,
-and every other agent asks as **Yardlet Agents**, which carries the same kinds of access listed above for
-commands. macOS asks the first time an agent needs a permission, such as a project folder on your Desktop,
-and lists each under its own name in **System Settings > Privacy & Security**. Programs you run in the
-terminal ask as Yardlet, as they would in Terminal.
+Agents ask as **Yardlet Agents**. The agents Yardlet starts, Claude Code among them, and the local MCP
+servers it starts for them do not use the permissions you gave Yardlet: they ask as Yardlet Agents, which
+carries the same kinds of access listed above for commands. macOS asks the first time an agent needs a
+permission, such as a project folder on your Desktop, lists Yardlet Agents apart from Yardlet in
+**System Settings > Privacy & Security**, and keeps what you allowed when an agent's CLI updates itself.
+Programs you run in the terminal ask as Yardlet, as they would in Terminal.
 
-Four helpers in the app bundle do work outside the main process:
+Five helpers in the app bundle do work outside the main process:
 
 - **The browser host** runs the built-in Chromium (CEF) browser in its own processes, with its
   profiles under `~/Library/Application Support/Yardlet`.
@@ -208,9 +217,14 @@ Four helpers in the app bundle do work outside the main process:
   to browser tools, connectors and session tools to the running Yardlet over a local socket.
 - **Yardlet Agents** starts the agents (see above). It runs from a copy in your user cache folder, which
   it checks against its own signature, and runs only what the Yardlet that started it asks for.
+- **Yardlet Computer Use** runs only while **Settings > General > Computer Use** is on, which it is not
+  by default. It reads other apps' windows for the agents, in the apps you allow in each task, and holds
+  the Accessibility and Screen Recording permissions that needs, so Yardlet and the agents never do. It
+  takes requests only from the Yardlet it sits in and ends after ten idle minutes
+  ([COMPUTER_USE](docs/COMPUTER_USE.md)).
 - **The lid helper** runs only while **Settings > General > Keep tasks working with the lid closed**
   is on, which it is not by default. It is a launch daemon that runs as root, because the system
-  setting that keeps a Mac awake with its lid closed needs it. It turns that setting on only while
+  setting that keeps a Mac awake with its lid closed requires root. It turns that setting on only while
   tasks are working, and puts it back when they finish, when Yardlet quits or crashes, and whenever
   the Mac starts. Turning the option off unregisters the helper.
 
@@ -222,8 +236,8 @@ Four helpers in the app bundle do work outside the main process:
   macOS 15 and 26 every night and when a change touches how the bundle is built, but those Macs have
   only a virtual GPU, on which the built-in browser often stops before it draws. If you use Yardlet
   on an Intel Mac, please tell us how it goes, especially if the built-in browser closes or stays
-  blank: a
-  [bug report](../../issues/new?template=bug_report.yml) with "Intel" chosen, or a note in
+  blank: open a
+  [bug report](../../issues/new?template=bug_report.yml) with "Intel" selected, or leave a note in
   [Discussions](../../discussions).
 - On Intel Macs the built-in browser plays no H.264 video or AAC audio, such as many sites' MP4
   videos; WebM video (VP9, AV1) plays. The Intel version uses CEF's own Chromium build, which leaves
@@ -232,8 +246,9 @@ Four helpers in the app bundle do work outside the main process:
   (OpenCode, Antigravity CLI, Kimi Code, Grok Build, Hermes, Kiro CLI). Cursor Agent, Pi and Muse Code have
   no way to add an MCP server to one session, so their tasks run without them.
 - Scheduled tasks run only while Yardlet is open. A run missed while it was closed runs once when it
-  opens again, within 7 days. A one-time continuation waits for a busy task to become available,
-  for up to 24 hours after its scheduled time. Repeating and manual runs skip busy tasks.
+  opens again, within 7 days. A run that continues a busy task waits for it to become available:
+  a one-time run for up to 24 hours after its scheduled time, a repeating run until its next run is
+  due or 24 hours pass, whichever comes first. Manual runs skip busy tasks.
 - The built-in browser cannot use passkeys saved in iCloud Keychain
   ([docs/BROWSER_HOST.md](docs/BROWSER_HOST.md)).
 - Personal agents have limits of their own ([docs/PERSONAL_AGENTS.md](docs/PERSONAL_AGENTS.md)).
@@ -314,13 +329,14 @@ test suite's benchmarks, compared with the previous run on the same Mac. See
 [docs/PERFORMANCE_BENCH.md](docs/PERFORMANCE_BENCH.md).
 
 `./scripts/simulator-qa/run-check.sh` checks the simulator host (the helper that shows and drives iOS
-simulators) against a simulator it makes for the run, boots without a window and deletes afterwards, also
+simulators) against a simulator it makes for the run, boots without a window and deletes afterwards, even
 when the check fails. It needs Xcode with an iOS simulator runtime and leaves other simulators alone.
 `./scripts/simulator-qa/run-panel-check.sh` checks the Simulator tab the same way in a QA copy of the app
 launched in the background, and calls the agents' simulator tools through that copy's `yardlet-mcp`
 ([docs/SIMULATOR.md](docs/SIMULATOR.md), "Checking it").
+
 `./scripts/simulator-qa/run-android-check.sh` and `./scripts/simulator-qa/run-android-panel-check.sh` check the
-Android screen and the Simulator tab with an Android emulator, with an AVD they make in a folder of their own and
+Android screen and the Simulator tab with an Android emulator, using an AVD they create in a folder of their own and
 delete afterwards (the panel check also connects it over `adb connect`, as a device on the network); they need the
 Android SDK with an installed system image and leave other emulators, devices and the adb server alone.
 `./scripts/simulator-qa/run-android-install-check.sh` installs the Android SDK for real through the tab into a temporary
@@ -401,9 +417,14 @@ YARDLET_SIGNING_IDENTITY="Developer ID Application: <name> (<team>)" ./scripts/b
   identifier. It takes each program, with its arguments, environment and folder, from the Yardlet that
   started it, over a local socket. Yardlet gives them only to a process running the helper's own code, by
   its designated requirement; signed by a team, the helper takes them only from the app with that
-  identifier signed by the same team. An agent whose own signature has a team and the Apple Events entitlement
-  (Claude Code) starts responsible for itself instead, asking in its own name. A build without the
-  helper starts agents as Yardlet's own children.
+  identifier signed by the same team. Every agent starts this way, whatever its own signature, and the
+  helper runs no program named on its own command line. A build without the helper starts agents as
+  Yardlet's own children.
+- Yardlet Computer Use (`Contents/Helpers/Yardlet Computer Use.app`) is signed with
+  `<app identifier>.computer-use` as its identifier and no entitlements. Yardlet starts it through Launch
+  Services and accepts it over a local socket only with that identifier, signed by Yardlet's own team; the
+  helper accepts only the app identifier its own name carries, signed by its own team, wherever it sits
+  ([COMPUTER_USE](docs/COMPUTER_USE.md), "The helper").
 - The lid helper behind Settings › General › "Keep tasks working with the lid closed"
   (`Contents/Helpers/yardlet-lid-helper`, with its launchd property list in
   `Contents/Library/LaunchDaemons`) is signed with its label, `<app identifier>.lid-helper`, as its
@@ -418,7 +439,7 @@ YARDLET_SIGNING_IDENTITY="Developer ID Application: <name> (<team>)" ./scripts/b
   build there) starts from a copy in the temporary folder, so macOS asks for no folder access. The
   helper never calls `AXIsProcessTrusted`, which would list it under Accessibility in Privacy & Security.
   It runs in a sandbox that `sandbox-exec` applies as it starts (`SimulatorHostSandbox`): it reads only its
-  own bundle, the Xcode, CoreSimulator and the simulator runtimes, writes only Metal's shader cache, reaches
+  own bundle, Xcode, CoreSimulator and the simulator runtimes, writes only Metal's shader cache, reaches
   only Yardlet's surface port beyond Apple's base profile, and has no network.
 - A Developer ID identity signs with a secure timestamp (Apple's timestamp server); other identities,
   such as Apple Development for local checks, sign without one unless `YARDLET_SIGNING_TIMESTAMP=1`.

@@ -2,9 +2,8 @@ import Foundation
 import YardletRemote
 
 extension RemoteHostModel {
-    /// Reads only the task on screen. Concurrent invalidations coalesce into one further read.
     func readTaskRail(_ taskID: String) async {
-        guard offersTaskRail, isConnected, selection == .task(taskID) else { return }
+        guard offersTaskRail, isConnected, isShowingTask(taskID) else { return }
         guard readingTaskRails.insert(taskID).inserted else {
             dirtyTaskRails.insert(taskID)
             return
@@ -15,12 +14,11 @@ extension RemoteHostModel {
             let answer: RemoteResponse = await withCheckedContinuation { continuation in
                 requestInOrder(.taskRail(taskID: taskID)) { continuation.resume(returning: $0) }
             }
-            guard selection == .task(taskID), offersTaskRail else { return }
+            guard isShowingTask(taskID), offersTaskRail else { return }
             if answer.ok, taskRailFacts[taskID] != answer.rail { taskRailFacts[taskID] = answer.rail }
         } while dirtyTaskRails.contains(taskID) && isConnected
     }
 
-    /// The ring and rail share the same context facts and the existing settings projection.
     func railComposerOptions(_ taskID: String) -> ComposerSessionOptions? {
         guard taskSettings[taskID] != nil || taskRailFacts[taskID] != nil else { return nil }
         var options = RemoteTaskSettingsProjection.options(taskSettings[taskID] ?? [], task: task(taskID))
@@ -28,8 +26,6 @@ extension RemoteHostModel {
         return options
     }
 
-    /// The context window's "Compact session" for the task, where the host offers its compact command: available while
-    /// connected and once the task's turn has ended, with why it waits otherwise.
     func compactOffer(_ taskID: String) -> (isAvailable: Bool, unavailableReason: String)? {
         guard taskControls, let facts = taskRailFacts[taskID], facts.compactOffered else { return nil }
         let running = task(taskID)?.running == true
@@ -38,7 +34,6 @@ extension RemoteHostModel {
                     : L10n.string("Available when reconnected"))
     }
 
-    /// Runs the host's compact command for the task.
     func compact(_ taskID: String) {
         Task { _ = await runComposerCommand(taskID, name: "compact", arguments: nil) }
     }
@@ -58,7 +53,6 @@ extension RemoteHostModel {
 
 }
 
-/// Host facts enter the same local projections; no disk or provider reads happen here.
 enum RemoteRailProjection {
     static func outputRows(_ outputs: [RemoteOutput]) -> [SessionRailContent.Output] {
         outputs.map { output in
@@ -150,7 +144,9 @@ enum RemoteRailProjection {
     }
 
     static func content(session: SessionRecord, projectName: String, options: ComposerSessionOptions?,
-                        outputs: [RemoteOutput], hostName: String?, facts: RemoteRailFacts?) -> SessionRailContent {
+                        outputs: [RemoteOutput], hostName: String?, facts: RemoteRailFacts?,
+                        connectors: ComposerConnectorList? = nil,
+                        suggestions: [ConversationTaskSuggestion] = [], fallbackAccountName: String? = nil) -> SessionRailContent {
         var options = options ?? ComposerSessionOptions(harnessName: session.harness.displayName,
             input: HarnessComposerInputPolicy(harness: session.harness), submission: .providerInput)
         if let facts { applyContext(facts, to: &options) }
@@ -160,7 +156,7 @@ enum RemoteRailProjection {
                     subtask: HarnessSubtaskReference(taskID: $0.taskID, taskType: $0.taskType)),
                 state: TranscriptActivityState(rawValue: $0.state) ?? .running))
         }
-        let account = facts?.accountName.map { name in
+        let account = (facts?.accountName ?? fallbackAccountName).map { name in
             SessionRailAccount(name: name, windows: (facts?.accountWindows ?? []).map {
                 AccountLimitWindow(id: $0.id, name: $0.name, remainingPercent: $0.remainingPercent,
                     resetsAt: $0.resetsAt.map(date), evidence: UsageEvidenceKind(rawValue: $0.evidence) ?? .notExposed)
@@ -193,7 +189,7 @@ enum RemoteRailProjection {
         var content = SessionRailContent.make(session: session, projectName: projectName,
             instructionSources: TaskInstructionSources(origin: facts?.instructionOrigin == "provider" ? .provider : .detected,
                                                        paths: facts?.instructionPaths ?? []),
-            git: git, options: options, connectors: nil, account: account, entries: entries,
+            git: git, options: options, connectors: connectors, account: account, entries: entries,
             codexPlan: plan, pullRequest: pullRequest, pullRequestState: facts.flatMap(pullRequestState),
             autoFix: facts?.autoFixOn.map { PullRequestAutoFixRecord(choice: $0 ? .on : .off) },
             backgroundTerminals: (facts?.terminals ?? []).map {
@@ -207,6 +203,7 @@ enum RemoteRailProjection {
         content.environment.folderName = facts?.folderName ?? projectName
         content.environment.additionalRoots = facts?.additionalRoots ?? []
         content.outputs = outputRows(outputs)
+        content.suggestions = suggestions
         if let facts, !facts.agents.isEmpty {
             content.agents = SessionRailAgents(agents: facts.agents.compactMap(agent))
         }

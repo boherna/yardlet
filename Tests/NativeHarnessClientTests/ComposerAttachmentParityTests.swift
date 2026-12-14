@@ -2,9 +2,6 @@ import Foundation
 import XCTest
 @testable import NativeHarnessClient
 
-/// The composer's `+` and `@` follow the protocol, not the harness name. These
-/// pin the wire shape each harness receives, the ACP negotiation, and what happens on a harness
-/// that cannot carry an attachment at all.
 final class ComposerAttachmentParityTests: XCTestCase {
     private func makeImage(_ name: String, bytes: [UInt8] = [0x89, 0x50, 0x4E, 0x47]) throws -> URL {
         let root = FileManager.default.temporaryDirectory
@@ -30,8 +27,6 @@ final class ComposerAttachmentParityTests: XCTestCase {
         return url
     }
 
-    // MARK: - Neutral input
-
     func testMentionsBecomePathLinesAndUnsupportedInputsAreReportedNotDropped() throws {
         let image = try makeImage("shot.png")
         let audio = URL(filePath: "/tmp/note.wav")
@@ -47,10 +42,10 @@ final class ComposerAttachmentParityTests: XCTestCase {
 
         XCTAssertEqual(projection.input.text, "look here")
         XCTAssertEqual(projection.input.images.map(\.mimeType), ["image/png"])
-        XCTAssertEqual(projection.input.promptText, "look here\n@/repo/Package.swift")
+        XCTAssertEqual(projection.input.media.map(\.mimeType), ["audio/wav"])
+        XCTAssertEqual(projection.input.promptText, "look here\n@/repo/Package.swift\n@/tmp/note.wav")
         XCTAssertFalse(projection.carriesEverything)
         XCTAssertEqual(projection.unsupported, [
-            .localAudio(audio.standardizedFileURL),
             .skill(name: "review", path: URL(filePath: "/repo/.codex/skills/review"))
         ])
     }
@@ -61,8 +56,6 @@ final class ComposerAttachmentParityTests: XCTestCase {
         XCTAssertEqual(input.transcriptImages, [])
         XCTAssertFalse(input.hasAttachments)
     }
-
-    // MARK: - Wire shapes
 
     func testTextOnlySubmissionsKeepEachHarnessWireShape() {
         let claude = ClaudeProtocol.userMessage(text: "hello", images: [], sessionID: "session-1")
@@ -160,7 +153,6 @@ final class ComposerAttachmentParityTests: XCTestCase {
             blocks.last?["data"]?.stringValue,
             try Data(contentsOf: image).base64EncodedString()
         )
-        // The negotiated answer, not the family default, is what the probe reports afterwards.
         let advertisedRuntime = try await advertisingAdapter.probeRuntime()
         XCTAssertTrue(advertisedRuntime.capabilities.acceptsImages)
 
@@ -235,8 +227,6 @@ final class ComposerAttachmentParityTests: XCTestCase {
         await adapter.close(handle)
     }
 
-    // MARK: - Harnesses that cannot carry an attachment
-
     func testAHarnessWithoutImageInputRefusesTheAttachmentInsteadOfSendingTextOnly() async throws {
         let adapter = TextOnlyStubAdapter(kind: .cursorAgent)
         let handle = HarnessSessionHandle(
@@ -269,13 +259,10 @@ final class ComposerAttachmentParityTests: XCTestCase {
         let sent = await adapter.sentPrompts
         XCTAssertTrue(sent.isEmpty)
 
-        // Text-only input on the same adapter is the send it always was.
         try await adapter.send(HarnessUserInput(text: "hello"), to: handle)
         let afterText = await adapter.sentPrompts
         XCTAssertEqual(afterText, ["hello"])
     }
-
-    // MARK: - Protocol boundary
 
     func testYHPCarriesAnAttachmentToTheLegacyAdapterAndWithholdsImagesWhenTheRuntimeDoesNot()
         async throws {
@@ -308,7 +295,9 @@ final class ComposerAttachmentParityTests: XCTestCase {
 
         let carriedInputs = await carrying.sentInputs
         let received = try XCTUnwrap(carriedInputs.last)
-        XCTAssertEqual(received.text, "look\n@/repo/README.md")
+        XCTAssertEqual(received.text, "look")
+        XCTAssertEqual(received.mentions, [URL(filePath: "/repo/README.md")])
+        XCTAssertEqual(received.promptText, "look\n@/repo/README.md")
         XCTAssertEqual(received.images.map(\.mimeType), ["image/png"])
         XCTAssertEqual(
             received.images.map { $0.url.path(percentEncoded: false) },
@@ -317,8 +306,6 @@ final class ComposerAttachmentParityTests: XCTestCase {
         let carryingRuntime = try await adapter.probeRuntime()
         XCTAssertTrue(carryingRuntime.capabilities.acceptsImages)
 
-        // The manifest says the family can carry an image; the wrapped runtime says whether this
-        // agent does. A silent agent must not be reported as image-capable.
         let silent = RecordingImageAdapter(kind: .kimiCode, acceptsImages: false)
         let silentAdapter = YHPCompatibilityAdapter(
             adapter: silent,
@@ -327,8 +314,6 @@ final class ComposerAttachmentParityTests: XCTestCase {
         let silentRuntime = try await silentAdapter.probeRuntime()
         XCTAssertFalse(silentRuntime.capabilities.acceptsImages)
     }
-
-    // MARK: - Composer gate
 
     func testComposerAttachmentControlsFollowTheProtocolNotTheHarnessName() {
         for harness in [HarnessKind.codex, .claudeCode, .pi, .museCode] {
@@ -346,7 +331,6 @@ final class ComposerAttachmentParityTests: XCTestCase {
                 .negotiated,
                 "\(harness) negotiates image input with its agent"
             )
-            // Before the agent answers, the control stays: the answer is the agent's to give.
             XCTAssertTrue(HarnessComposerInputPolicy(harness: harness).showsAttachmentControl)
             XCTAssertTrue(HarnessComposerInputPolicy(harness: harness).showsMentionControl)
         }
@@ -356,14 +340,152 @@ final class ComposerAttachmentParityTests: XCTestCase {
             XCTAssertFalse(policy.showsAttachmentControl)
             XCTAssertFalse(policy.showsMentionControl)
         }
-        // Only Codex has an audio envelope, so only its picker may return one.
         XCTAssertTrue(HarnessComposerInputPolicy(harness: .codex).acceptsAudioAttachments)
-        XCTAssertFalse(HarnessComposerInputPolicy(harness: .claudeCode).acceptsAudioAttachments)
+        XCTAssertFalse(HarnessComposerInputPolicy(harness: .claudeCode, negotiatedAudioInput: true).acceptsAudioAttachments)
+        XCTAssertTrue(HarnessComposerInputPolicy(harness: .antigravityCLI, negotiatedAudioInput: true).acceptsAudioAttachments)
+        for answer in [false, nil] as [Bool?] {
+            let policy = HarnessComposerInputPolicy(harness: .antigravityCLI, negotiatedAudioInput: answer)
+            XCTAssertFalse(policy.acceptsAudioAttachments)
+            let draft = CodexComposerDraft(inputs: [.text("listen"), .localAudio(URL(filePath: "/tmp/note.m4a"))])
+            XCTAssertEqual(policy.submission(for: draft), .refuse(policy.attachmentRefusalNotice))
+            let dropped = ComposerAttachmentIntake.inputs(forFiles: [URL(filePath: "/tmp/note.m4a")], policy: policy,
+                                                          isDirectory: { _ in false })
+            XCTAssertEqual(dropped.inputs, [.mention(name: "note.m4a", path: URL(filePath: "/tmp/note.m4a"))])
+        }
+        let listening = HarnessComposerInputPolicy(harness: .antigravityCLI, negotiatedAudioInput: true)
+        let dropped = ComposerAttachmentIntake.inputs(
+            forFiles: [URL(filePath: "/tmp/note.m4a"), URL(filePath: "/tmp/paper.pdf")], policy: listening,
+            isDirectory: { _ in false })
+        XCTAssertEqual(dropped.inputs, [.localAudio(URL(filePath: "/tmp/note.m4a")),
+                                        .mention(name: "paper.pdf", path: URL(filePath: "/tmp/paper.pdf"))])
+        guard case let .send(input) = listening.submission(for: CodexComposerDraft(inputs: [.text("listen")] + dropped.inputs))
+        else { return XCTFail("Expected the sound to be carried") }
+        XCTAssertEqual(input.media.map(\.mimeType), ["audio/mp4"])
+        XCTAssertEqual(input.mentions, [URL(filePath: "/tmp/paper.pdf")])
+    }
+
+    func testACPSendsSoundAsAnAudioBlockAndEmbedsPDFAndVideoOnlyWhenTheAgentOffersMedia() async throws {
+        let sound = try makeImage("note.m4a", bytes: [1, 2, 3])
+        let paper = try makeImage("paper.pdf", bytes: Array("%PDF-1.4".utf8))
+        let clip = try makeImage("clip.mov", bytes: [4, 5])
+        let notes = URL(filePath: "/repo/notes.md")
+        let input = HarnessUserInput(
+            text: "look",
+            media: [try XCTUnwrap(HarnessUserInput.MediaAttachment(url: sound))],
+            mentions: [paper, notes, clip]
+        )
+        func promptBlocks(_ transport: FakeACPTransport) async throws -> [JSONValue] {
+            let adapter = YHPProviderCompatibilityAdapter(
+                adapter: ACPAdapter(kind: .antigravityCLI, executableURL: URL(filePath: "/tmp/agy"),
+                                    transportFactory: { transport }),
+                manifest: HarnessProtocolCompatibilityManifest.acp(.antigravityCLI))
+            let handle = try await adapter.createSession(CreateHarnessSessionRequest(
+                localSessionID: UUID(), workspaceURL: URL(filePath: "/tmp/acp-workspace"), initialPrompt: nil))
+            try await adapter.send(input, to: handle)
+            try await waitUntil { await transport.requestMethods.contains("session/prompt") }
+            let prompt = await transport.requestValues.last { $0["method"]?.stringValue == "session/prompt" }
+            await adapter.close(handle)
+            return prompt?["params"]?["prompt"]?.arrayValue ?? []
+        }
+
+        let blocks = try await promptBlocks(FakeACPTransport(advertisesMediaPrompts: true))
+        XCTAssertEqual(blocks.map { $0["type"]?.stringValue }, ["text", "resource", "resource", "audio"])
+        XCTAssertEqual(blocks[0]["text"]?.stringValue, "look\n@/repo/notes.md")
+        XCTAssertEqual(blocks[1]["resource"]?["uri"]?.stringValue, paper.standardizedFileURL.absoluteString)
+        XCTAssertEqual(blocks[1]["resource"]?["mimeType"]?.stringValue, "application/pdf")
+        XCTAssertEqual(blocks[1]["resource"]?["blob"]?.stringValue, Data("%PDF-1.4".utf8).base64EncodedString())
+        XCTAssertEqual(blocks[2]["resource"]?["mimeType"]?.stringValue, "video/quicktime")
+        XCTAssertEqual(blocks[3]["mimeType"]?.stringValue, "audio/mp4")
+        XCTAssertEqual(blocks[3]["data"]?.stringValue, Data([1, 2, 3]).base64EncodedString())
+
+        let earlier = try await promptBlocks(FakeACPTransport())
+        XCTAssertEqual(earlier.map { $0["type"]?.stringValue }, ["text"])
+        XCTAssertEqual(earlier.first?["text"]?.stringValue, input.promptText)
+    }
+
+    @MainActor
+    func testAMessageAndAQueuedOneCarryTheirFilesFromTheAppToTheAgent() async throws {
+        let sound = try makeImage("note.wav", bytes: [1, 2])
+        let paper = try makeImage("paper.pdf", bytes: Array("%PDF".utf8))
+        let root = sound.deletingLastPathComponent()
+        let agy = try makeExecutable("agy", version: "1.5.27")
+        let transport = FakeACPTransport(advertisesMediaPrompts: true, exposesAntigravity: true)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: testDefaultsSuite("AttachmentParityMedia")))
+        let model = AppModel(
+            store: SessionStore(repository: InMemorySessionRepository()),
+            runtimeSelections: RuntimeSelectionStore(defaults: defaults, discoversRuntimes: false),
+            registry: HarnessRegistry { _, _ in
+                YHPProviderCompatibilityAdapter(
+                    adapter: ACPAdapter(kind: .antigravityCLI, executableURL: agy,
+                                        transportFactory: { transport }),
+                    manifest: HarnessProtocolCompatibilityManifest.acp(.antigravityCLI))
+            },
+            codexQueueRepository: UserDefaultsCodexQueueRepository(defaults: defaults, keyPrefix: "queue."),
+            preferences: defaults,
+            restoresIndexOnLaunch: false
+        )
+        addTeardownBlock { await model.shutdown() }
+        let created = await model.createSession(harness: .antigravityCLI, workspaceURL: root,
+                                                runtimeExecutableURL: agy, title: "Media")
+        let task = try XCTUnwrap(created, model.errorBySessionID.values.first ?? "Missing task")
+        let input = HarnessUserInput(text: "listen", media: [try XCTUnwrap(.init(url: sound))], mentions: [paper])
+        func lastPrompt() async -> [JSONValue] {
+            let prompt = await transport.requestValues.last { $0["method"]?.stringValue == "session/prompt" }
+            return prompt?["params"]?["prompt"]?.arrayValue ?? []
+        }
+
+        await model.send(input, to: task)
+        try await waitUntil { await transport.pendingPromptCount == 1 }
+        let sent = await lastPrompt()
+        XCTAssertEqual(sent.map { $0["type"]?.stringValue }, ["text", "resource", "audio"])
+        XCTAssertEqual(sent.first?["text"]?.stringValue, "listen")
+        XCTAssertEqual(sent[1]["resource"]?["mimeType"]?.stringValue, "application/pdf")
+        XCTAssertEqual(sent[2]["data"]?.stringValue, Data([1, 2]).base64EncodedString())
+
+        let queued = CodexComposerDraft(input)
+        XCTAssertEqual(HarnessUserInput.projecting(queued).input, input)
+        model.followUps.append(QueuedFollowUp(draft: queued), to: task.id)
+        await transport.completePrompt()
+        try await waitUntil { await transport.requestValues.filter { $0["method"]?.stringValue == "session/prompt" }.count == 2 }
+        let next = await lastPrompt()
+        XCTAssertEqual(next.map { $0["type"]?.stringValue }, ["text", "resource", "audio"])
+        XCTAssertEqual(next.first?["text"]?.stringValue, "listen")
+        await transport.completePrompt()
+    }
+
+    func testMediaThatCannotGoEmbeddedStaysAPathLine() throws {
+        let sound = try makeImage("a.wav", bytes: [1])
+        let empty = try makeImage("empty.pdf", bytes: [])
+        let large = try makeImage("large.mp4", bytes: [0])
+        let handle = try FileHandle(forWritingTo: large)
+        try handle.truncate(atOffset: UInt64(ACPPromptContent.maximumMediaBytes + 1))
+        try handle.close()
+        let link = sound.deletingLastPathComponent().appending(path: "link.wav")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: sound)
+        let input = HarnessUserInput(text: "", mentions: [sound, empty, large, link, sound.deletingLastPathComponent()])
+
+        let audioOnly = ACPPromptContent.prepare(input, support: ACPPromptMediaSupport(
+            promptCapabilities: .object(["audio": .bool(true), "embeddedContext": .bool(false)])))
+        XCTAssertEqual(audioOnly.media.map(\.url), [sound.standardizedFileURL])
+        XCTAssertEqual(audioOnly.text, HarnessUserInput(text: "", mentions: Array(input.mentions.dropFirst())).promptText)
+        XCTAssertEqual(ACPPromptMediaSupport(promptCapabilities: .object(["embeddedContext": .bool(true)])), .none)
+
+        let full = ACPPromptMediaSupport(audio: true, embeddedMedia: true)
+        XCTAssertEqual(ACPPromptContent.prepare(input, support: full).media.map(\.url), [sound.standardizedFileURL])
+
+        let clips = (1...3).map { URL(filePath: "/tmp/clip\($0).mp4") }
+        var limits: [Int] = []
+        let budgeted = ACPPromptContent.prepare(HarnessUserInput(text: "", mentions: clips), support: full) { _, limit in
+            limits.append(limit)
+            return limit >= 20_000_000 ? Data(count: 20_000_000) : nil
+        }
+        XCTAssertEqual(limits, [20_000_000, 20_000_000, 10_000_000])
+        XCTAssertEqual(budgeted.media.map(\.url), Array(clips.prefix(2)))
+        XCTAssertEqual(budgeted.text, "@/tmp/clip3.mp4")
     }
 
     func testTheNegotiatedImageAnswerReachesTheSessionCapabilityStateAndDecidesThePlusButton()
         async throws {
-        // Before the agent answers, the control stays and `@` stays with it.
         let unasked = HarnessComposerInputPolicy(harness: .kimiCode, negotiatedImageInput: nil)
         XCTAssertTrue(unasked.showsAttachmentControl)
         XCTAssertTrue(unasked.showsMentionControl)
@@ -394,7 +516,6 @@ final class ComposerAttachmentParityTests: XCTestCase {
             "A mention travels as a path line, so a settled no does not take `@`"
         )
 
-        // An attachment the composer still holds is reported, never quietly dropped.
         let image = try makeImage("shot.png")
         let draft = CodexComposerDraft(inputs: [.text("ship it"), .localImage(image, detail: .auto)])
         guard case let .refuse(notice) = refusing.submission(for: draft) else {
@@ -428,7 +549,6 @@ final class ComposerAttachmentParityTests: XCTestCase {
             return XCTFail("Expected an agent that advertised images to carry the attachment")
         }
 
-        // A family that carries images by transport ignores a negotiated answer entirely.
         XCTAssertTrue(
             HarnessComposerInputPolicy(harness: .claudeCode, negotiatedImageInput: false)
                 .showsAttachmentControl
@@ -460,6 +580,8 @@ final class ComposerAttachmentParityTests: XCTestCase {
         let reporting = try XCTUnwrap(routed as? any HarnessImageInputReporting)
         let answer = await reporting.acceptsImageInput(for: localSessionID)
         XCTAssertEqual(answer, false, "The wrapper must not swallow the agent's own answer")
+        let audioAnswer = await reporting.acceptsAudioInput(for: localSessionID)
+        XCTAssertEqual(audioAnswer, false)
 
         let provider = try XCTUnwrap(routed as? any ProviderCapabilityProviding)
         let state = try await provider.providerCapabilities(for: handle)
@@ -468,6 +590,7 @@ final class ComposerAttachmentParityTests: XCTestCase {
             false,
             "The YHP option catalog is rebuilt, so the answer has to be laid back on"
         )
+        XCTAssertEqual(state.acceptsAudioInput, false)
         await routed.close(handle)
     }
 
@@ -490,7 +613,6 @@ final class ComposerAttachmentParityTests: XCTestCase {
             )
         )
 
-        // The same draft is a normal turn on a harness whose protocol carries the image.
         guard case let .send(input) = HarnessComposerInputPolicy(harness: .claudeCode)
             .submission(for: draft) else {
             return XCTFail("Expected Claude Code to carry the image attachment")
@@ -498,14 +620,12 @@ final class ComposerAttachmentParityTests: XCTestCase {
         XCTAssertEqual(input.text, "ship it")
         XCTAssertEqual(input.images.map(\.mimeType), ["image/png"])
 
-        // Text alone still sends on a harness that has no attachment surface at all.
         guard case let .send(textOnly) = HarnessComposerInputPolicy(harness: .cursorAgent)
             .submission(for: CodexComposerDraft(inputs: [.text("ship it")])) else {
             return XCTFail("Expected a text-only draft to send everywhere")
         }
         XCTAssertEqual(textOnly.promptText, "ship it")
 
-        // A mention is preserved as a path line rather than refused.
         guard case let .send(mentioned) = HarnessComposerInputPolicy(harness: .cursorAgent)
             .submission(for: CodexComposerDraft(inputs: [
                 .text("ship it"),
@@ -517,7 +637,6 @@ final class ComposerAttachmentParityTests: XCTestCase {
     }
 }
 
-/// An adapter that never overrode the neutral send, so it exercises the default projection.
 private actor TextOnlyStubAdapter: HarnessAdapter {
     nonisolated let kind: HarnessKind
     private(set) var sentPrompts: [String] = []
@@ -576,7 +695,6 @@ private actor TextOnlyStubAdapter: HarnessAdapter {
     func close(_ session: HarnessSessionHandle) async {}
 }
 
-/// An adapter whose protocol carries attachments, used to observe what crosses YHP.
 private actor RecordingImageAdapter: HarnessAdapter {
     nonisolated let kind: HarnessKind
     private let acceptsImages: Bool

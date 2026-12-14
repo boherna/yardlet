@@ -1218,6 +1218,16 @@
         }
       }
     },
+    "Auto Fit": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "자동 맞춤"
+          }
+        }
+      }
+    },
     "Auto-continue at usage limit": {
       "localizations": {
         "en": {
@@ -1786,6 +1796,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "탭 닫기"
+          }
+        }
+      }
+    },
+    "Code from a text or authenticator": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "문자나 인증 앱의 코드"
           }
         }
       }
@@ -2442,6 +2462,16 @@
         }
       }
     },
+    "Couldn't confirm %@ got it. Check before sending it again.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@에 전달됐는지 확인하지 못했습니다. 다시 보내기 전에 확인하세요."
+          }
+        }
+      }
+    },
     "Couldn't Load Calendar": {
       "localizations": {
         "en": {
@@ -2716,6 +2746,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "거부하고 대신 할 일 알리기…"
+          }
+        }
+      }
+    },
+    "Desktop": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "데스크톱"
           }
         }
       }
@@ -3350,6 +3390,16 @@
         }
       }
     },
+    "It's already on its way and can't be changed.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이미 보내고 있는 메시지라 고칠 수 없습니다."
+          }
+        }
+      }
+    },
     "Join Meeting": {
       "localizations": {
         "en": {
@@ -3876,6 +3926,16 @@
         }
       }
     },
+    "Mobile": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "모바일"
+          }
+        }
+      }
+    },
     "Model and Permissions": {
       "localizations": {
         "ko": {
@@ -4254,6 +4314,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "연결되지 않음"
+          }
+        }
+      }
+    },
+    "Not Now": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "나중에"
+          }
+        }
+      }
+    },
+    "Not sent": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "보내지 못했습니다"
           }
         }
       }
@@ -4688,6 +4768,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Yardlet"
+          }
+        }
+      }
+    },
+    "Page Size": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "페이지 크기"
           }
         }
       }
@@ -5668,6 +5758,16 @@
         }
       }
     },
+    "Sending": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "보내는 중"
+          }
+        }
+      }
+    },
     "Sent": {
       "localizations": {
         "en": {
@@ -6414,6 +6514,16 @@
         }
       }
     },
+    "Take Control": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "직접 조작하기"
+          }
+        }
+      }
+    },
     "Take Photo": {
       "localizations": {
         "ko": {
@@ -6496,6 +6606,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "에이전트가 이 탭을 맡겼습니다"
+          }
+        }
+      }
+    },
+    "The agent is using this tab": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "에이전트가 이 탭을 쓰고 있습니다"
+          }
+        }
+      }
+    },
+    "The code couldn't go into this page. Type it into the tab.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 페이지에 코드를 넣지 못했습니다. 탭에서 직접 입력하세요."
           }
         }
       }
@@ -6642,6 +6772,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "작업 상태가 바뀌어 지금은 할 수 없습니다."
+          }
+        }
+      }
+    },
+    "The task was archived or deleted.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "작업이 보관되었거나 삭제되었습니다."
           }
         }
       }
@@ -6812,6 +6952,16 @@
         }
       }
     },
+    "This phone can now use your Mac. App Lock asks for Face ID or your passcode each time you open Yardlet, so someone holding your phone can't.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이제 이 휴대폰으로 Mac을 쓸 수 있습니다. 앱 잠금을 켜면 Yardlet을 열 때마다 Face ID나 암호를 확인하므로, 휴대폰을 손에 든 다른 사람은 열 수 없습니다."
+          }
+        }
+      }
+    },
     "This phone stops following its tasks, and the Mac forgets this phone. Pair again to connect.": {
       "localizations": {
         "ko": {
@@ -6858,6 +7008,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "이 탭은 닫혔습니다."
+          }
+        }
+      }
+    },
+    "This tab no longer takes a code from here. Type it into the tab.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 탭은 이제 여기서 코드를 받지 않습니다. 탭에서 직접 입력하세요."
           }
         }
       }
@@ -6978,44 +7138,44 @@
         }
       }
     },
-    "To add connectors or turn them on or off from here, allow Change settings for this device in Settings › Remote › Paired devices on %@.": {
+    "To add connectors or turn them on or off from here, allow full access for this device in Settings › Remote › Paired devices on %@.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "To add connectors or turn them on or off from here, allow Change settings for this device in Settings › Remote › Paired devices on %@."
+            "value": "To add connectors or turn them on or off from here, allow full access for this device in Settings › Remote › Paired devices on %@."
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "여기에서 커넥터를 추가하거나 켜고 끄려면 %@의 설정 › 원격 › 페어링된 기기에서 이 기기의 설정 변경을 허용하세요."
+            "value": "여기서 커넥터를 추가하거나 켜고 끄려면 %@의 설정 › 원격 연결 › 연결된 기기에서 이 기기에 “전체 접근”을 허용하세요."
           }
         }
       }
     },
-    "To change files from here, allow Write files for this device in Settings › Remote › Paired devices on %@.": {
+    "To change files from here, allow full access for this device in Settings › Remote › Paired devices on %@.": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "여기서 파일을 바꾸려면 %@의 설정 › 원격 연결 › 연결된 기기에서 이 기기에 “파일 쓰기”를 허용하세요."
+            "value": "여기서 파일을 바꾸려면 %@의 설정 › 원격 연결 › 연결된 기기에서 이 기기에 “전체 접근”을 허용하세요."
           }
         }
       }
     },
-    "To change settings from here, allow Change settings for this device in Settings › Remote › Paired devices on %@.": {
+    "To change settings from here, allow full access for this device in Settings › Remote › Paired devices on %@.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "To change settings from here, allow Change settings for this device in Settings › Remote › Paired devices on %@."
+            "value": "To change settings from here, allow full access for this device in Settings › Remote › Paired devices on %@."
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "여기에서 설정을 바꾸려면 %@의 설정 › 원격 › 페어링된 기기에서 이 기기의 설정 변경을 허용하세요."
+            "value": "여기서 설정을 바꾸려면 %@의 설정 › 원격 연결 › 연결된 기기에서 이 기기에 “전체 접근”을 허용하세요."
           }
         }
       }
@@ -7030,22 +7190,22 @@
         }
       }
     },
-    "To use Mail and Calendar from here, allow Mail and Calendar for this device in Settings › Remote › Paired devices on %@.": {
+    "To use Mail and Calendar from here, allow full access for this device in Settings › Remote › Paired devices on %@.": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "여기에서 메일과 캘린더를 사용하려면 %@의 설정 › 원격 › 페어링된 기기에서 이 기기의 메일 및 캘린더 권한을 허용하세요."
+            "value": "여기서 메일과 캘린더를 쓰려면 %@의 설정 › 원격 연결 › 연결된 기기에서 이 기기에 “전체 접근”을 허용하세요."
           }
         }
       }
     },
-    "To use this from here, allow Terminal for this device in Settings › Remote › Paired devices on %@.": {
+    "To use this from here, allow full access for this device in Settings › Remote › Paired devices on %@.": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "여기서 쓰려면 %@의 설정 › 원격 연결 › 연결된 기기에서 이 기기에 “터미널”을 허용하세요."
+            "value": "여기서 쓰려면 %@의 설정 › 원격 연결 › 연결된 기기에서 이 기기에 “전체 접근”을 허용하세요."
           }
         }
       }
@@ -7226,6 +7386,16 @@
         }
       }
     },
+    "Turn On": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "켜기"
+          }
+        }
+      }
+    },
     "Turn On Notifications": {
       "localizations": {
         "ko": {
@@ -7262,6 +7432,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "앱 잠금 켜기"
+          }
+        }
+      }
+    },
+    "Turn on App Lock?": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "앱 잠금을 켤까요?"
           }
         }
       }
@@ -7600,6 +7780,16 @@
         }
       }
     },
+    "Use this page yourself. The agent is told you are using it.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 페이지를 직접 사용합니다. 에이전트에게 사용자가 쓰고 있다고 알립니다."
+          }
+        }
+      }
+    },
     "Use your camera": {
       "localizations": {
         "ko": {
@@ -7632,6 +7822,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "인증 코드"
+          }
+        }
+      }
+    },
+    "Verification code for %@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 인증 코드"
           }
         }
       }
@@ -7750,6 +7950,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "답변 대기 중"
+          }
+        }
+      }
+    },
+    "Waiting to send · goes when %@ is reached": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "전송 대기 · %@에 연결되면 보냅니다"
           }
         }
       }
@@ -7886,6 +8096,16 @@
         }
       }
     },
+    "Written over 12 hours ago. Send it now?": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "12시간이 지난 메시지입니다. 지금 보낼까요?"
+          }
+        }
+      }
+    },
     "Yardlet Account": {
       "localizations": {
         "ko": {
@@ -7928,6 +8148,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Yardlet이 잠겨 있습니다"
+          }
+        }
+      }
+    },
+    "Yardlet notice": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Yardlet 알림"
           }
         }
       }
@@ -7990,6 +8220,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "참조 받는 사람은 최대 %lld명까지 입력할 수 있습니다."
+          }
+        }
+      }
+    },
+    "You can send it once the page shows": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "페이지가 보이면 보낼 수 있습니다"
           }
         }
       }

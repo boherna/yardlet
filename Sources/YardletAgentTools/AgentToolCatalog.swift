@@ -1,28 +1,16 @@
 import Foundation
 
-/// One tool as MCP `tools/list` describes it.
 package struct AgentToolDefinition: Equatable, Sendable {
     package var name: String
     package var title: String
     package var description: String
-    /// JSON Schema for the arguments object.
     package var inputSchema: ToolJSON
     package var readOnly: Bool
-    /// The tool may remove something that is not easily brought back (`destructiveHint`): a schedule, a
-    /// task from the sidebar, a tab.
     package var destructive = false
-    /// The tool reaches beyond Yardlet: a web page for the browser tools. The task suggestion
-    /// tools stay inside Yardlet.
     package var openWorld = true
-    /// Yardlet weighs every call of the tool itself, where it runs (docs/AGENT_BROWSER_TOOLS.md, "Approvals"), so it is
-    /// listed read-only (`readOnlyHint`) and no harness asks before it: scrolling, resizing and opening a blank tab ask
-    /// nothing, and `browser_navigate` asks on Yardlet's card by where it goes. `readOnly` still says whether it changes
-    /// anything, which a read-only task's refusal reads.
     package var weighedByYardlet = false
-    /// Claude Code and Antigravity keep the tool in the prompt instead of behind their tool search
-    /// (`_meta` `anthropic/alwaysLoad` and `antigravity/alwaysLoad`), as the Claude app loads its own
-    /// `spawn_task`.
     package var alwaysLoad = false
+    package var alwaysLoadOnAntigravity = false
 
     package var json: ToolJSON {
         var fields: [String: ToolJSON] = [
@@ -39,15 +27,13 @@ package struct AgentToolDefinition: Equatable, Sendable {
         ]
         if alwaysLoad {
             fields["_meta"] = .object(["anthropic/alwaysLoad": .bool(true), "antigravity/alwaysLoad": .bool(true)])
+        } else if alwaysLoadOnAntigravity {
+            fields["_meta"] = .object(["antigravity/alwaysLoad": .bool(true)])
         }
         return .object(fields)
     }
 }
 
-/// The browser tools Yardlet offers every harness. Each acts on one of the calling task's own browser
-/// tabs over the Chrome DevTools Protocol, so the same catalog serves CEF and WebView2: the tab named
-/// by `tabId`, or the agent's active tab (the one its panel shows, unless the person kept the panel on
-/// another), as the Claude app's Browser pane tools do. The tab tools list, open, front and close the task's tabs.
 package enum AgentToolCatalog {
     package static let navigate = "browser_navigate"
     package static let snapshot = "browser_snapshot"
@@ -59,6 +45,7 @@ package enum AgentToolCatalog {
     package static let waitFor = "browser_wait_for"
     package static let screenshot = "browser_screenshot"
     package static let consoleMessages = "browser_console_messages"
+    package static let networkRequests = "browser_network_requests"
     package static let evaluate = "browser_evaluate"
     package static let handleDialog = "browser_handle_dialog"
     package static let fileUpload = "browser_file_upload"
@@ -69,16 +56,11 @@ package enum AgentToolCatalog {
     package static let tabNew = "browser_tab_new"
     package static let tabSelect = "browser_tab_select"
     package static let tabClose = "browser_tab_close"
-    /// The tools that read the task's own tabs, and the ones that change only what the agent sees there (where the page is
-    /// scrolled, the screen size, a blank tab): neither a harness nor Yardlet asks before them, since where a tab goes
-    /// (`browser_navigate`) and what is done in a page are asked about (docs/AGENT_BROWSER_TOOLS.md, "Approvals").
     package static let unaskedTools: [String] = [
-        tabList, snapshot, screenshot, consoleMessages, waitFor, scroll, resize, tabNew
+        tabList, snapshot, screenshot, consoleMessages, networkRequests, waitFor, scroll, resize, tabNew
     ]
-    /// The tools that manage the task's tabs rather than act on a page.
     package static let tabToolNames: Set<String> = [tabList, tabNew, tabSelect, tabClose]
 
-    /// Tools a batch may contain: every tool except the batch itself and the handoff, which waits for the person.
     package static var batchableNames: [String] {
         browserTools.map(\.name).filter { $0 != batch && $0 != handoff }
     }
@@ -87,15 +69,10 @@ package enum AgentToolCatalog {
         browserTools.first { $0.name == name }
     }
 
-    /// Every browser tool's name starts with this; connector tools never do.
     package static let browserToolPrefix = "browser_"
 
-    /// What the server tells its client at `initialize`, which Claude Code and Codex show the model whole
-    /// (Claude Code keeps 4,096 characters of it, and Codex's code mode repeats it with every tool), so it
-    /// stays short: what the tools are for, the sign-in rule the agent reads before it loads any tool
-    /// (docs/BROWSER_VAULT_DESIGN.md, "Agents sign in by themselves"), and the kinds of services the task
-    /// has connected, without accounts. What each tool does is in its own description.
-    package static func serverInstructions(services: [String]) -> String {
+    package static func serverInstructions(services: [String], codeMode: Bool = false, computerUse: Bool = false,
+                                              scriptIsSupported: Bool = CodeModeToolCatalog.scriptIsSupported) -> String {
         var text = "Browser tools act on this task's own tabs in Yardlet's browser, which the user can watch in the "
             + "task's browser panel. When a page asks you to sign in or for a two-factor code, call "
             + "browser_fill_credential first if you have it, even when the site may ask for another step after; a code "
@@ -112,22 +89,34 @@ package enum AgentToolCatalog {
                 + "each acts with the user's own account there."
             : " Services the user connected in Yardlet: \(services.joined(separator: ", ")). Each tool's name starts "
                 + "with its service, and each acts with the user's own account there."
+        if codeMode {
+            text += " Most tools are behind search: call search_yardlet_tools to discover them, then call_yardlet_tool "
+                + "to invoke one (images and long waits pass through)"
+            if scriptIsSupported {
+                text += ", or run_yardlet_script to chain several in JavaScript"
+            }
+            text += ". spawn_task and show_widget are direct \u{2014} they render in the conversation."
+        }
+        if computerUse { text += " " + ComputerUseToolCatalog.instructions }
         return text
     }
 
-    /// The instructions of a server that does not know the task's services (not started by Yardlet).
     package static var serverInstructions: String { serverInstructions(services: []) }
 
-    /// The tools Yardlet itself offers, when the app cannot say which a task has: the browser tools,
-    /// the task suggestion tools, the session tools, the settings tools, then the scheduled-task tools.
     package static var builtInTools: [AgentToolDefinition] {
         browserTools + TaskSuggestionToolCatalog.tools + SessionToolCatalog.tools + SettingsToolCatalog.tools
             + ScheduleToolCatalog.tools
     }
 
+    package static let tabIDNote = "Tab ids are for the tools only and the user never sees them: name a tab to the "
+        + "user by its site or page title."
+
+    package static let tabIDPropertyDescription = "The tab to act on, from browser_tab_list or browser_tab_new. Omit "
+        + "for the active tab. An internal id the user never sees."
+
     private static let tabIDProperty: ToolJSON = .object([
         "type": .string("string"),
-        "description": .string("The tab to act on, from browser_tab_list or browser_tab_new. Omit for the active tab.")
+        "description": .string(tabIDPropertyDescription)
     ])
 
     private static let refProperty: ToolJSON = .object([
@@ -135,7 +124,6 @@ package enum AgentToolCatalog {
         "description": .string("Element reference from the tab's latest browser_snapshot, such as @e3.")
     ])
 
-    /// A page tool's input: its own properties and the optional tab.
     private static func pageInput(_ properties: [String: ToolJSON], required: [String] = []) -> ToolJSON {
         var properties = properties
         properties["tabId"] = tabIDProperty
@@ -185,11 +173,24 @@ package enum AgentToolCatalog {
                 + "ends them all. With ref, it returns only that element and what it holds, with the same references, "
                 + "which costs far fewer tokens than the whole page when only that part matters or changed. With query, "
                 + "it searches the full page (or ref subtree) across frames and past the length cap and returns only "
-                + "matching lines with their ancestor containers and nearby lines, using the same references. References "
-                + "are the tools' own and the user never sees them: name an element to the user by its label or text.",
+                + "matching lines with their ancestor containers and nearby lines, using the same references. To spend "
+                + "fewer tokens: interactiveOnly keeps only elements you can act on and the landmarks that hold them, "
+                + "viewportOnly keeps only what the visible part of the page shows, selector reads one element's part "
+                + "like ref, and diff returns only the lines added, removed or changed since the tab's previous snapshot "
+                + "(the whole snapshot after a navigation, or when the previous one read another part or other options). "
+                + "References are the tools' own and the user never sees them: name an element to the user by its label "
+                + "or text, and a tab by its site or page title, never by its tab id.",
             inputSchema: pageInput([
                 "ref": property("string", "Read only this element and what it holds: a reference from the tab's latest "
                     + "browser_snapshot, such as @e3. Omit to read the whole page."),
+                "selector": property("string", "Read only the first element in the top frame that matches this CSS "
+                    + "selector, and what it holds, as ref does. Not with ref."),
+                "interactiveOnly": property("boolean", "Keep only elements you can act on, with the landmarks, forms, "
+                    + "dialogs and headings around them. Defaults to false."),
+                "viewportOnly": property("boolean", "Keep only what the visible part of the page shows now. Defaults to "
+                    + "false."),
+                "diff": property("boolean", "Return only the lines added (+), removed (-) or changed (~) since this tab's "
+                    + "previous snapshot with the same ref, selector and options. Not with query. Defaults to false."),
                 "query": property("string", "Case-insensitive text to find in the accessibility tree; returns only "
                     + "matching lines, their ancestor containers and nearby context, with the same @eN references."),
                 "maxResults": .object([
@@ -274,16 +275,22 @@ package enum AgentToolCatalog {
         AgentToolDefinition(
             name: waitFor,
             title: "Wait for",
-            description: "Wait until text appears on the page, until text disappears, or for a number of "
-                + "seconds (at most 30). Text matches a part of the visible text (innerText) of the page and of its "
-                + "frames from the same origin, ignoring case and runs of spaces, checked every 200 ms; a frame from "
-                + "another origin is not read (browser_snapshot reads it). When the time runs out, the result says what "
-                + "the page shows.",
+            description: "Wait until text appears on the page, until text disappears, until a CSS selector matches "
+                + "(and, with visible, is rendered), until the page's XHR and fetch requests have settled, or for a "
+                + "number of seconds (at most 30). Given several, it waits for all of them. Text matches a part of the "
+                + "visible text (innerText) of the page and of its frames from the same origin, ignoring case and runs of "
+                + "spaces, checked every 200 ms; a frame from another origin is not read (browser_snapshot reads it). When "
+                + "the time runs out, the result says what is still missing and what the page shows.",
             inputSchema: pageInput([
                 "text": property("string", "Text to wait for, as a part of the page's visible text."),
                 "textGone": property("string", "Text to wait to disappear from the page's visible text."),
-                "time": property("number", "Seconds to wait when no text is given."),
-                "timeout": property("number", "Seconds to wait for text before failing. Defaults to 10, at most 60.")
+                "selector": property("string", "A CSS selector to wait for, matched with document.querySelector in the "
+                    + "top frame."),
+                "visible": property("boolean", "With selector, also wait until the element has a box and is not hidden "
+                    + "by display or visibility."),
+                "networkIdle": property("boolean", "Wait until no XHR or fetch request of the tab is in flight for 500 ms."),
+                "time": property("number", "Seconds to wait when nothing else is given."),
+                "timeout": property("number", "Seconds to wait before failing. Defaults to 10, at most 60.")
             ]),
             readOnly: true
         ),
@@ -295,11 +302,15 @@ package enum AgentToolCatalog {
                 + "screen, and the references the other tools need. An image costs tokens by its area in pixels, and a "
                 + "model may scale a large one down until small text cannot be read, so when only part of the page "
                 + "matters, capture that element with ref rather than the full page. jpeg makes a smaller file than png, "
-                + "at the same token cost.",
+                + "at the same token cost. With annotate, Yardlet draws a box and its reference, such as @e3, on the "
+                + "picture over each element you can act on, and lists them; the page itself is not changed.",
             inputSchema: pageInput([
                 "ref": refProperty,
                 "fullPage": property("boolean", "Capture the whole scrollable page."),
-                "format": enumeration(["png", "jpeg"], "Image format. Defaults to png.")
+                "format": enumeration(["png", "jpeg"], "Image format. Defaults to png."),
+                "annotate": property("boolean", "Draw each element you can act on with its box and reference on the "
+                    + "picture, and list them. This takes a new snapshot, whose references the other tools use. Defaults "
+                    + "to false.")
             ]),
             readOnly: true
         ),
@@ -309,6 +320,23 @@ package enum AgentToolCatalog {
             description: "List console messages and uncaught errors the page produced since the tab opened.",
             inputSchema: pageInput([
                 "onlyErrors": property("boolean", "Return only errors.")
+            ]),
+            readOnly: true
+        ),
+        AgentToolDefinition(
+            name: networkRequests,
+            title: "Network requests",
+            description: "List the tab's network requests: method, address, HTTP status or failure, resource type and "
+                + "time taken, newest last. Requests are recorded from the first browser tool call on the tab, the latest "
+                + "200, without headers or bodies, and secret-looking values in addresses are hidden. By default only "
+                + "the requests since the page's latest navigation.",
+            inputSchema: pageInput([
+                "filter": property("string", "Only requests whose address or resource type (such as fetch, xhr, script, "
+                    + "document) contains this text, ignoring case."),
+                "failedOnly": property("boolean", "Only requests that failed or got an HTTP status of 400 or more."),
+                "sinceNavigation": property("boolean", "Only the requests since the page's latest navigation. Defaults "
+                    + "to true; false lists all recorded requests."),
+                "clear": property("boolean", "Forget the recorded requests after listing them.")
             ]),
             readOnly: true
         ),
@@ -380,8 +408,10 @@ package enum AgentToolCatalog {
                 + "two-factor code goes to browser_fill_credential first when you have it, which fills what the person "
                 + "saved without showing it to you; hand over the step it cannot fill. The task's panel shows the tab with the reason "
                 + "and Done and Decline buttons, and Yardlet notifies the person. Returns when they answer, when text appears "
-                + "on the page if given, or after timeout seconds (default 600); until they answer or your turn ends the tab "
-                + "stays handed to them, and calling again waits again. Cannot run in a batch.",
+                + "on the page if given, or after timeout seconds (default 600); until they answer the tab stays handed to "
+                + "them, and calling again waits again. Wait for the call in this turn rather than running it in the "
+                + "background and ending your turn; a turn that ends first gets the person's answer as a later message. "
+                + "Pass text when the page shows something once their step is done. Cannot run in a batch.",
             inputSchema: pageInput([
                 "reason": property("string", "What the person is to do in the tab, shown to them."),
                 "text": property("string", "Text whose appearance on the page also ends the wait, such as what it shows once signed in."),
@@ -406,7 +436,7 @@ package enum AgentToolCatalog {
                                 "type": .string("string"),
                                 "enum": .array([
                                     navigate, snapshot, click, type, pressKey, scroll, selectOption, waitFor,
-                                    screenshot, consoleMessages, evaluate, handleDialog, fileUpload, resize,
+                                    screenshot, consoleMessages, networkRequests, evaluate, handleDialog, fileUpload, resize,
                                     tabList, tabNew, tabSelect, tabClose
                                 ].map { .string($0) })
                             ]),
@@ -417,8 +447,6 @@ package enum AgentToolCatalog {
                     "description": .string("The actions to run, in order.")
                 ])
             ], required: ["actions"]),
-            // It changes nothing itself: Yardlet checks and, where the task asks, asks the person about each
-            // call it makes as about a direct one (`AgentToolBroker`), so a harness need not ask about it first.
             readOnly: true
         ),
         AgentToolDefinition(
@@ -426,8 +454,8 @@ package enum AgentToolCatalog {
             title: "List tabs",
             description: "List this task's browser tabs: each tab's id, the origin of its page (not its title, which "
                 + "the page writes), which one is active, which one the panel shows and whether the person is using it, "
-                + "and say whether the task's browser panel is open. Tab ids are the tools' own and the user never sees "
-                + "them: name a tab to the user by its page's title or site.",
+                + "whether the task's browser panel is open, and which browser profile its tabs use (profile.kind: shared, "
+                + "named, task_isolated or ephemeral; the person chooses it). " + tabIDNote,
             inputSchema: object([:]),
             readOnly: true
         ),
@@ -436,7 +464,7 @@ package enum AgentToolCatalog {
             title: "New tab",
             description: "Open a blank tab in this task's browser and return its id. It opens behind the active tab "
                 + "unless foreground is set; load a page in it with browser_navigate and its tabId. A task keeps at "
-                + "most 9 tabs.",
+                + "most 9 tabs. " + tabIDNote,
             inputSchema: object([
                 "foreground": property("boolean", "Make the new tab the active one, which the panel shows unless the "
                     + "person is using another tab there.")
@@ -449,16 +477,16 @@ package enum AgentToolCatalog {
             title: "Select tab",
             description: "Make a tab of this task the active one, which the other tools use without a tabId and the "
                 + "panel shows unless the person is using another tab there. Background tabs keep running while the "
-                + "tools drive them.",
-            inputSchema: object(["tabId": property("string", "The tab to make active.")], required: ["tabId"]),
+                + "tools drive them. " + tabIDNote,
+            inputSchema: object(["tabId": property("string", "The tab to make active. An internal id the user never sees.")], required: ["tabId"]),
             readOnly: false
         ),
         AgentToolDefinition(
             name: tabClose,
             title: "Close tab",
             description: "Close a tab of this task. Closing the active tab makes the next one active; closing the "
-                + "last tab closes the task's browser panel.",
-            inputSchema: object(["tabId": property("string", "The tab to close.")], required: ["tabId"]),
+                + "last tab closes the task's browser panel. " + tabIDNote,
+            inputSchema: object(["tabId": property("string", "The tab to close. An internal id the user never sees.")], required: ["tabId"]),
             readOnly: false,
             destructive: true
         )

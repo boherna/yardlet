@@ -1,9 +1,9 @@
 import AppKit
 import SwiftUI
 import XCTest
+import YardletRemote
 @testable import NativeHarnessClient
 
-/// Renders the account list in an unshown window into `.build/account-list-qa`, light and dark.
 @MainActor final class AccountListRenderingTests: XCTestCase {
     private var roots: [URL] = []
 
@@ -11,6 +11,85 @@ import XCTest
         for root in roots { try? FileManager.default.removeItem(at: root) }
         roots = []
         super.tearDown()
+    }
+
+    func testDuplicateSignInInSettings() async throws {
+        let store = ProviderConnectionStore()
+        let saved = ProviderConnection(id: "duplicate", name: "Work folder", harness: .codex, providerID: nil,
+                                       homePath: "/fixture/work", credentialSelector: nil)
+        try store.save(saved)
+        store.registrationLoader = { _, _, _ in .principal(user: "person", workspace: "work") }
+        let runtime = RuntimeSelectionStore(discoversRuntimes: false)
+        await store.inspectRegistrations(for: .codex, runtimeSelections: runtime)
+        store.publishDefaults([HarnessAccountSnapshot(id: "codex", harness: .codex, providerID: "openai-codex",
+            state: .signedIn, accountLabel: "person@example.test", accountOrganization: "Work",
+            detail: "", credentialOwner: "Codex", checkedAt: Date(), usage: [], canLogin: false, canLogout: true)])
+        store.usesFixtureSnapshots = true
+        let directory = try WindowlessRender.directory("account-list-qa")
+        let size = NSSize(width: 520, height: 430)
+        for capture in try WindowlessRender.hostedInBothAppearances("duplicate", in: directory, size: size, content: { appearance in
+            AccountList(mode: .manage, store: store, runtimeSelections: runtime, onChoose: { _ in },
+                        onRemove: { _, _ in }, harnessFilter: .constant(.codex)).frame(width: size.width, height: size.height)
+                .background(ParityTheme.canvas).environment(\.colorScheme, appearance.colorScheme)
+        }) {
+            XCTAssertTrue(WindowlessRender.drawsContent(capture.bitmap, step: 4, from: 4, background: (1, 1)))
+        }
+    }
+
+    func testAccountGroupsNameTheirHarnessSlotsAndAddress() async throws {
+        let store = ProviderConnectionStore()
+        let now = Date()
+        let plan = L10n.format("Claude %@ plan", "Max")
+        let reading = try claude("owner@example.test", short: 28, weekly: 55, at: now)
+        func signedIn(_ id: String, _ harness: HarnessKind, _ email: String) -> HarnessAccountSnapshot {
+            HarnessAccountSnapshot(id: id, harness: harness, providerID: "anthropic", state: .signedIn,
+                accountLabel: email, accountOrganization: "\(email)'s Organization", accountPlan: plan, detail: "",
+                credentialOwner: "", checkedAt: now, usage: harness == .claudeCode ? reading.usage : [],
+                canLogin: false, canLogout: true)
+        }
+        let slots = [(4, "owner@example.test"), (6, "owner@example.test"), (7, "shared@example.test")].map { number, email in
+            (ProviderConnection(id: "e9aa5f60-0000-4000-8000-00000000000\(number)",
+                name: L10n.format("%@ account %lld", HarnessKind.claudeCode.displayName, Int64(number)),
+                harness: .claudeCode, providerID: nil,
+                homePath: "/fixture/accounts/e9aa5f60-0000-4000-8000-00000000000\(number)/claude-code",
+                credentialSelector: nil), email)
+        }
+        for (slot, email) in slots {
+            try store.save(slot)
+            store.publish(signedIn(slot.id, .claudeCode, email), for: slot)
+        }
+        store.registrationLoader = { _, account, _ in
+            account?.id == slots[2].0.id ? .principal(user: "shared", workspace: "personal") : .principal(user: "owner", workspace: "personal")
+        }
+        store.publishDefaults([signedIn("claude-code", .claudeCode, "owner@example.test"),
+                               signedIn("opencode", .openCode, "shared@example.test")])
+        let runtime = RuntimeSelectionStore(discoversRuntimes: false)
+        await store.inspectRegistrations(for: .claudeCode, runtimeSelections: runtime)
+        store.usesFixtureSnapshots = true
+
+        let groups = AccountGroupProjection.groups(from: store.choices(for: [.claudeCode, .openCode], includingMoving: true))
+        XCTAssertEqual(groups.map(AccountListProjection.groupLine), [
+            HarnessKind.claudeCode.displayName + " · " + plan, "Anthropic · " + plan
+        ])
+        XCTAssertEqual(groups[0].choices.map(groups[0].memberTitle),
+            [HarnessKind.claudeCode.displayName + " · " + L10n.string("Default login"), slots[0].0.name, slots[1].0.name])
+        XCTAssertEqual(groups[1].choices.map(groups[1].memberTitle),
+            [HarnessKind.claudeCode.displayName, HarnessKind.openCode.displayName])
+
+        let directory = try WindowlessRender.directory("account-list-qa")
+        let language = L10n.string("All") == "전체" ? "ko" : "en"
+        let size = NSSize(width: 629, height: 860)
+        for capture in try WindowlessRender.hostedInBothAppearances("\(language)-account-groups", in: directory, size: size,
+                                                                    content: { appearance in
+            AccountList(mode: .manage, store: store, runtimeSelections: runtime, onChoose: { _ in },
+                        onRemove: { _, _ in }, harnessFilter: .constant(nil),
+                        harnessUsage: AccountHarnessScope.Usage(withTasks: [.claudeCode, .openCode]))
+                .padding(.horizontal, 16).padding(.top, 16)
+                .frame(width: size.width, height: size.height, alignment: .top)
+                .background(ParityTheme.canvas).environment(\.colorScheme, appearance.colorScheme)
+        }) {
+            XCTAssertTrue(WindowlessRender.drawsContent(capture.bitmap, step: 4, from: 4, background: (1, 1)))
+        }
     }
 
     func testEachModeDrawsTheSameRows() throws {
@@ -37,9 +116,39 @@ import XCTest
         XCTAssertTrue(store.checkingKeys.isEmpty, "Drawing the lists checked nothing")
     }
 
-    /// Settings › Harness Accounts with one address signed in to a personal and a team organization, and
-    /// the folders found with a login that are not saved yet; then the sheet that shows what linking
-    /// a found Claude folder with its own history would change.
+    func testHarnessChoicesRenderAtSettingsWidths() throws {
+        let directory = try WindowlessRender.directory("account-harness-qa")
+        let (store, _) = try fixture()
+        let runtime = installedRuntimes(HarnessCatalog.builtIns.map(\.id))
+        let usage = AccountHarnessScope.Usage(withTasks: [.codex, .claudeCode], chosenForNewTask: .codex)
+        let language = L10n.string("All") == "전체" ? "ko" : "en"
+        for width in [520, 629, 720] {
+            let size = NSSize(width: width, height: 720)
+            for capture in try WindowlessRender.hostedInBothAppearances("\(language)-filter-\(width)",
+                in: directory, size: size, content: { appearance in
+                    AccountList(mode: .manage, store: store, runtimeSelections: runtime, onChoose: { _ in },
+                                onAdd: { _ in }, harnessUsage: usage)
+                        .padding(.horizontal, ParitySpace.s16).padding(.top, ParitySpace.s16)
+                        .frame(width: size.width, height: size.height)
+                        .background(ParityTheme.canvas)
+                        .environment(\.colorScheme, appearance.colorScheme)
+                }) {
+                XCTAssertTrue(WindowlessRender.drawsContent(capture.bitmap, step: 4, from: 4, background: (1, 1)))
+            }
+            let sheetSize = NSSize(width: width, height: 380)
+            for capture in try WindowlessRender.hostedInBothAppearances("\(language)-add-\(width)",
+                in: directory, size: sheetSize, content: { appearance in
+                    AddProviderConnectionView(store: store, runtimeSelections: runtime, initialHarness: nil,
+                        showsAdvanced: .constant(false), closesOnCancel: false, onCancel: {}, onLogin: { _, _ in })
+                        .frame(width: sheetSize.width, height: sheetSize.height)
+                        .background(ParityTheme.canvas)
+                        .environment(\.colorScheme, appearance.colorScheme)
+                }) {
+                XCTAssertTrue(WindowlessRender.drawsContent(capture.bitmap, step: 4, from: 4, background: (1, 1)))
+            }
+        }
+    }
+
     func testSettingsNamesOrganizationsAndOffersFoldersFound() async throws {
         let directory = try WindowlessRender.directory("account-list-qa")
         let root = FileManager.default.temporaryDirectory.appending(path: "account-found-render-\(UUID().uuidString)")
@@ -68,7 +177,6 @@ import XCTest
         store.homeURL = home
         store.defaultLoginEnvironment = ["CLAUDE_CONFIG_DIR": primary.path]
         let now = Date()
-        // The same address in its own organization and, through another folder, in a team's.
         for (id, organization, short) in [("personal", "owner@example.test's Organization", 22.0), ("team", "Example Team", 61)] {
             let folder = root.appending(path: id)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -127,8 +235,6 @@ import XCTest
         }
     }
 
-    /// Removing an account whose tasks can go on under another folder of the same account: the sheet
-    /// that offers to move them, then the account's row while two of them wait for their turns to end.
     func testRemovingAnAccountOffersToMoveItsTasks() throws {
         let directory = try WindowlessRender.directory("account-list-qa")
         let root = FileManager.default.temporaryDirectory.appending(path: "account-move-render-\(UUID().uuidString)")
@@ -154,17 +260,16 @@ import XCTest
                 for: connection)
             return connection
         }
-        // A folder another tool made, named by the address, and the one added with Yardlet's own sign-in.
         let old = try account("a1b2c3d4-0000-4000-8000-000000000002", name: "owner@example.test",
                               organization: personal, short: 22)
         let new = try account("new", name: "Claude Code account 6", organization: personal, short: 22)
-        _ = try account("team", name: "owner@example.test", organization: "Example Team", short: 61)
-        XCTAssertEqual(store.taskMoveTargets(for: old), [new], "The team organization is another account")
+        let team = try account("team", name: "owner@example.test", organization: "Example Team", short: 61)
+        store.recordSubscriptionPayment(required: true, for: old)
+        XCTAssertEqual(store.taskMoveTargets(for: old), [new, team])
 
-        let choices = store.choices(for: [.claudeCode])
-        let target = try XCTUnwrap(choices.first { $0.connection == new })
+        let targets = store.taskMoveTargets(for: old)
         let request = AccountRemovalSheet.Request(connection: old,
-            targets: [.init(connection: new, title: AccountGroupProjection.memberTitle(target, among: choices))],
+            targets: targets.map { .init(connection: $0, title: store.displayName(of: $0)) },
             tasks: AccountTaskCount(listed: 10, archived: 122, working: 2))
         let sheetSize = NSSize(width: 520, height: 400)
         for capture in try WindowlessRender.hostedInBothAppearances("move-sheet", in: directory, size: sheetSize, content: { appearance in
@@ -176,9 +281,25 @@ import XCTest
             XCTAssertTrue(WindowlessRender.drawsContent(capture.bitmap, step: 4, from: 4, background: (1, 1)))
         }
 
+        let session = SessionRecord(harness: .claudeCode, workspaceURL: root, runtimeExecutableURL: root.appending(path: "claude"),
+            title: "Task", connection: old)
+        let options = UsageLimitAccounts(session: session, store: store,
+            runtimeSelections: RuntimeSelectionStore(discoversRuntimes: false), others: targets)
+        let notices = TaskProviderNotices(canContinue: true, accounts: { options }, continueAfterPaymentRefusal: { _ in })
+        let message = "Claude Code can't use your Claude subscription · Pay or renew at https://claude.ai/settings/billing"
+        let cardSize = NSSize(width: 485, height: 225)
+        for capture in try WindowlessRender.hostedInBothAppearances("payment-error", in: directory, size: cardSize, content: { appearance in
+            TranscriptErrorCard(harness: .claudeCode, message: message, recoverable: true,
+                onRetry: {}, onShowHarnessSettings: {}, providerNotices: notices)
+                .padding(12).frame(width: cardSize.width, height: cardSize.height, alignment: .top)
+                .background(ParityTheme.canvas).environment(\.colorScheme, appearance.colorScheme)
+        }) {
+            XCTAssertTrue(WindowlessRender.drawsContent(capture.bitmap, step: 4, from: 4, background: (1, 1)))
+        }
+
         store.noteTaskMove(AccountTaskMove(target: new, waiting: 2, isConfirmed: true), for: old.id)
         let runtime = RuntimeSelectionStore(discoversRuntimes: false)
-        let size = NSSize(width: 629, height: 420)
+        let size = NSSize(width: 629, height: 740)
         for capture in try WindowlessRender.hostedInBothAppearances("move-waiting", in: directory, size: size, content: { appearance in
             AccountList(mode: .manage, store: store, runtimeSelections: runtime, onChoose: { _ in },
                 onConnect: { _ in }, onAdd: { _ in }, onShare: { _ in }, onRemove: { _, _ in },
@@ -192,8 +313,36 @@ import XCTest
         }
     }
 
-    /// The Home sheet and Settings both return after OAuth while a slow quota read is pending.
-    /// Exercise a CLI that exits and one that stays in its editor, using only fixture processes.
+    func testDefaultClaudeSignInRechecksBillingOnExitOrAfterAConsoleProbe() async throws {
+        let reading = try claude("billing@example.test", short: 0, weekly: 0, at: Date())
+        for verifiedByProbe in [false, true] {
+            let store = ProviderConnectionStore(defaultLoader: { _, _ in reading })
+            store.publishDefaults([reading])
+            store.recordSubscriptionPayment(required: true, for: nil)
+            let model = AccountCenterModel(connections: store)
+            let runtime = RuntimeSelectionStore(defaults: SuggestionVolatileDefaults(), discoversRuntimes: false,
+                                                loadsPersistedSelections: false)
+            model.seedConnectionFlow(harness: .claudeCode, command: AccountInteractiveCommand(
+                executableURL: URL(filePath: "/bin/sh"), arguments: ["-c", "read -r reply"], initialInput: nil))
+            let page = ConnectionCenterContent(tab: .accounts, model: model, runtimeSelections: runtime,
+                connections: store, initialHarness: nil, addingAccount: .constant(false),
+                setupExpanded: .constant(false), onFinish: {})
+            let host = WindowlessRender.Host(page, size: NSSize(width: 629, height: 400), appearance: .light)
+            defer { model.closeConsole(); host.close() }
+            await host.settle(until: { model.loginController.processIdentifier != nil })
+            if verifiedByProbe {
+                let token = store.beginRead(ofDefault: .claudeCode)
+                XCTAssertTrue(store.finishRead(token, with: reading))
+                XCTAssertFalse(store.choice(for: .claudeCode, connection: nil).canSelect)
+                model.loginController.completeVerifiedConnection()
+            } else {
+                model.loginController.pressEnter()
+            }
+            await host.settle(until: { store.defaultSnapshots[.claudeCode]?.state == .signedIn })
+            XCTAssertTrue(store.choice(for: .claudeCode, connection: nil).canSelect)
+        }
+    }
+
     func testAntigravityBrowserSignInReturnsBeforeQuota() async throws {
         let descriptor = try XCTUnwrap(HarnessCatalog.descriptor(for: .antigravityCLI))
         for fromHome in [true, false] {
@@ -308,11 +457,6 @@ import XCTest
         try WindowlessRender.writePNG(host.capture().bitmap, to: directory.appending(path: "login-verification-failed.png"))
     }
 
-    /// Settings › Harness Accounts' default Antigravity login, which the CLI keeps in one keychain item, so
-    /// another account means signing out and in again. Its row's menu offers both, as the Harnesses
-    /// page does. The CLI signs out in its own terminal and stays open, so the console finishes when
-    /// the probe reads the login signed out; signing in with another account then opens the CLI's
-    /// sign-in in a new terminal of the same console. A fake `agy` and a fake probe stand in.
     func testTheDefaultLoginSignsOutOrInWithAnotherAccountFromItsRow() async throws {
         let directory = try WindowlessRender.directory("account-list-qa")
         let root = FileManager.default.temporaryDirectory.appending(path: "account-sign-out-\(UUID().uuidString)")
@@ -320,7 +464,6 @@ import XCTest
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let agy = root.appending(path: "agy")
         let signedOut = root.appending(path: "signed-out"), signInStarted = root.appending(path: "sign-in-started")
-        // Signed in, it signs out on `/logout` and stays open; signed out, it asks for a login method.
         try Data("""
         #!/bin/sh
         root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -365,8 +508,6 @@ import XCTest
         defer { host.close() }
         host.settle()
 
-        // The row's menu, built as a right click builds it, without opening it. The same menu is on a
-        // button at the row's end, where it can be found without a right click.
         let title = store.choice(for: .antigravityCLI, connection: nil).title
         let row = try rowFrame(title, in: host)
         let more = try rowFrame(L10n.format("More for %@", title), in: host)
@@ -396,7 +537,6 @@ import XCTest
             .environment(\.colorScheme, appearance.colorScheme)
         }
 
-        // Signing out alone finishes when the probe reads it, and returns rather than using an account.
         await model.logout(descriptor: descriptor, runtimeSelections: runtime)
         XCTAssertTrue(model.showsLoginDetails)
         await host.settle(until: { model.loginController.phase == .completed })
@@ -413,7 +553,6 @@ import XCTest
         try await Task.sleep(for: .milliseconds(1_500))
         XCTAssertFalse(FileManager.default.fileExists(atPath: signInStarted.path), "Signing out alone signs nothing in")
 
-        // Signing in with another account signs out, then starts the CLI's sign-in in the same console.
         model.closeConsole()
         try FileManager.default.removeItem(at: signedOut)
         store.publishDefaults([await store.readDefault(descriptor, executableURL: agy)])
@@ -425,7 +564,6 @@ import XCTest
         XCTAssertEqual(model.loginController.phase, .browserHandoff)
         try WindowlessRender.hostedInBothAppearances("default-login-sign-in", in: directory, size: size, content: page)
 
-        // A CLI whose sign-out exits (Claude Code's `auth logout`) opens its sign-in once it has exited.
         model.closeConsole()
         let claude = root.appending(path: "claude-cli/claude")
         try FileManager.default.createDirectory(at: claude.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -446,14 +584,12 @@ import XCTest
         XCTAssertEqual(model.loginController.operation, .connect)
     }
 
-    /// The frame of the row whose accessibility label starts with `title`, in the window's top-left space.
     private func rowFrame(_ title: String, in host: WindowlessRender.Host<some View>) throws -> CGRect {
         host.hosting.layoutSubtreeIfNeeded()
         let window = host.window, height = host.hosting.bounds.height
         return try WindowlessRender.withAccessibilityTree {
             func find(_ node: AnyObject) -> CGRect? {
                 for case let child as AnyObject in (node.accessibilityChildren?() ?? nil) ?? [] {
-                    // An icon-only menu button names itself by its title, not its label.
                     let name = (child.accessibilityRole?() ?? nil) == .menuButton
                         ? child.accessibilityTitle?() ?? nil : child.accessibilityLabel?() ?? nil
                     if (name ?? "").hasPrefix(title),
@@ -488,10 +624,6 @@ import XCTest
         }
     }
 
-    /// Claude accounts sharing one history (one checked twelve minutes ago, one just now, one whose
-    /// last check could not finish, one signed out), one with its own history, a signed-out Claude
-    /// default, and one ChatGPT account reached through Codex's default login and an OpenCode
-    /// connection. A Claude task runs under the account checked twelve minutes ago.
     private func fixture() throws -> (ProviderConnectionStore, SessionRecord) {
         let root = FileManager.default.temporaryDirectory.appending(path: "account-list-render-\(UUID().uuidString)")
         let projects = root.appending(path: "shared/projects")
@@ -499,8 +631,6 @@ import XCTest
         roots.append(root)
         let store = ProviderConnectionStore()
         store.usesFixtureSnapshots = true
-        // The default login keeps the shared history, so the account with its own is left out of
-        // automatic assignment, and says so.
         store.defaultLoginEnvironment = ["CLAUDE_CONFIG_DIR": root.appending(path: "shared").path]
         let now = Date()
         func account(_ name: String, sharesHistory: Bool = true) throws -> ProviderConnection {
@@ -550,8 +680,6 @@ import XCTest
         return (store, task)
     }
 
-    /// The fixture's ChatGPT account through Codex's default login, holding `resets` resets of its
-    /// limits; the first expires in two hours.
     private func codexReading(resets: Int, at now: Date) -> HarnessAccountSnapshot {
         let usage = (try? claude("codex@example.test", short: 1, weekly: 12, at: now).usage) ?? []
         let available = [AccountUsageResets.Reset(id: "sooner", title: "Full reset", expiresAt: now.addingTimeInterval(7_200)),
@@ -565,11 +693,6 @@ import XCTest
             canLogin: false, canLogout: true)
     }
 
-    /// Settings › Harness Accounts with Antigravity CLI's signed-in email (`AGY_CLI_CDE_AUTH_ACTION=check`)
-    /// and plan limits (`agy --print /usage --output-format json`) among the other harnesses' accounts: a row
-    /// naming the email and each model group's weekly limit, whose long names shorten so the address stays
-    /// whole, beside rows with short limit names and a long address; then Antigravity CLI signed in with a
-    /// long address, which the names give way to as far as they can.
     func testAntigravityPlanLimitsRenderInSettingsAccounts() async throws {
         let directory = try WindowlessRender.directory("account-list-qa")
         let (store, _) = try fixture()
@@ -583,7 +706,6 @@ import XCTest
             for: platform)
         let refill = ISO8601DateFormatter().string(from: Date().addingTimeInterval(19 * 3_600))
         let usageJSON = #"{"status":"SUCCESS","num_turns":0,"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.75,"reset_time":"\#(refill)"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":1,"reset_time":"\#(refill)"}]}]}}}"#
-        // Settings lists the harnesses set up on this Mac.
         let agy = root.appending(path: "bin/agy")
         try FileManager.default.createDirectory(at: agy.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data("""
@@ -633,10 +755,6 @@ import XCTest
         try render("antigravity-long-address")
     }
 
-    /// Settings › Harness Accounts' rows with long addresses and their organizations, when their limits reset
-    /// under what is left, and the sign-in again of one whose login expires soon; an account an earlier
-    /// version named by number reads by its address. At the Settings window's widths and narrower, with the
-    /// new task's account list and the composer's account control.
     func testSettingsRowsSayTheirResetsAndRenewAnExpiringSignIn() throws {
         let directory = try WindowlessRender.directory("account-list-qa")
         let (store, _) = try fixture()
@@ -701,8 +819,6 @@ import XCTest
         }
     }
 
-    /// The confirmation an account list's and a limit card's "Use a reset" opens, before the person
-    /// confirms, after a reset was used, and after a use that got no answer.
     func testUsageResetConfirmationAndItsAnswersRender() async throws {
         let directory = try WindowlessRender.directory("account-list-qa")
         let (store, _) = try fixture()
@@ -755,4 +871,137 @@ import XCTest
             checkedAt: checkedAt, usage: try XCTUnwrap(ClaudeUsageProbe.usage(from: response)), canLogin: false,
             canLogout: true)
     }
+}
+
+@MainActor final class AccountHarnessButtonTests: XCTestCase {
+    func testSettingsHarnessButtonsChangeScopeAndAddAccountContext() {
+        let store = ProviderConnectionStore()
+        let runtime = installedRuntimes([.codex, .claudeCode, .pi])
+        let selection = HarnessFilterSelection()
+        let filter = Binding(get: { selection.harness }, set: { selection.harness = $0 })
+        var addRequests: [HarnessKind?] = []
+        let piTitle = "pi-scope@example.test"
+        store.publishDefaults([HarnessAccountSnapshot(id: "pi", harness: .pi, providerID: "anthropic",
+            state: .signedIn, accountLabel: piTitle, detail: "", credentialOwner: "", checkedAt: Date(), usage: [],
+            canLogin: false, canLogout: true)])
+        let pi = HarnessKind.pi.displayName
+        let inUse = L10n.string("In use")
+        let all = L10n.string("All")
+        let add = L10n.string("Add account")
+        let selected = L10n.string("Selected")
+        let host = WindowlessRender.Host(
+            AccountList(mode: .manage, store: store, runtimeSelections: runtime, onChoose: { _ in },
+                        onAdd: { addRequests.append($0) }, harnessFilter: filter,
+                        harnessUsage: .init(withTasks: [.codex, .claudeCode], chosenForNewTask: .codex)),
+            size: NSSize(width: 520, height: 1100)
+        )
+        defer { host.close() }
+
+        func isSelected(_ label: String) -> Bool {
+            host.accessibilityElements().contains { $0.role == "AXButton" && $0.label == label && $0.value == selected }
+        }
+        func showsPiAccount() -> Bool {
+            host.accessibilityElements().contains { $0.label.contains(piTitle) || $0.value.contains(piTitle) }
+        }
+        host.settle(until: { isSelected(inUse) })
+        XCTAssertTrue(isAccessibilitySelected(inUse, in: host))
+        XCTAssertFalse(showsPiAccount())
+        XCTAssertTrue(host.hosting.pressButton(labeled: all))
+        host.settle(until: { isSelected(all) && showsPiAccount() })
+        XCTAssertTrue(isAccessibilitySelected(all, in: host))
+        XCTAssertFalse(isAccessibilitySelected(inUse, in: host))
+        XCTAssertNil(selection.harness)
+        XCTAssertTrue(host.hosting.pressButton(labeled: add))
+        host.settle(until: { addRequests.count == 1 })
+
+        XCTAssertTrue(host.hosting.pressButton(labeled: pi), "The logo exposes the harness name and a button action")
+        host.settle(until: { isSelected(pi) && showsPiAccount() })
+        XCTAssertTrue(isAccessibilitySelected(pi, in: host))
+        XCTAssertFalse(isAccessibilitySelected(all, in: host))
+        XCTAssertEqual(selection.harness, .pi)
+        XCTAssertTrue(host.hosting.pressButton(labeled: add))
+        host.settle(until: { addRequests.count == 2 })
+        XCTAssertEqual(addRequests, [nil, .pi])
+
+        XCTAssertTrue(host.hosting.pressButton(labeled: inUse))
+        host.settle(until: { isSelected(inUse) && !showsPiAccount() })
+        XCTAssertTrue(isAccessibilitySelected(inUse, in: host))
+        XCTAssertFalse(isAccessibilitySelected(pi, in: host))
+        XCTAssertNil(selection.harness)
+
+        let unscoped = WindowlessRender.Host(
+            AccountList(mode: .manage, store: store, runtimeSelections: runtime, onChoose: { _ in }),
+            size: NSSize(width: 520, height: 1100)
+        )
+        defer { unscoped.close() }
+        unscoped.settle(until: {
+            unscoped.accessibilityElements().contains { $0.role == "AXButton" && $0.label == all && $0.value == selected }
+        })
+        XCTAssertTrue(isAccessibilitySelected(all, in: unscoped))
+        XCTAssertFalse(unscoped.accessibilityElements().contains { $0.role == "AXButton" && $0.label == inUse })
+    }
+
+    func testAddAccountHarnessButtonsSelectPiAndKeepInstallAndHomeRequirements() {
+        let runtime = installedRuntimes([.codex, .pi, .cursorAgent])
+        let host = WindowlessRender.Host(
+            AddProviderConnectionView(store: ProviderConnectionStore(), runtimeSelections: runtime, initialHarness: nil,
+                showsAdvanced: .constant(false), closesOnCancel: false, onCancel: {}, onLogin: { _, _ in
+                    XCTFail("Selecting a harness must not start sign-in")
+                }),
+            size: NSSize(width: 520, height: 380)
+        )
+        defer { host.close() }
+        let pi = HarnessKind.pi.displayName
+        let codex = HarnessKind.codex.displayName
+        let chooseProvider = L10n.string("Choose provider")
+        func buttons() -> [WindowlessRender.AccessibilityElement] {
+            host.accessibilityElements().filter { $0.role == "AXButton" }
+        }
+        func isSelected(_ label: String) -> Bool {
+            buttons().contains { $0.label == label && $0.value == L10n.string("Selected") }
+        }
+        func showsProvider() -> Bool {
+            host.accessibilityElements().contains { $0.role == "AXPopUpButton" && $0.value == chooseProvider }
+        }
+
+        host.settle(until: { isSelected(codex) })
+        XCTAssertTrue(isAccessibilitySelected(codex, in: host))
+        XCTAssertFalse(isAccessibilitySelected(pi, in: host))
+        XCTAssertFalse(buttons().contains { $0.label == HarnessKind.claudeCode.displayName }, "No installed runtime")
+        XCTAssertFalse(buttons().contains { $0.label == HarnessKind.cursorAgent.displayName }, "No separate home")
+        XCTAssertFalse(showsProvider())
+        XCTAssertTrue(host.hosting.pressButton(labeled: pi))
+        host.settle(until: { isSelected(pi) && showsProvider() })
+        XCTAssertTrue(isAccessibilitySelected(pi, in: host))
+        XCTAssertFalse(isAccessibilitySelected(codex, in: host))
+        XCTAssertTrue(host.hosting.pressButton(labeled: codex))
+        host.settle(until: { isSelected(codex) && !showsProvider() })
+    }
+
+    private func isAccessibilitySelected(_ label: String, in host: WindowlessRender.Host<some View>) -> Bool {
+        WindowlessRender.withAccessibilityTree {
+            func findButton(_ node: AnyObject) -> AnyObject? {
+                for case let child as AnyObject in (node.accessibilityChildren?() ?? nil) ?? [] {
+                    if (child.accessibilityRole?() ?? nil) == .button,
+                       (child.accessibilityLabel?() ?? nil) == label { return child }
+                    if let found = findButton(child) { return found }
+                }
+                return nil
+            }
+            return findButton(host.hosting)?.isAccessibilitySelected?() ?? false
+        }
+    }
+
+    @Observable fileprivate final class HarnessFilterSelection {
+        var harness: HarnessKind?
+    }
+}
+
+@MainActor private func installedRuntimes(_ harnesses: [HarnessKind]) -> RuntimeSelectionStore {
+    let runtime = RuntimeSelectionStore(defaults: SuggestionVolatileDefaults(), discoversRuntimes: false,
+                                        loadsPersistedSelections: false)
+    runtime.remoteRuntimes = Dictionary(uniqueKeysWithValues: harnesses.map {
+        ($0, RemoteHarnessRuntime(harness: $0.rawValue, installed: true))
+    })
+    return runtime
 }

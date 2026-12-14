@@ -1,9 +1,6 @@
 import Foundation
 import Observation
 
-/// The cards of a task's session rail, the Claude app's Code tab "Session details" rail
-/// (2.42304.0, `c227f4d5e-*.js` `xZ`), in its default order. Every harness shows the same rail; a card
-/// whose harness reports nothing for it is left out rather than drawn empty.
 enum SessionRailCardKind: String, CaseIterable, Codable, Sendable, Identifiable {
     case environment
     case goal
@@ -13,34 +10,21 @@ enum SessionRailCardKind: String, CaseIterable, Codable, Sendable, Identifiable 
     case connectors
     case progress
     case outputs
-    /// The Claude app's `pullRequests` card, titled "Changes".
     case changes
     case servers
-    /// The task's suggested tasks (`spawn_task` chips) nobody has started or dismissed, kept in sight
-    /// however far the conversation scrolls; just before the Agents card, where a started one goes on
-    /// as a child task.
     case suggestions
-    /// The agents working for the task (`SessionRailAgents`), before its background tasks as the Codex
-    /// app's "Subagents" comes before its "Background processes".
     case agents
     case backgroundTasks
-    /// A small live view of the browser tab or the computer the agent is using (`SessionRailPreview`),
-    /// where the Codex app puts its Computer Use picture in picture: after the background processes.
     case preview
 
     var id: String { rawValue }
 
     static let defaultOrder: [SessionRailCardKind] = allCases
 
-    /// `kZ`: the cards that start folded.
-    static let foldedByDefault: Set<SessionRailCardKind> = [.connectors, .context, .usage, .backgroundTasks]
+    static let foldedByDefault: Set<SessionRailCardKind> = [.connectors, .context, .usage, .progress, .backgroundTasks]
 
-    /// `SZ`: the environment card cannot be hidden.
     var canHide: Bool { self != .environment }
 
-    /// The Claude app's titles (`K7kuIZkkhY`, `0VV/sKbpDb`, `D3idYvSLF9`, `V2qutIKrxy`, `wbsq7OdxnV`,
-    /// `2mMJRvsAg1`, `sIMS7iH+wa`, `ohKjpG6KDI`, `dgqhUM6BxJ`, `QOxktDjUiT`, `PO+0DdDIId`); Agents is the
-    /// Claude app's `+0I7HUJ9U4`, Preview Yardlet's for the Codex app's picture in picture.
     var title: String {
         switch self {
         case .environment: L10n.string("Environment")
@@ -60,17 +44,13 @@ enum SessionRailCardKind: String, CaseIterable, Codable, Sendable, Identifiable 
         }
     }
 
-    /// Kinds read from storage, dropping any this build does not know.
     fileprivate static func known(_ values: [String]) -> [SessionRailCardKind] {
         values.compactMap(SessionRailCardKind.init(rawValue:))
     }
 }
 
-/// What the person chose for every task's rail: which cards it hides and their order. The Claude
-/// app keeps the same two globally (`epitaxy.sessionRailSections` `hidden`, `order`).
 struct SessionRailPreferences: Equatable, Sendable {
     private(set) var hidden: Set<SessionRailCardKind> = []
-    /// The order as the person left it; `resolvedOrder` adds what it lacks.
     private(set) var order: [SessionRailCardKind] = SessionRailCardKind.defaultOrder
 
     init(hidden: Set<SessionRailCardKind> = [], order: [SessionRailCardKind] = SessionRailCardKind.defaultOrder) {
@@ -80,14 +60,10 @@ struct SessionRailPreferences: Equatable, Sendable {
 
     var isDefault: Bool { hidden.isEmpty && resolvedOrder == SessionRailCardKind.defaultOrder }
 
-    /// Two preferences are the same when they hide the same cards and draw them in the same order.
     static func == (left: Self, right: Self) -> Bool {
         left.hidden == right.hidden && left.resolvedOrder == right.resolvedOrder
     }
 
-    /// Every card once, in the person's order. A card the stored order lacks (one a later build
-    /// added) goes after the nearest card that comes before it by default, as the Claude app puts a
-    /// missing `servers` before `backgroundTasks` (`qZ`).
     var resolvedOrder: [SessionRailCardKind] {
         var result: [SessionRailCardKind] = []
         for kind in order where !result.contains(kind) { result.append(kind) }
@@ -102,14 +78,11 @@ struct SessionRailPreferences: Equatable, Sendable {
 
     func isHidden(_ kind: SessionRailCardKind) -> Bool { kind.canHide && hidden.contains(kind) }
 
-    /// "Show ▸ {card}" in a card header's menu.
     mutating func setHidden(_ kind: SessionRailCardKind, _ isHidden: Bool) {
         guard kind.canHide else { return }
         if isHidden { hidden.insert(kind) } else { hidden.remove(kind) }
     }
 
-    /// A card dropped on another: it takes that card's place, and the cards from there move down.
-    /// Dropped past the last card (`target` nil), it goes last.
     mutating func move(_ kind: SessionRailCardKind, before target: SessionRailCardKind?) {
         guard kind != target else { return }
         var result = resolvedOrder.filter { $0 != kind }
@@ -118,8 +91,6 @@ struct SessionRailPreferences: Equatable, Sendable {
         order = result
     }
 
-    /// "Move up" / "Move down": past the next card the rail shows (`shown`), so hidden and empty
-    /// cards are passed over rather than costing a step.
     mutating func move(_ kind: SessionRailCardKind, by offset: Int, among shown: [SessionRailCardKind]) {
         guard offset != 0, let index = shown.firstIndex(of: kind) else { return }
         let destination = index + offset
@@ -127,12 +98,10 @@ struct SessionRailPreferences: Equatable, Sendable {
         let neighbor = shown[destination]
         var result = resolvedOrder.filter { $0 != kind }
         guard let neighborIndex = result.firstIndex(of: neighbor) else { return }
-        // Up goes just before the card passed, down just after it.
         result.insert(kind, at: offset < 0 ? neighborIndex : neighborIndex + 1)
         order = result
     }
 
-    /// "Reset to defaults": every card shown, in the default order.
     mutating func reset() {
         hidden = []
         order = SessionRailCardKind.defaultOrder
@@ -156,10 +125,6 @@ extension SessionRailPreferences: Codable {
     }
 }
 
-/// Which cards one task's rail has folded, kept with the task's other panel state. As the Claude app
-/// keeps them per session (`foldsBySession`), a card that starts folded records only that it was
-/// opened, and any other card only that it was folded, so a later default still reaches the cards
-/// the person never touched.
 struct SessionRailFolds: Equatable, Sendable {
     private(set) var opened: Set<SessionRailCardKind> = []
     private(set) var folded: Set<SessionRailCardKind> = []
@@ -183,7 +148,6 @@ struct SessionRailFolds: Equatable, Sendable {
         }
     }
 
-    /// A header's Option-click folds or opens every card, as the Claude app's `setAllOpen`.
     mutating func setAll(folded isFolded: Bool, kinds: [SessionRailCardKind] = SessionRailCardKind.allCases) {
         for kind in kinds { setFolded(kind, isFolded) }
     }
@@ -206,7 +170,6 @@ extension SessionRailFolds: Codable {
     }
 }
 
-/// The person's rail preferences, kept in Yardlet's own defaults for every window and task.
 @MainActor
 @Observable
 final class SessionRailPreferenceStore {
@@ -234,38 +197,21 @@ final class SessionRailPreferenceStore {
     }
 }
 
-/// Whether a task's rail is shown, and where. The Claude app keeps one switch (`sessionRailShown`,
-/// default on); Yardlet keeps one for each task (`TaskWorkspaceState.showsSessionRail`), so tasks
-/// side by side in a split, or one after another in a window, each keep theirs. The rail sits beside
-/// the conversation when the task's area has room for it (`SessionRailPlacement`); where it has not,
-/// the same switch raises it over the task's trailing edge until it is dismissed, as the Claude app's
-/// toggle "raises" its rail in a narrow window (`raises`, `dn`).
 struct SessionRailVisibility: Equatable, Sendable {
-    /// The switch the person last turned in the window, which a task shown for the first time takes
-    /// and that a task loaded without its own shows (`MainWindow`'s scene storage).
     var defaultShown = true
-    /// The task whose rail is raised over its content, while one is.
     private(set) var raisedTaskID: UUID?
-    /// The tasks whose area had room for the rail beside the conversation when last on screen. A task
-    /// that shows tells it again (`setFits`).
     private(set) var fittingTaskIDs: Set<UUID> = []
 
     init(defaultShown: Bool = true) {
         self.defaultShown = defaultShown
     }
 
-    /// - Parameter shown: the task's own switch.
     func isInline(_ taskID: UUID, shown: Bool) -> Bool { shown && fittingTaskIDs.contains(taskID) }
 
     func isRaised(_ taskID: UUID, shown: Bool) -> Bool { raisedTaskID == taskID && !isInline(taskID, shown: shown) }
 
-    /// The rail is on screen for the task, beside the conversation or raised over it.
     func isOnScreen(_ taskID: UUID, shown: Bool) -> Bool { isInline(taskID, shown: shown) || isRaised(taskID, shown: shown) }
 
-    /// The title bar button, the View menu and ⌃⌘I (the Claude app's `vn`): a rail on screen goes
-    /// away — a raised one is dismissed, an inline one turns the task's switch off — and otherwise the
-    /// switch turns on and, where the task's area has no room, the rail rises over it. The task's
-    /// switch as it is now becomes the one a task shown next takes.
     mutating func toggle(for taskID: UUID?, shown: inout Bool) {
         guard let taskID else {
             shown.toggle()
@@ -284,8 +230,6 @@ struct SessionRailVisibility: Equatable, Sendable {
         defaultShown = shown
     }
 
-    /// The task's area grew or shrank past what the rail needs. A raised rail that now fits takes
-    /// its place beside the conversation.
     mutating func setFits(_ fits: Bool, for taskID: UUID, shown: Bool) {
         if fits {
             fittingTaskIDs.insert(taskID)
@@ -295,39 +239,33 @@ struct SessionRailVisibility: Equatable, Sendable {
         }
     }
 
-    /// Escape or a click outside the raised rail.
     mutating func dismissRaised() { raisedTaskID = nil }
 
-    /// A task left the screen: a rail raised over it goes. Whether its area has room stays until it
-    /// shows again and tells it, so a task whose views the window keeps (`TaskSurfaceHost`) changes
-    /// nothing its rail reads on the way out.
     mutating func forget(_ taskID: UUID) {
         if raisedTaskID == taskID { raisedTaskID = nil }
     }
 }
 
-/// One window's rail visibility, observed by the views that draw or toggle it and not by the window.
-/// Each task's switch is kept with the task's workspace (`TaskWorkspaceState.showsSessionRail`); a
-/// task without a loaded one (a render, a test) keeps its switch here while the window is open.
 @MainActor
 @Observable
 final class SessionRailWindowState {
     var visibility: SessionRailVisibility
     @ObservationIgnored private weak var workspaces: TaskWorkspaceStore?
-    /// The switches of tasks without a loaded workspace.
     private var shownWithoutWorkspace: [UUID: Bool] = [:]
-    /// The tasks this window showed (`setFits`). Only they keep the switch they showed when another
-    /// task's turns: the store's other workspaces may be another window's, or never shown.
-    @ObservationIgnored private var shownTaskIDs: Set<UUID> = []
+    @ObservationIgnored private var restoredSwitch: Bool?
+    private var hasWindowSwitch: Bool { restoredSwitch != nil }
+    @ObservationIgnored private var tasksAwaitingSwitch: Set<UUID> = []
+    @ObservationIgnored private var openTasksAwaitingSwitch: [UUID] = []
+    @ObservationIgnored private var hasKeptOpenTasksSwitch = false
 
-    init(defaultShown: Bool = true, workspaces: TaskWorkspaceStore? = nil) {
-        visibility = SessionRailVisibility(defaultShown: defaultShown)
+    init(defaultShown: Bool? = true, workspaces: TaskWorkspaceStore? = nil) {
+        visibility = SessionRailVisibility(defaultShown: defaultShown ?? true)
+        restoredSwitch = defaultShown
         self.workspaces = workspaces
     }
 
     private func workspace(_ taskID: UUID) -> TaskWorkspaceState? { workspaces?.loadedState(for: taskID) }
 
-    /// The task's own switch, or, until the task has one, the switch last turned in the window.
     func isShown(_ taskID: UUID) -> Bool {
         if let workspace = workspace(taskID) { return workspace.showsSessionRail ?? visibility.defaultShown }
         return shownWithoutWorkspace[taskID] ?? visibility.defaultShown
@@ -339,19 +277,38 @@ final class SessionRailWindowState {
 
     func isOnScreen(_ taskID: UUID) -> Bool { visibility.isOnScreen(taskID, shown: isShown(taskID)) }
 
-    /// Turns the task's rail, and only the task's; nil turns the switch a task shown next takes. The
-    /// tasks this window showed without a switch of their own keep the one they showed until now, so
-    /// another task beside this one, or shown before it, stays as it was.
+    func restoreWindowSwitch(_ shown: Bool) {
+        guard restoredSwitch == nil else { return }
+        if visibility.defaultShown != shown { visibility.defaultShown = shown }
+        restoredSwitch = shown
+        for id in tasksAwaitingSwitch.union(openTasksAwaitingSwitch) { keepSwitch(shown, for: id) }
+        tasksAwaitingSwitch = []
+        openTasksAwaitingSwitch = []
+    }
+
+    func keepOpenTasksSwitch(_ openTaskIDs: () -> [UUID]) {
+        guard !hasKeptOpenTasksSwitch else { return }
+        hasKeptOpenTasksSwitch = true
+        let ids = openTaskIDs()
+        if let restoredSwitch {
+            for id in ids { keepSwitch(restoredSwitch, for: id) }
+        } else {
+            openTasksAwaitingSwitch = ids
+        }
+    }
+
+    private func keepSwitch(_ shown: Bool, for taskID: UUID) {
+        guard taskID != TaskWorkspaceStore.draftID else { return }
+        if let workspace = workspace(taskID) {
+            if workspace.showsSessionRail == nil { workspace.showsSessionRail = shown }
+        } else if shownWithoutWorkspace[taskID] == nil {
+            shownWithoutWorkspace[taskID] = shown
+        }
+    }
+
     func toggle(for taskID: UUID?) {
         var shown = taskID.map(isShown) ?? visibility.defaultShown
-        let before = visibility.defaultShown
         visibility.toggle(for: taskID, shown: &shown)
-        if visibility.defaultShown != before {
-            for id in shownTaskIDs where id != taskID {
-                guard let workspace = workspace(id), workspace.showsSessionRail == nil else { continue }
-                workspace.showsSessionRail = before
-            }
-        }
         guard let taskID else { return }
         if let workspace = workspace(taskID) {
             workspace.showsSessionRail = shown
@@ -361,7 +318,7 @@ final class SessionRailWindowState {
     }
 
     func setFits(_ fits: Bool, for taskID: UUID) {
-        shownTaskIDs.insert(taskID)
+        if hasWindowSwitch { keepSwitch(visibility.defaultShown, for: taskID) } else { tasksAwaitingSwitch.insert(taskID) }
         guard visibility.fittingTaskIDs.contains(taskID) != fits else { return }
         visibility.setFits(fits, for: taskID, shown: isShown(taskID))
     }
@@ -376,31 +333,18 @@ final class SessionRailWindowState {
         visibility.forget(taskID)
     }
 
-    /// "Hide session rail" while it is on screen for the task, otherwise "Show session rail"
-    /// (the Claude app's `U0R7oYkTM1`, `JYaBivMdHH`).
     func toggleTitle(for taskID: UUID?) -> String {
         let onScreen = taskID.map(isOnScreen) ?? visibility.defaultShown
         return L10n.string(onScreen ? "Hide session rail" : "Show session rail")
     }
 }
 
-/// Where the rail fits: a fixed 280 pt column beside the conversation (the Claude app's
-/// `--session-rail-w`, 17.5rem), shown when the task's area — the conversation's side of it, without
-/// a side panel — is at least 611 pt wide (the Claude app's `My`: `Ay`), or, while a side panel is
-/// open beside it, wide enough for the rail and the conversation's minimum beside the panel: where the
-/// Claude app's 771 (`jy`) leaves the conversation 491, Yardlet keeps it its minimum
-/// (`TaskWorkspaceSizes.minimumConversationWidth`). A side panel floating over the area's edge or expanded over
-/// the conversation leaves no room.
 enum SessionRailPlacement {
     static let width: CGFloat = 280
     static let cardSpacing: CGFloat = 10
     static let minimumAloneWidth: CGFloat = 611
     static let minimumBesidePanelWidth: CGFloat = width + TaskWorkspaceSizes.minimumConversationWidth
 
-    /// - Parameters:
-    ///   - sessionWidth: the width the conversation and the rail share (the task's area less an open
-    ///     side panel and its divider).
-    ///   - panelOpen: a side panel is open beside it.
     static func fits(sessionWidth: CGFloat, panelOpen: Bool) -> Bool {
         sessionWidth >= (panelOpen ? minimumBesidePanelWidth : minimumAloneWidth)
     }

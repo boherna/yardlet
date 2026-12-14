@@ -1,15 +1,6 @@
 import Foundation
 import YardletAgentTools
 
-/// Yardlet's own Outlook mail server: the tools it offers each signed-in Microsoft account, over
-/// Microsoft Graph's mail API (learn.microsoft.com/graph/api/resources/mail-api-overview). Names
-/// and arguments follow Yardlet's Gmail tools where the two mean the same (`get_message`,
-/// `create_draft`, `send_draft`, `send_message`), so a model uses both mailboxes alike. Each
-/// reaches a harness under the account's slug (`outlook_search_messages`).
-///
-/// Two delegated permissions, neither needing an administrator's consent: `Mail.ReadWrite` (read,
-/// draft, mark, flag, move) and `Mail.Send`. Sending and changing a message ask the person before
-/// every call through the harness's own approval (`approvalRequired`). There is no delete.
 enum OutlookMailToolCatalog {
     static let searchMessages = "search_messages"
     static let getMessage = "get_message"
@@ -53,10 +44,11 @@ enum OutlookMailToolCatalog {
                         "pageToken": Schema.string("nextPageToken from the previous page.")
                     ], readOnly: true),
         Schema.tool(getMessage, "Get message",
-                    "Reads one message: headers, body as text (or HTML), and its attachments' names and sizes.",
+                    "Reads a message and lists its attachments, or saves one attachment to a local file.",
                     properties: [
                         "messageId": Schema.string("The message's ID."),
-                        "format": Schema.enumeration("text (default) or html.", ["text", "html"])
+                        "format": Schema.enumeration("text (default) or html.", ["text", "html"]),
+                        "attachmentId": Schema.string("Save this listed attachment and return its path.")
                     ], required: ["messageId"], readOnly: true),
         Schema.tool(listFolders, "List folders",
                     "Lists the mailbox's top folders with their IDs and unread and total counts.",

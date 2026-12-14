@@ -1,8 +1,5 @@
 import SwiftUI
 
-/// Adds a Google account whose agent tools are connected to the mailbox with a Google app password,
-/// over Gmail's IMAP and SMTP servers whatever the address's domain, so a Workspace address connects
-/// as a gmail.com one does (`ConnectorCenter.addMailAccount`; docs/MAILBOX.md, "Mail accounts over IMAP").
 struct GoogleMailboxAppPasswordSheet: View {
     let center: ConnectorCenter
     let address: String
@@ -13,7 +10,6 @@ struct GoogleMailboxAppPasswordSheet: View {
     @FocusState private var isPasswordFocused: Bool
 
     static let preset = MailServerPreset.preset(id: "gmail")!
-    static let appPasswordsURL = URL(string: "https://myaccount.google.com/apppasswords")!
 
     private var normalizedPassword: String { Self.preset.normalizedPassword(password) }
 
@@ -24,7 +20,6 @@ struct GoogleMailboxAppPasswordSheet: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            Link(L10n.string("Open Google App Passwords"), destination: Self.appPasswordsURL)
             VStack(alignment: .leading, spacing: 8) {
                 row(L10n.string("Email address")) {
                     Text(address)
@@ -33,10 +28,8 @@ struct GoogleMailboxAppPasswordSheet: View {
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                row(L10n.string("App password")) {
+                MailAppPasswordField(url: Self.preset.appPasswordURL(for: address)) {
                     SecureField("", text: $password, prompt: Text(verbatim: "xxxx xxxx xxxx xxxx"))
-                        .textFieldStyle(.roundedBorder)
-                        .accessibilityLabel(L10n.string("App password"))
                         .focused($isPasswordFocused)
                         .onMacShortcutSubmit(.confirmDialog, perform: connect)
                 }
@@ -87,7 +80,6 @@ struct GoogleMailboxAppPasswordSheet: View {
         }
     }
 
-    /// Adds the address to the mailbox over Gmail's servers, its app password without the spaces Google shows it with.
     @discardableResult
     static func add(_ address: String, password: String, to center: ConnectorCenter) async throws -> ConnectorRecord {
         try await center.addMailAccount(address: address, password: preset.normalizedPassword(password),

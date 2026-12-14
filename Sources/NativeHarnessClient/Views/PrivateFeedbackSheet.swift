@@ -1,8 +1,5 @@
 import SwiftUI
 
-/// Send Feedback: one field for the note, an optional email for a reply, and what is sent with it, listed
-/// before the person sends (`PrivateFeedbackContext`). Send is off while a note is going; a failed send
-/// keeps the note and offers Send Again; closing with an unsent note asks first.
 struct PrivateFeedbackSheet: View {
     static let width: CGFloat = 460
 
@@ -55,21 +52,21 @@ struct PrivateFeedbackSheet: View {
             .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
             .overlay { RoundedRectangle(cornerRadius: 6).stroke(ParityTheme.separator) }
             if form.isTooLong {
-                Text(L10n.format("Keep the note under %@ characters.",
-                                 PrivateFeedbackSubmission.maximumMessageLength.formatted()))
+                Text(L10n.format("Use %@ characters or fewer for your note.",
+                                 form.messageLimit.formatted()))
                     .font(.caption)
                     .foregroundStyle(.red)
             }
 
-            Toggle(L10n.string("Add an email for a reply"), isOn: $form.addsEmail)
-                .toggleStyle(.checkbox)
-                .disabled(form.state == .sending)
-            if form.addsEmail {
-                TextField(L10n.string("Email"), text: $form.email)
+            VStack(alignment: .leading, spacing: 4) {
+                TextField(L10n.string("Email for a reply (optional)"), text: $form.email)
                     .textFieldStyle(.roundedBorder)
                     .textContentType(.emailAddress)
                     .disabled(form.state == .sending)
                     .onMacShortcutSubmit(.confirmDialog, perform: send)
+                Text(L10n.string("Leave blank to send anonymously without a reply."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 if !form.emailIsValid {
                     Text(L10n.string("Enter an email address, or leave it empty."))
                         .font(.caption)
@@ -77,11 +74,25 @@ struct PrivateFeedbackSheet: View {
                 }
             }
 
+            if let summary = form.context.errorSummary {
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle(L10n.string("Include error summary"), isOn: $form.includesErrorSummary)
+                        .toggleStyle(.checkbox)
+                        .disabled(form.state == .sending)
+                    if form.includesErrorSummary {
+                        Text(verbatim: summary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
             included
         }
     }
 
-    /// What goes with the note, and what does not.
     private var included: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(L10n.string("Sent privately to the Yardlet team, with:"))
@@ -130,7 +141,6 @@ struct PrivateFeedbackSheet: View {
             } else {
                 Button(L10n.string("Cancel"), action: requestClose)
                     .disabled(form.state == .sending)
-                // Return is a new line in the note; Command-Return sends it.
                 Button(isRetry ? L10n.string("Send Again") : L10n.string("Send"), action: send)
                     .modalConfirm(.commandReturn)
                     .parityProminentButton()
@@ -140,7 +150,6 @@ struct PrivateFeedbackSheet: View {
         .parityPointer()
     }
 
-    /// Closing with an unsent note asks first; a sent note closes.
     private func requestClose() {
         if form.state == .sent || form.mayClose() { close() }
     }
@@ -155,18 +164,17 @@ struct PrivateFeedbackSheet: View {
     }
 }
 
-/// "Send problem report" under an error line, for a report naming that error's kind; nothing where
-/// Send Feedback cannot open.
 struct SendProblemReportLink: View {
     let surface: PrivateFeedbackContext.Surface
     var harness: HarnessKind? = nil
     let failure: PrivateFeedbackContext.Failure
+    let message: String
     @Environment(\.yardletSendFeedback) private var sendFeedback
 
     var body: some View {
         if let sendFeedback {
             Button(L10n.string("Send problem report")) {
-                sendFeedback(.problem(surface: surface, harness: harness, failure: failure))
+                sendFeedback(.problem(surface: surface, harness: harness, failure: failure, message: message))
             }
             .buttonStyle(.link)
             .font(.caption)

@@ -2,25 +2,18 @@ import PhotosUI
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
+import YardletMobileCore
 import YardletRemote
 
-/// The message box under a conversation: a message with photos (from the library or the camera) or files to the
-/// task, sent into a running turn or queued after it (§15.14, §15.15, §15.20), Stop while it runs, the queue's own
-/// actions, and the task's model and permission mode, slash commands and Edit Message (§15.23). What is typed stays as
-/// the task's draft until it is sent.
 struct ComposerView: View {
     let session: HostSession
     let taskID: String
     let conversation: ConversationState
-    /// A turn's message being edited: its words are in the field, and sending them goes as the turn's edit (§15.23).
     @Binding var editing: MessageEdit?
     let openSettings: () -> Void
-    /// Opens a task a command started: a new chat, a fork.
     let openTask: (String) -> Void
     @State private var draft = ""
-    /// What the field held before an edit began, which comes back once it ends, as on the Mac.
     @State private var draftBeforeEdit: String?
-    /// The slash commands the Mac lists for the task (§15.23); nil until read.
     @State private var commands: [RemoteComposerCommand]?
     @FocusState private var isFieldFocused: Bool
     @State private var images: [PickedImage] = []
@@ -31,26 +24,27 @@ struct ComposerView: View {
     @State private var isPickingPhotos = false
     @State private var isTakingPhoto = false
     @State private var isPickingFiles = false
-    /// A queued message whose words are being changed (§15.33 `edit`), and its new words.
     @State private var editingQueued: RemoteItem?
     @State private var queuedText = ""
 
     private var task: RemoteTask? { session.task(taskID) }
     private var isRunning: Bool { task?.running == true }
+    private var queues: Bool {
+        PhoneModel.shared.queues(for: session) && task != nil && !conversation.isGone
+    }
+    private var wordsOnly: Bool { images.isEmpty && files.isEmpty }
     private var canSend: Bool {
         if editing != nil { return session.isConnected && !isSending && !trimmedDraft.isEmpty }
+        if queues && wordsOnly && !trimmedDraft.isEmpty && !isSending { return true }
         return session.isConnected && !isSending && !files.contains { $0.state == .uploading }
             && (!trimmedDraft.isEmpty || !images.isEmpty || !files.isEmpty)
     }
     private var trimmedDraft: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
-    /// The Mac takes slash commands from the phone now (§15.23).
     private var controlsUp: Bool { session.taskControls && session.isConnected }
-    /// The commands a typed `/` names, while it is one word; none while a message is edited.
     private var slashMatches: [RemoteComposerCommand] {
         guard editing == nil, controlsUp, let query = SlashCommands.query(draft), let commands else { return [] }
         return SlashCommands.matching(commands, query: query)
     }
-    /// "+" lists the slash commands too, where the Mac lists any.
     private var offersCommands: Bool { controlsUp && commands?.isEmpty == false }
     private var acceptsImages: Bool { task?.acceptsImages == true }
     private var acceptsFiles: Bool { task?.acceptsFiles == true }
@@ -62,7 +56,6 @@ struct ComposerView: View {
             if session.taskControls, let settings = session.taskSettings[taskID], !settings.isEmpty {
                 settingsRow(settings)
             }
-            // An edit carries only words; the message's pictures stay with it on the Mac, and the draft's wait (§15.23).
             if editing == nil && (!images.isEmpty || !files.isEmpty) { attachmentRow }
             if editing != nil {
                 EditingBar { editing = nil }
@@ -99,7 +92,6 @@ struct ComposerView: View {
         }
         .onAppear { draft = UserDefaults.standard.string(forKey: draftKey) ?? "" }
         .onChange(of: draft) { _, text in
-            // The words being edited are the turn's, not the draft, which stays as it was.
             guard editing == nil else { return }
             if text.isEmpty { UserDefaults.standard.removeObject(forKey: draftKey) } else {
                 UserDefaults.standard.set(text, forKey: draftKey)
@@ -115,8 +107,6 @@ struct ComposerView: View {
                 draft = before
             }
         }
-        // §15.23: the slash commands, read when the conversation opens or connects (they decide whether "+" lists
-        // them) and each time a typed `/` opens the list, as the Mac's list reads what it shows.
         .task(id: controlsUp) {
             if controlsUp { commands = await session.composerCommands(taskID) ?? commands }
         }
@@ -146,7 +136,6 @@ struct ComposerView: View {
         }
     }
 
-    /// Photos, the camera and files, as the task's harness takes them.
     private var attachMenu: some View {
         Menu {
             if acceptsImages {
@@ -230,7 +219,6 @@ struct ComposerView: View {
         }
     }
 
-    /// Into the running turn now, or after it ends: the Mac's own setting first (§15.15).
     private var followUpMenu: some View {
         let mode = followUp ?? session.followUp ?? .queue
         return Menu {
@@ -249,8 +237,6 @@ struct ComposerView: View {
         .padding(.bottom, 9)
     }
 
-    /// The messages queued behind the running turn, with the actions the Mac offers for each (§15.15, §15.33), and the
-    /// Mac's line when the person paused the queue by stopping a turn.
     private var queue: some View {
         VStack(alignment: .leading, spacing: 6) {
             if session.composerStates[taskID]?.queuePaused == true {
@@ -301,8 +287,6 @@ struct ComposerView: View {
         }
     }
 
-    /// The Mac's queue chip in its order: Retry (a message that failed to send) or Send Now, Stop and Send, Edit
-    /// Message, Move Up, Move Down, Remove. Retry, the moves and editing go through `composerAction` (§15.33).
     @ViewBuilder
     private func queueActions(_ item: RemoteItem) -> some View {
         let options = Set(item.options ?? [])
@@ -359,7 +343,6 @@ struct ComposerView: View {
 
     private func settingsRow(_ settings: [RemoteSetting]) -> some View {
         HStack(spacing: 10) {
-            // Codex's Plan indicator, while Plan mode is on: tapping it turns Plan mode off, as on the Mac (§15.23).
             if let plan = settings.first(where: { $0.role == "plan" }) {
                 Button {
                     run("plan-mode")
@@ -454,14 +437,18 @@ struct ComposerView: View {
         }
     }
 
-    /// Sends the message; a draft whose first word names one of the Mac's slash commands runs it as the Mac's composer
-    /// does once sent, and an edit goes as the turn's Edit Message (§15.23).
     private func send() {
         let text = trimmedDraft
         if let editing { return sendEdit(editing, text: text) }
         let mode = isRunning ? (followUp ?? session.followUp) : nil
         let attached = images.map { RemoteImage(type: "image/jpeg", data: $0.jpeg) }
         let uploads = files.compactMap { $0.state == .ready ? $0.uploadID : nil }
+        let queuesWords = queues && wordsOnly
+        if queuesWords && !(controlsUp && text.hasPrefix("/")) {
+            draft = ""
+            Task { await queue(text, followUp: mode) }
+            return
+        }
         isSending = true
         Task {
             if controlsUp, attached.isEmpty, uploads.isEmpty, text.hasPrefix("/") {
@@ -471,6 +458,12 @@ struct ComposerView: View {
                     if run.ok, trimmedDraft == text { draft = "" }
                     if let started = run.started { openTask(started) }
                     isSending = false
+                    return
+                }
+                if queuesWords {
+                    if trimmedDraft == text { draft = "" }
+                    isSending = false
+                    await queue(text, followUp: mode)
                     return
                 }
             }
@@ -485,7 +478,17 @@ struct ComposerView: View {
         }
     }
 
-    /// Edit Message and Send: the turn is replaced by the edited message. A refusal keeps the edit, so no words are lost.
+    private func queue(_ text: String, followUp: RemoteFollowUpMode?) async {
+        let submission = await PhoneModel.shared.submitMessage(macID: session.id, taskID: taskID, text: text,
+                                                               followUp: followUp)
+        guard case let .refused(error) = submission.outcome else { return }
+        if trimmedDraft.isEmpty, editing == nil {
+            if let id = submission.id { PhoneModel.shared.outbox.cancel(id) }
+            draft = text
+            session.commandError = HostSession.message(for: error, host: session.name)
+        }
+    }
+
     private func sendEdit(_ edit: MessageEdit, text: String) {
         guard !text.isEmpty else { return }
         isSending = true
@@ -495,8 +498,6 @@ struct ComposerView: View {
         }
     }
 
-    /// As the Mac's list: a command that runs at once (the Codex app's) takes a typed `/name` out of the draft and runs;
-    /// any other is typed into the draft as `/name `, and runs when sent.
     private func choose(_ command: RemoteComposerCommand) {
         let typing = SlashCommands.query(draft) != nil
         guard command.runs == true else {
@@ -518,7 +519,6 @@ struct ComposerView: View {
         }
     }
 
-    /// Chosen files go up as soon as they are chosen (§15.20), as many as a message names; the message then names them.
     private func attach(_ urls: [URL]) {
         for url in urls.prefix(RemoteProtocol.maxFiles - files.count) {
             let type = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
@@ -533,8 +533,6 @@ struct ComposerView: View {
         uploadNext()
     }
 
-    /// Sends the next file waiting, one at a time: the Mac holds only a few unfinished uploads from a phone and makes
-    /// room for another by dropping the one that went longest without a part, which could be one still going up.
     private func uploadNext() {
         guard !files.contains(where: { $0.upload != nil }),
               let index = files.firstIndex(where: { $0.state == .uploading }) else { return }
@@ -549,7 +547,6 @@ struct ComposerView: View {
         }
     }
 
-    /// Takes a file off the message, stopping its upload between parts.
     private func remove(_ id: UUID) {
         files.first { $0.id == id }?.upload?.cancel()
         files.removeAll { $0.id == id }
@@ -557,7 +554,6 @@ struct ComposerView: View {
     }
 }
 
-/// A file chosen for the next message, sent up in parts before it (§15.20).
 struct AttachedFile: Identifiable {
     enum State { case uploading, ready, failed }
 
@@ -567,11 +563,9 @@ struct AttachedFile: Identifiable {
     let mediaType: String
     var uploadID: String?
     var state = State.uploading
-    /// The upload under way, cancelled when the file is taken off the message; nil while the file waits its turn.
     var upload: Task<Void, Never>?
 }
 
-/// The camera, for a photo to send.
 struct CameraPicker: UIViewControllerRepresentable {
     let onImage: (UIImage) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -606,9 +600,6 @@ struct CameraPicker: UIViewControllerRepresentable {
     }
 }
 
-/// A photo to send: a JPEG within the Mac's size limit (§15.14), and a small preview. Decoding, scaling and
-/// compressing a photo takes a while, so it is made off the main actor; a photo from the camera comes as the image the
-/// camera took, not encoded and read again.
 struct PickedImage: Identifiable, Sendable {
     let id = UUID()
     let jpeg: Data

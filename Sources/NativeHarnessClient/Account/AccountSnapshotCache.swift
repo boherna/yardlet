@@ -1,17 +1,9 @@
 import Foundation
 
-/// The last successful account reading per connection, kept so the accounts list can show it the
-/// moment it opens while a new check runs. An entry holds only what the list displays: whether the
-/// login was signed in, the account name the runtime reported, its organization (which separates
-/// two accounts that share an address), the plan line, the limit rows, how many resets of them it
-/// holds and when they expire, and when they were read. No credential, token, config path, reset ID
-/// or CLI output is stored. The file is encoded and written on `StateFileWriter`'s queue: a Claude
-/// session's limit report changes a reading many times an hour.
 struct AccountSnapshotCache {
     struct Entry: Codable, Equatable, Sendable {
         let harness: HarnessKind
         let providerID: String?
-        /// `signedIn` or `signedOut`: the answers a completed check gives about the login.
         let state: AccountAuthState
         let accountLabel: String?
         let accountOrganization: String?
@@ -20,44 +12,53 @@ struct AccountSnapshotCache {
         let checkedAt: Date
         let usage: [AccountUsageMetric]
         let usageResets: AccountUsageResets?
-        /// After a sign-out, the address the login last reported signed in, so a saved account still
-        /// reads as its account while it waits for its sign-in again.
         var lastAccountLabel: String?
+        var lastAccountOrganization: String?
 
-        /// A check that completed is remembered; one that needs attention, found no runtime or
-        /// could not finish has nothing to remember.
+        var lastAccount: RememberedAccount? {
+            get { RememberedAccount(label: lastAccountLabel, organization: lastAccountOrganization) }
+            set {
+                lastAccountLabel = newValue?.label
+                lastAccountOrganization = newValue?.organization
+            }
+        }
+
+        var knownAccount: RememberedAccount? {
+            state == .signedIn || state == .paymentRequired ? RememberedAccount(label: accountLabel, organization: accountOrganization) : lastAccount
+        }
+
         init?(_ snapshot: HarnessAccountSnapshot) {
-            guard snapshot.state == .signedIn || snapshot.state == .signedOut else { return nil }
+            guard [.signedIn, .signedOut, .actionRequired, .paymentRequired].contains(snapshot.state) else { return nil }
             harness = snapshot.harness
             providerID = snapshot.providerID
             state = snapshot.state
-            accountLabel = snapshot.state == .signedIn ? snapshot.accountLabel : nil
-            accountOrganization = snapshot.state == .signedIn ? snapshot.accountOrganization : nil
-            accountPlan = snapshot.state == .signedIn ? snapshot.accountPlan : nil
-            loginExpiresAt = snapshot.state == .signedIn ? snapshot.loginExpiresAt : nil
+            let hasLogin = state == .signedIn || state == .paymentRequired
+            accountLabel = hasLogin ? snapshot.accountLabel : nil
+            accountOrganization = hasLogin ? snapshot.accountOrganization : nil
+            accountPlan = hasLogin ? snapshot.accountPlan : nil
+            loginExpiresAt = hasLogin ? snapshot.loginExpiresAt : nil
             lastAccountLabel = nil
+            lastAccountOrganization = nil
             checkedAt = snapshot.checkedAt
-            usage = snapshot.state == .signedIn ? snapshot.usage.filter { $0.evidence != .localSession } : []
-            // A use reads the account again first, so the reset it takes needs no remembered ID.
-            usageResets = snapshot.state == .signedIn ? snapshot.usageResets.map { resets in
+            usage = hasLogin ? snapshot.usage.filter { $0.evidence != .localSession } : []
+            usageResets = hasLogin ? snapshot.usageResets.map { resets in
                 AccountUsageResets(availableCount: resets.availableCount,
                     resets: resets.resets.map { AccountUsageResets.Reset(title: $0.title, expiresAt: $0.expiresAt) },
                     purchaseURL: resets.purchaseURL, restores: resets.restores)
             } : nil
         }
 
-        /// The remembered reading as a snapshot to display. It offers no sign-in or sign-out
-        /// action: those follow the next check, not a remembered one.
         func snapshot(id: String) -> HarnessAccountSnapshot {
             HarnessAccountSnapshot(
                 id: id, harness: harness, providerID: providerID, state: state,
                 accountLabel: accountLabel, accountOrganization: accountOrganization,
                 accountPlan: accountPlan, loginExpiresAt: loginExpiresAt,
                 detail: state == .signedIn ? ProviderSignIn.signedInDetail(harness)
-                    : ProviderSignIn.neededHere(harness),
+                    : state == .paymentRequired ? state.displayName : ProviderSignIn.neededHere(harness),
                 credentialOwner: HarnessCatalog.descriptor(for: harness)
                     .map { L10n.format("%@ credential store", $0.displayName) } ?? "",
-                checkedAt: checkedAt, usage: usage, usageResets: usageResets, canLogin: false, canLogout: false
+                checkedAt: checkedAt, usage: usage, usageResets: usageResets, canLogin: false, canLogout: false,
+                lastAccount: lastAccount
             )
         }
     }
@@ -67,13 +68,11 @@ struct AccountSnapshotCache {
         var entries: [String: Entry]
     }
 
-    /// The key a default (native) login is remembered under; the same as its account choice's ID.
     static func defaultKey(for harness: HarnessKind) -> String { "native:\(harness.rawValue)" }
 
     let fileURL: URL?
     private(set) var entries: [String: Entry] = [:]
 
-    /// A missing or unreadable file starts empty; the next successful check writes a new one.
     init(fileURL: URL?) {
         self.fileURL = fileURL
         guard let fileURL else { return }
@@ -87,8 +86,12 @@ struct AccountSnapshotCache {
 
     mutating func remember(_ snapshot: HarnessAccountSnapshot, key: String) {
         guard var entry = Entry(snapshot) else { return }
-        if entry.state == .signedOut, let previous = entries[key] {
-            entry.lastAccountLabel = previous.accountLabel ?? previous.lastAccountLabel
+        if entry.state != .signedIn && entry.state != .paymentRequired {
+            entry.lastAccount = snapshot.lastAccount ?? entries[key]?.knownAccount
+            if entry.state == .actionRequired, entry.lastAccount == nil {
+                forget(key)
+                return
+            }
         }
         guard entries[key] != entry else { return }
         entries[key] = entry
@@ -100,8 +103,6 @@ struct AccountSnapshotCache {
         write()
     }
 
-    /// Drops entries for saved connections that no longer exist and default logins of removed
-    /// harnesses.
     mutating func retain(keys: Set<String>) {
         let retired = Set(HarnessCatalog.retired.map(Self.defaultKey(for:)))
         let stale = entries.keys.filter { retired.contains($0) || (!keys.contains($0) && !$0.hasPrefix("native:")) }
@@ -110,7 +111,6 @@ struct AccountSnapshotCache {
         write()
     }
 
-    /// A reading that cannot be remembered is still shown; the next launch checks again.
     private func write() {
         guard let fileURL else { return }
         let file = File(entries: entries)
@@ -123,27 +123,19 @@ struct AccountSnapshotCache {
     }
 }
 
-/// How current the reading an account row shows is.
 enum AccountReadingStatus: String, Equatable, Sendable {
-    /// Read by a check in this run.
     case current
-    /// Remembered from an earlier run and not yet checked again.
     case remembered
-    /// The latest check could not complete; the row keeps the last reading it had.
     case checkFailed
 }
 
-/// How current an account block's reading is, from the connections listed under it.
 struct AccountFreshness: Equatable, Sendable {
     let checkedAt: Date?
     let status: AccountReadingStatus?
     let isChecking: Bool
 }
 
-/// The short "checked N minutes ago" line under an account.
 enum AccountFreshnessProjection {
-    /// The newest reading under the account. It reads as not checked only when no connection
-    /// under it has a current reading; a block still waiting for its first answer has no time.
     static func freshness(
         of choices: [AccountChoice],
         status: (AccountChoice) -> AccountReadingStatus?,
@@ -166,7 +158,6 @@ enum AccountFreshnessProjection {
     }
 
     static func text(checkedAt: Date?, status: AccountReadingStatus?, isChecking: Bool, now: Date = Date()) -> String? {
-        // Without a reading the usage column already says the account is being checked.
         guard let checkedAt else { return nil }
         let age = now.timeIntervalSince(checkedAt)
         let relative = age < 60 ? nil : RelativeTime.ago(checkedAt, relativeTo: now)

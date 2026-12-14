@@ -1,36 +1,20 @@
 import Foundation
 
-/// How a schedule's run starts. A new-task run is the new-task screen's start
-/// (`createTask`) with the schedule's prompt and choices — harness, account, model and effort,
-/// permission mode, folder, project, local or new worktree — so its status dots, notifications,
-/// the phone remote and resuming after a restart are those of any task. A continuing run is the
-/// task's next message, the way auto-fix's message goes (`deliverAutoFix`). Nothing here wakes a
-/// task that is busy: the center defers a one-off continuation for up to 24 hours,
-/// and skips other busy slots. A run whose account is nearly spent goes to
-/// the one automatic assignment picks instead (`accountReplacing`): a new task starts there, and a
-/// continued task first moves there as Continue with another account moves it, unless tasks move
-/// to an account with room on their own and its cache still lives (`AccountRouting.move`), or it
-/// could not move now as any account move (`moveToAccountWithRoom`).
 extension AppModel {
-    /// Gives the center its start and busy checks, and has Token usage follow its runs' turns. The loop itself
-    /// starts with the app.
     func wireScheduledTasks() {
         scheduledTasks.start = { [weak self] schedule, trigger, slot in
-            guard let self else { return .failed(L10n.string("Yardlet is closing.")) }
+            guard let self else { return .cancelled }
             return await self.startScheduledRun(schedule, trigger: trigger, slot: slot)
         }
         scheduledTasks.busyReason = { [weak self] schedule in self?.scheduledRunBusyReason(schedule) }
         scheduledTasks.turnsChanged = { [weak self] in self?.tokenUsage.scheduledTurnsChanged() }
     }
 
-    /// Starts running schedules, after the index is restored.
     func startScheduledTasks() {
         guard !usesVisualFixture else { return }
         scheduledTasks.startLoop()
     }
 
-    /// Why the schedule may not run now: the task its previous run started is still working or
-    /// waiting on the person, or the task it continues is busy.
     func scheduledRunBusyReason(_ schedule: ScheduledTask) -> ScheduledTaskRun.SkipReason? {
         switch schedule.destination.mode {
         case .continueTask:
@@ -47,6 +31,7 @@ extension AppModel {
 
     func startScheduledRun(_ schedule: ScheduledTask, trigger: ScheduledTaskRun.Trigger,
                            slot: Date?) async -> ScheduleStartResult {
+        guard !Task.isCancelled else { return .cancelled }
         let result: ScheduleStartResult
         switch schedule.destination.mode {
         case .continueTask:
@@ -55,8 +40,11 @@ extension AppModel {
             }
             let previousError = errorBySessionID[id]
             let account = await moveToAccountWithRoom(target)
+            guard !Task.isCancelled else { return .cancelled }
+            if let limit = planLimit(for: target) { return .failed(limit.message) }
             let text = schedule.runText(sender: scheduleSenderName(schedule),
                                         relation: TaskMessage.relation(of: schedule.agentTaskID?.uuidString ?? "", to: target))
+            scheduledTasks.claimStartingSlot(of: schedule.id)
             guard await deliverAutoFix(text, to: id) else {
                 let error = errorBySessionID[id]
                 return .failed(error != previousError ? error ?? "" : L10n.string("The message could not be sent."))
@@ -76,10 +64,10 @@ extension AppModel {
             }
             if let account { submission.connection = account.connection }
             let previousError = bootstrapError
+            guard !Task.isCancelled else { return .cancelled }
+            scheduledTasks.claimStartingSlot(of: schedule.id)
             do {
                 guard let created = try await createTask(submission) else {
-                    // A task that came to exist but whose harness did not start: the run names it and says
-                    // why, in the words its conversation shows.
                     let taskID = submission.taskID
                     if store.sessions.contains(where: { $0.id == taskID }) {
                         return .failed(errorBySessionID[taskID] ?? L10n.string("The task could not start."),
@@ -94,8 +82,6 @@ extension AppModel {
                 return .failed(error.localizedDescription)
             }
         }
-        // The run's turn is the run's once its message went and the task works on it, said before anything below is
-        // awaited. A message held until a limit resets or an account moves, or a turn already over, starts none.
         if case let .started(taskID, _) = result, let task = store.sessions.first(where: { $0.id == taskID }),
            Self.isWorking(task) {
             scheduledTasks.runTurnStarted(for: schedule.id, in: taskID)
@@ -110,7 +96,6 @@ extension AppModel {
         let message: String
     }
 
-    /// The new-task start a schedule's run makes, with the schedule's own choices, or why it cannot.
     func scheduledSubmission(for schedule: ScheduledTask, at date: Date) -> Result<NewTaskDraft.Submission, ScheduleStartFailure> {
         let destination = schedule.destination
         let harness = destination.harness
@@ -150,24 +135,14 @@ extension AppModel {
             selectsTask: false, parentTaskID: parent))
     }
 
-    /// Moves an idle task whose account is nearly spent to the account `accountReplacing` picks among the
-    /// ones it may go on under (`TaskAccountSwitch`, as Continue with another account offers) that
-    /// automatic assignment may use and that are signed in, and says why when it moved. With none, or
-    /// when the move is refused, the task stays where it was and its message goes there, as before.
-    /// Moving closes the task's CLI, so it moves only as any move Yardlet makes on its own moves a task
-    /// at once (`canMoveAutomatically`, `settlesForAccountMove`, `AccountChange.automatic`): one with
-    /// background work, hosted runs or a message on its way stays and gets the message there, and one
-    /// already waiting to move gets it after that move. While tasks move to an account with room
-    /// on their own, one whose cache still lives stays too: moving it would write its conversation
-    /// again on the other account, and a limit that stops it moves it then.
     private func moveToAccountWithRoom(_ task: SessionRecord) async -> AccountAssignment? {
-        if movesTasksToAccountsWithRoom,
+        if movesTasksToAccountsWithRoom, planLimit(for: task) == nil,
            Date() < task.updatedAt.addingTimeInterval(AccountRouting.promptCacheLifetime) { return nil }
         let account = await accountReplacing(
             task.connection, harness: task.harness, model: Self.modelOption(task.providerOptions, harness: task.harness)) {
             automaticMoveTargets(for: task)
         }
-        guard let account, let connection = account.connection,
+        guard !Task.isCancelled, let account, let connection = account.connection,
               let current = store.sessions.first(where: { $0.id == task.id }),
               canMoveAutomatically(current), settlesForAccountMove(current) else { return nil }
         do { try await changeAccount(of: current, to: connection, .automatic) } catch { return nil }
@@ -176,13 +151,10 @@ extension AppModel {
         return account.assignment
     }
 
-    /// The name an agent's schedule sends its runs under: its task's title, while the task is here.
     private func scheduleSenderName(_ schedule: ScheduledTask) -> String? {
         schedule.agentTaskID.flatMap { id in store.sessions.first { $0.id == id }?.title }
     }
 
-    /// The Claude app's notice for a run that comes late: "Scheduled task “{name}” missed at
-    /// {time}. Running now." It leads to the run's task.
     private func announceMissedRun(of schedule: ScheduledTask, slot: Date, taskID: UUID) async {
         guard (await systemNotificationCenter.authorization()).isDeliverable else { return }
         await systemNotificationCenter.post(SystemNotification(

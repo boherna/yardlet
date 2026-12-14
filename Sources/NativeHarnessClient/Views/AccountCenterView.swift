@@ -4,34 +4,28 @@ import SwiftUI
 
 enum ConnectionCenterTab { case accounts, harnesses }
 
-/// A default login's sign-out waiting for the person to confirm it.
 private struct PendingSignOut {
     let descriptor: HarnessDescriptor
-    /// Whether the harness's sign-in opens once the sign-out has finished.
     var signsInAfter = false
 }
 
 extension AccountCenterModel {
-    /// New tasks start on the account the console just signed in to.
-    func useFinishedSignIn() {
+    func useFinishedSignIn(runtimeSelections: RuntimeSelectionStore) async {
         guard loginController.phase == .completed, loginController.operation == .connect,
               let activeHarness else { return }
-        connections.selection[activeHarness] = activeConnection.flatMap { active in
+        let finished = activeConnection
+        await connections.inspectRegistrations(for: activeHarness, runtimeSelections: runtimeSelections)
+        guard self.activeHarness == activeHarness, activeConnection == finished else { return }
+        connections.selection[activeHarness] = connections.startConnection(finished.flatMap { active in
             connections.connections.first { $0.id == active.id }
-        }?.id
+        })?.id
     }
 }
 
-/// Starts an accounts presentation's checks once and follows Codex's account notifications while
-/// it is open. The owner applies it, so the checks keep running while the user moves between
-/// Settings sections, and the notifications stop when the window closes. The readings belong to
-/// the accounts store; a check another list already started is joined, and a reading confirmed
-/// within the last minute is kept.
 struct ConnectionCenterLifecycle: ViewModifier {
     let model: AccountCenterModel
     let connections: ProviderConnectionStore
     let runtimeSelections: RuntimeSelectionStore
-    /// False until the presentation first shows an accounts or harnesses page.
     let isActive: Bool
     let initialHarness: HarnessKind?
     var fixtureSnapshots: [HarnessAccountSnapshot]? = nil
@@ -50,14 +44,9 @@ struct ConnectionCenterLifecycle: ViewModifier {
                     await connections.check(defaultsOf: nil, savedOf: initialHarness.map { [$0] },
                         runtimeSelections: runtimeSelections)
                 } else {
-                    // Folders with a login that are not saved accounts, read from their names only.
                     await connections.findUnsavedAccountHomes()
-                    // Every default login (the Harnesses page shows each) and the saved accounts
-                    // the list opens on, side by side; every row keeps its last reading until its
-                    // own answer arrives.
                     await connections.check(defaultsOf: nil, savedOf: initialHarness.map { [$0] },
                         runtimeSelections: runtimeSelections)
-                    // Closed meanwhile: nothing is left to follow.
                     guard !Task.isCancelled else { return }
                     followsLiveUpdates = true
                     await connections.startLiveUpdates(runtimeSelections: runtimeSelections)
@@ -75,8 +64,6 @@ struct ConnectionCenterLifecycle: ViewModifier {
     }
 }
 
-/// The accounts sheet a new task opens to add or connect an account; it returns to the task when
-/// done. Account and harness management otherwise lives in Settings.
 struct HarnessCenterView: View {
     @Environment(\.dismiss) private var dismiss
     let runtimeSelections: RuntimeSelectionStore
@@ -86,6 +73,7 @@ struct HarnessCenterView: View {
     let fixtureSnapshots: [HarnessAccountSnapshot]?
     let fixtureLogin: (HarnessKind, AccountInteractiveCommand)?
     let localSessionUsage: LocalSessionUsageOverview?
+    let harnessUsage: AccountHarnessScope.Usage?
     @State private var model: AccountCenterModel
     @State private var connections: ProviderConnectionStore
     @State private var tab: ConnectionCenterTab
@@ -103,9 +91,11 @@ struct HarnessCenterView: View {
         fixtureLoginHarness: HarnessKind? = nil,
         fixtureLoginCommand: AccountInteractiveCommand? = nil,
         localSessionUsage: LocalSessionUsageOverview? = nil,
+        harnessUsage: AccountHarnessScope.Usage? = nil,
         codexEnvironmentManager: CodexEnvironmentManager? = nil
     ) {
         self.runtimeSelections = runtimeSelections
+        self.harnessUsage = harnessUsage
         self.initialHarness = initialHarness
         self.initialChoice = initialChoice
         self.returnsSetupToTask = addsAccount || initialChoice != nil
@@ -131,9 +121,10 @@ struct HarnessCenterView: View {
                     .font(.parity(.body, weight: .semibold, scale: 1))
                 Spacer()
                 Button(L10n.string("Done")) {
-                    // A sign-in this sheet was opened for is used however the sheet closes.
-                    if returnsSetupToTask { model.useFinishedSignIn() }
-                    dismiss()
+                    Task {
+                        if returnsSetupToTask { await model.useFinishedSignIn(runtimeSelections: runtimeSelections) }
+                        dismiss()
+                    }
                 }
                     .keyboardShortcut(MacShortcut.dismiss.binding)
                     .disabled(model.loginController.isRunning)
@@ -156,7 +147,7 @@ struct HarnessCenterView: View {
             }
             ConnectionCenterContent(
                 tab: tab, model: model, runtimeSelections: runtimeSelections, connections: connections,
-                initialHarness: initialHarness, initialChoice: initialChoice,
+                harnessUsage: harnessUsage, initialHarness: initialHarness, initialChoice: initialChoice,
                 returnsSetupToTask: returnsSetupToTask, addingAccount: $addingAccount,
                 setupExpanded: $setupExpanded, isFixture: fixtureSnapshots != nil,
                 localSessionUsage: localSessionUsage, onFinish: { dismiss() }
@@ -167,16 +158,12 @@ struct HarnessCenterView: View {
         .background(ParityTheme.canvas)
         .modifier(ConnectionCenterLifecycle(
             model: model, connections: connections, runtimeSelections: runtimeSelections,
-            // Connecting a chosen account goes straight to its sign-in; the checks follow it.
             isActive: initialChoice == nil,
             initialHarness: initialHarness, fixtureSnapshots: fixtureSnapshots, fixtureLogin: fixtureLogin
         ))
     }
 }
 
-/// The Accounts and Harnesses pages: the account list with its add and sign-in steps, and the
-/// harness list with each harness's runtime and connection. Settings shows each as a section;
-/// the task account sheet shows them with a switch between the two.
 struct ConnectionCenterContent: View {
     let tab: ConnectionCenterTab
     @Bindable var model: AccountCenterModel
@@ -189,11 +176,8 @@ struct ConnectionCenterContent: View {
     @Binding var setupExpanded: Bool
     let isFixture: Bool
     let localSessionUsage: LocalSessionUsageOverview?
-    /// Called when an add or sign-in step that a task opened is over.
     let onFinish: () -> Void
-    /// The tasks on a saved account, archived ones included; removing accounts is offered only with it.
     var tasksUsingAccount: ((ProviderConnection) -> AccountTaskCount)? = nil
-    /// Moves an account's tasks to another folder of the same account, then removes it.
     var moveTasks: ((ProviderConnection, ProviderConnection) -> Void)? = nil
     var allowsAccountManagement: Bool
     var canChooseAccounts: Bool
@@ -214,6 +198,7 @@ struct ConnectionCenterContent: View {
     @State private var piProviderID = ""
     @State private var accountFilter: HarnessKind?
     @State private var connectChoice: AccountChoice?
+    @State private var installRequest: HarnessInstallSheet.Request?
 
     init(
         tab: ConnectionCenterTab,
@@ -317,6 +302,14 @@ struct ConnectionCenterContent: View {
                 onRemove: { movingRemoval = nil; remove(request.connection, .fromList) },
                 onCancel: { movingRemoval = nil })
         }
+        .sheet(item: $installRequest) { request in
+            HarnessInstallSheet(request: request,
+                onInstall: { option in
+                    installRequest = nil
+                    model.install(option, runtimeSelections: runtimeSelections)
+                },
+                onCancel: { installRequest = nil })
+        }
         .sheet(item: $shareRequest) { request in
             AccountHomeShareSheet(request: request, defaultFolder: connections.claudeDefaultHome,
                 onShare: { shareRequest = nil; finishSharing(request, links: true) },
@@ -329,7 +322,6 @@ struct ConnectionCenterContent: View {
         )) {
             Button(L10n.string("Cancel"), role: .cancel) { pendingRemoval = nil }
             if let pending = pendingRemoval {
-                // A folder tasks still run in is only taken off the list.
                 if pending.kind == .signOutAndDelete, tasksUsing(pending.connection) == 0 {
                     Button(L10n.string("Sign Out and Delete"), role: .destructive) { remove(pending.connection, .signOutAndDelete) }
                 } else {
@@ -361,7 +353,6 @@ struct ConnectionCenterContent: View {
             ? nil
             : { confirmRemoval($0, $1) }
         let onAddFound: ((DiscoveredAccountHome) -> Void)? = allowsAccountManagement ? { addFound($0) } : nil
-        // The default login signs out as the Harnesses page signs it out.
         let onSignOut: ((HarnessKind, DefaultLoginAction) -> Void)? = allowsAccountManagement ? { harness, action in
             guard let descriptor = HarnessCatalog.descriptor(for: harness) else { return }
             pendingLogout = PendingSignOut(
@@ -390,10 +381,6 @@ struct ConnectionCenterContent: View {
         )
     }
 
-    // MARK: Account folders
-
-    /// Adds a found folder as it is, unless it is a Claude folder that linking would change: then
-    /// the sheet shows what would change first, and the person chooses.
     private func addFound(_ found: DiscoveredAccountHome) {
         if let plan = connections.sharingPlan(for: found.connection), plan.hasChanges || !plan.sharesConversations {
             shareRequest = AccountHomeShareSheet.Request(connection: found.connection, found: found, plan: plan)
@@ -423,8 +410,6 @@ struct ConnectionCenterContent: View {
 
     private func tasksUsing(_ connection: ProviderConnection) -> Int { tasksUsingAccount?(connection).total ?? 0 }
 
-    /// Removing an account whose tasks could go on under another folder of the same account offers to
-    /// move them there first; any other removal is confirmed as before.
     private func confirmRemoval(_ connection: ProviderConnection, _ kind: AccountRemoval) {
         let tasks = tasksUsingAccount?(connection) ?? AccountTaskCount()
         let targets = connections.taskMoveTargets(for: connection)
@@ -442,8 +427,6 @@ struct ConnectionCenterContent: View {
         return L10n.format(pending.kind == .fromList ? "Remove %@ from the List?" : "Sign Out of %@ and Delete It?", connections.displayName(of: pending.connection))
     }
 
-    /// One or two sentences, as the Claude and Codex apps confirm a sign-out: what stays, what goes,
-    /// and what happens to the account's tasks.
     private var removalMessage: String {
         guard let pending = pendingRemoval else { return "" }
         let connection = pending.connection
@@ -469,8 +452,9 @@ struct ConnectionCenterContent: View {
         Task {
             do {
                 switch kind {
-                case .fromList: try connections.remove(connection)
+                case .fromList: try await connections.remove(connection, runtimeSelections: runtimeSelections)
                 case .signOutAndDelete:
+                    await connections.inspectRegistrations(for: connection.harness, runtimeSelections: runtimeSelections)
                     try await connections.signOutAndDelete(connection,
                         executableURL: runtimeSelections.selectedURL(for: connection.harness))
                 }
@@ -482,16 +466,25 @@ struct ConnectionCenterContent: View {
     }
 
     private var filteredHarnesses: [HarnessDescriptor] {
-        HarnessCatalog.builtIns.filter {
-            HarnessCenterListingProjection.matches($0, snapshot: connections.defaultSnapshots[$0.id], query: searchText,
-                filter: .all)
-                && (filter == .all || (filter == .connected) == (runtimeSelections.knownURL(for: $0.id) != nil))
+        let withAccounts = Set(connections.connections.map(\.harness))
+            .union(connections.defaultSnapshots.values.filter { $0.state == .signedIn }.map(\.harness))
+        let withTasks = harnessUsage?.withTasks ?? []
+        return HarnessCatalog.builtIns.filter { descriptor in
+            HarnessCenterListingProjection.isListed(descriptor,
+                installed: runtimeSelections.knownURL(for: descriptor.id) != nil,
+                hasAccounts: withAccounts.contains(descriptor.id), hasTasks: withTasks.contains(descriptor.id))
+                && HarnessCenterListingProjection.matches(descriptor, snapshot: connections.defaultSnapshots[descriptor.id],
+                    query: searchText, filter: .all)
+                && (filter == .all || (filter == .connected) == (runtimeSelections.knownURL(for: descriptor.id) != nil))
         }
     }
 
-    /// Checks a harness's accounts again after its sign-in console ran: the login may have
-    /// changed, so a check that started before is not reused. A fixture's default logins stay.
-    private func recheckAccounts(of harness: HarnessKind) async {
+    private func recheckAccounts(of harness: HarnessKind, activeConnection: ProviderConnection?, didCompleteSignIn: Bool) async {
+        if didCompleteSignIn, connections.needsSubscriptionRecheck(for: harness, connection: activeConnection) {
+            let choice = connections.choice(for: harness, connection: activeConnection)
+            await connections.check(choice, policy: .restart, rechecksSubscription: true, runtimeSelections: runtimeSelections)
+            return
+        }
         await connections.check(defaultsOf: isFixture ? [] : [harness], savedOf: [harness], policy: .restart,
             runtimeSelections: runtimeSelections)
     }
@@ -502,14 +495,10 @@ struct ConnectionCenterContent: View {
             connectChoice = choice
             addingAccount = true
         } else {
-            // A saved account's folder signs in to the account it last reported, filled in where the sign-in takes one.
-            startAccountLogin(choice.harness, choice.connection,
-                              email: choice.connection == nil ? nil : choice.snapshot?.accountLabel ?? choice.knownLabel)
+            startAccountLogin(choice.harness, choice.connection, email: choice.signInEmail)
         }
     }
 
-    /// Signs a signed-in account in again in its own folder, with the address it reported filled
-    /// in where the harness's sign-in takes one.
     private func renewAccount(_ choice: AccountChoice) {
         startAccountLogin(choice.harness, choice.connection, email: choice.snapshot?.accountLabel)
     }
@@ -551,7 +540,7 @@ struct ConnectionCenterContent: View {
                     .labelsHidden()
                     if !isFixture {
                         Button {
-                            Task { await connections.check(savedOf: [], policy: .refresh,
+                            Task { await connections.check(savedOf: [], policy: .refresh, rechecksSubscription: true,
                                 runtimeSelections: runtimeSelections) }
                         } label: { Image(systemName: "arrow.clockwise") }
                         .help(L10n.string("Refresh"))
@@ -594,35 +583,59 @@ struct ConnectionCenterContent: View {
     private func harnessRow(_ descriptor: HarnessDescriptor) -> some View {
         let installed = runtimeSelections.knownURL(for: descriptor.id) != nil
         let status = L10n.string(installed ? "Installed" : "Not installed")
-        return Button { selectedHarness = descriptor.id } label: {
-            HStack(spacing: ParitySpace.s12) {
-                HarnessLogoView(descriptor: descriptor, size: 28)
-                VStack(alignment: .leading, spacing: ParitySpace.s4) {
-                    Text(descriptor.displayName).font(SettingsMetrics.titleFont).lineLimit(1)
+        return HStack(spacing: ParitySpace.s12) {
+            Button { selectedHarness = descriptor.id } label: {
+                HStack(spacing: ParitySpace.s12) {
+                    HarnessLogoView(descriptor: descriptor, size: 28)
+                    VStack(alignment: .leading, spacing: ParitySpace.s4) {
+                        Text(descriptor.displayName).font(SettingsMetrics.titleFont).lineLimit(1)
+                    }
+                    Spacer(minLength: ParitySpace.s12)
+                    Label(status, systemImage: installed ? "checkmark.circle" : "minus.circle")
+                        .font(SettingsMetrics.detailFont).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer(minLength: ParitySpace.s12)
-                Label(status, systemImage: installed ? "checkmark.circle" : "minus.circle")
-                    .font(SettingsMetrics.detailFont).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .foregroundStyle(.primary)
-            .padding(.horizontal, ParitySpace.s12)
-            .padding(.vertical, ParitySpace.s8)
-            .frame(maxWidth: .infinity, minHeight: 60, alignment: .leading)
-            .background(
-                hoveredHarness == descriptor.id ? ParityTheme.hoverFill : .clear,
-                in: RoundedRectangle(cornerRadius: ParityRadius.row)
-            )
-            .contentShape(Rectangle())
+            .buttonStyle(.plain).parityPointer()
+            .accessibilityLabel(descriptor.displayName)
+            .accessibilityValue(status)
+            if !installed, canInstall(descriptor) {
+                installButton(descriptor)
+            }
+            Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+                .accessibilityHidden(true)
         }
-        .buttonStyle(.plain).parityPointer()
+        .foregroundStyle(.primary)
+        .padding(.horizontal, ParitySpace.s12)
+        .padding(.vertical, ParitySpace.s8)
+        .frame(maxWidth: .infinity, minHeight: 60, alignment: .leading)
+        .background(
+            hoveredHarness == descriptor.id ? ParityTheme.hoverFill : .clear,
+            in: RoundedRectangle(cornerRadius: ParityRadius.row)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture { selectedHarness = descriptor.id }
         .onHover { hovering in
             if hovering { hoveredHarness = descriptor.id }
             else if hoveredHarness == descriptor.id { hoveredHarness = nil }
         }
-        .accessibilityLabel(descriptor.displayName)
-        .accessibilityValue(status)
+    }
+
+    private func canInstall(_ descriptor: HarnessDescriptor) -> Bool {
+        allowsAccountManagement && runtimeSelections.remoteRuntimes == nil
+            && !CLIInstallCatalog.recipes(for: descriptor.id).isEmpty
+    }
+
+    private func installButton(_ descriptor: HarnessDescriptor) -> some View {
+        Button(L10n.string("Install…")) {
+            installRequest = HarnessInstallSheet.Request(descriptor: descriptor,
+                options: CLIInstallCatalog.options(for: descriptor.id))
+        }
+        .controlSize(.small)
+        .parityPointer()
+        .accessibilityLabel(L10n.format("Install %@", descriptor.displayName))
     }
 
     private func accountLabel(_ snapshot: HarnessAccountSnapshot) -> String? {
@@ -632,8 +645,6 @@ struct ConnectionCenterContent: View {
 
     private func harnessDetail(descriptor: HarnessDescriptor) -> some View {
         let snapshot = connections.defaultSnapshots[descriptor.id]
-        // The accounts this harness's tasks start on. With saved accounts the default login is one
-        // way in among them, not the harness's state.
         let accounts = connections.choices(for: [descriptor.id])
         let hasSavedAccounts = accounts.contains { $0.connection != nil }
         return ScrollView {
@@ -738,8 +749,6 @@ struct ConnectionCenterContent: View {
                 .parityCard()
 
                 if let snapshot, !snapshot.usage.isEmpty {
-                    // The default login's limits as the account list draws them, then its totals. The
-                    // day-by-day history is a series, which the Codex app draws as a chart, not rows.
                     let quotas = snapshot.usage.filter { $0.evidence == .exactQuota }
                     let totals = snapshot.usage.filter {
                         $0.evidence != .exactQuota && !$0.id.hasPrefix(HarnessAccountBroker.dailyUsageIDPrefix)
@@ -823,8 +832,6 @@ struct ConnectionCenterContent: View {
         }
     }
 
-    /// A harness with saved accounts is connected when any of them is; otherwise it is as its first
-    /// reading says.
     private func accountsState(_ accounts: [AccountChoice]) -> AccountAuthState {
         accounts.contains { $0.snapshot?.state == .signedIn } ? .signedIn
             : accounts.compactMap(\.snapshot?.state).first ?? .unknown
@@ -835,7 +842,6 @@ struct ConnectionCenterContent: View {
         return state == .signedIn ? L10n.string("Connected") : state.displayName
     }
 
-    /// Signing the default login in or out, beside its line when the harness also has saved accounts.
     @ViewBuilder
     private func defaultLoginButton(descriptor: HarnessDescriptor, snapshot: HarnessAccountSnapshot) -> some View {
         if allowsAccountManagement, !AccountConnectionPresentation.usesProviderLanguage(descriptor.id), snapshot.canLogin {
@@ -936,6 +942,9 @@ struct ConnectionCenterContent: View {
                     .disabled(!runtimeSelections.canSelectRemoteRuntime || remote.choices.isEmpty)
                     .parityPointer()
                 } else {
+                    if runtime == nil, canInstall(descriptor) {
+                        installButton(descriptor)
+                    }
                     Button(L10n.string("Choose…")) {
                         chooseRuntime(for: descriptor.id)
                     }
@@ -989,11 +998,8 @@ struct ConnectionCenterContent: View {
             }
         }
         .task(id: runtimeVersionProbeKey(descriptor.id, runtime)) {
-            // A note belongs to the harness it was read from, so the previous one never
-            // survives a harness or runtime change.
             runtimeVersionNote = nil
             guard runtimeSelections.remoteRuntimes == nil, let compatibility, let runtime else { return }
-            // `<runtime> --version` only; no home, account, or thread is touched.
             let note = await Task.detached(priority: .utility) {
                 HarnessRuntimeVersionNote.read(
                     executableURL: runtime,
@@ -1005,8 +1011,6 @@ struct ConnectionCenterContent: View {
         }
     }
 
-    /// Non-nil only for harnesses whose runtime version Yardlet reports, so the version line is
-    /// read again when the selected harness or its runtime path changes.
     private func runtimeVersionProbeKey(_ harness: HarnessKind, _ runtime: URL?) -> String? {
         guard HarnessRuntimeVersionNote.compatibility(for: harness) != nil else { return nil }
         return "\(harness.rawValue)|\(runtime?.path(percentEncoded: false) ?? "")"
@@ -1020,7 +1024,6 @@ struct ConnectionCenterContent: View {
         panel.prompt = L10n.string("Select runtime")
         if panel.runModal() == .OK, let url = panel.url {
             runtimeSelections.select(url, for: harness)
-            // A check that started with the previous runtime does not describe this one.
             Task { await connections.check(defaultsOf: [harness], savedOf: [harness], policy: .restart,
                 runtimeSelections: runtimeSelections) }
         }
@@ -1155,7 +1158,6 @@ struct ConnectionCenterContent: View {
                 controller: model.loginController,
                 isVisible: model.showsLoginDetails
             )
-            // A terminal runs one command; the next one starts in a new terminal.
             .id(model.loginController.commandID)
             .background(Color(nsColor: NativeTerminalSession.backgroundColor))
             .accessibilityHidden(!model.showsLoginDetails)
@@ -1193,19 +1195,32 @@ struct ConnectionCenterContent: View {
         }
         .onChange(of: model.loginController.isRunning) { wasRunning, isRunning in
             guard wasRunning, !isRunning else { return }
+            if installing {
+                guard model.loginController.phase == .completed else { return }
+                Task {
+                    await connections.check(defaultsOf: [descriptor.id], savedOf: [descriptor.id], policy: .restart,
+                        runtimeSelections: runtimeSelections)
+                }
+                return
+            }
             if descriptor.id == .antigravityCLI {
                 if model.loginController.phase == .completed, model.loginController.operation == .connect {
-                    model.useFinishedSignIn()
-                    model.closeConsole()
-                    if returnsSetupToTask { onFinish() }
+                    Task {
+                        await model.useFinishedSignIn(runtimeSelections: runtimeSelections)
+                        model.closeConsole()
+                        if returnsSetupToTask { onFinish() }
+                    }
                     return
                 }
                 if model.loginController.operation == .connect && model.loginController.exitCode == 0 { return }
             }
-            // A default login confirmed by a probe already published its reading. A saved
-            // account with its own folder still needs its list entry refreshed.
-            if model.loginController.connectionVerified && model.activeConnection?.homePath == nil { return }
-            Task { await recheckAccounts(of: descriptor.id) }
+            let activeConnection = model.activeConnection
+            let didCompleteSignIn = completedSignIn
+            if model.loginController.connectionVerified, activeConnection?.homePath == nil,
+               !connections.needsSubscriptionRecheck(for: descriptor.id, connection: activeConnection) { return }
+            Task {
+                await recheckAccounts(of: descriptor.id, activeConnection: activeConnection, didCompleteSignIn: didCompleteSignIn)
+            }
         }
     }
 
@@ -1220,7 +1235,7 @@ struct ConnectionCenterContent: View {
                 Text(connectionHeading(descriptor: descriptor))
                     .font(.parity(.section, scale: 1))
                 HStack(spacing: ParitySpace.s8) {
-                    if model.loginController.phase == .preparing {
+                    if model.loginController.phase == .preparing || (installing && model.loginController.isRunning) {
                         ProgressView()
                             .controlSize(.mini)
                     } else {
@@ -1239,7 +1254,7 @@ struct ConnectionCenterContent: View {
                 }
             }
 
-            if let code = model.loginController.detectedCode {
+            if !installing, let code = model.loginController.detectedCode {
                 HStack(spacing: ParitySpace.s12) {
                     VStack(alignment: .leading, spacing: ParitySpace.s4) {
                         Text(L10n.string("Verification code"))
@@ -1265,7 +1280,7 @@ struct ConnectionCenterContent: View {
             }
 
             HStack(spacing: ParitySpace.s8) {
-                if model.loginController.detectedURL != nil {
+                if !installing, model.loginController.detectedURL != nil {
                     Button(L10n.string("Continue in browser")) {
                         model.loginController.openDetectedURL()
                     }
@@ -1282,8 +1297,10 @@ struct ConnectionCenterContent: View {
                     .controlSize(.small)
                     .parityPointer()
                 }
+                if installing, !model.loginController.isRunning {
+                    installFollowUp(descriptor)
+                }
                 if !model.loginController.isRunning {
-                    // A finished sign-out has no account to use; it only returns.
                     Button(L10n.string(completedSignIn ? "Use this account" : "Back")) {
                         finishConsole(usingAccount: completedSignIn)
                     }
@@ -1312,14 +1329,42 @@ struct ConnectionCenterContent: View {
         .padding(.bottom, model.showsLoginDetails ? ParitySpace.s4 : ParitySpace.s20)
     }
 
+    private var installing: Bool { model.loginController.operation == .install }
+
+    @ViewBuilder
+    private func installFollowUp(_ descriptor: HarnessDescriptor) -> some View {
+        switch model.loginController.phase {
+        case .completed where connections.defaultSnapshots[descriptor.id]?.state != .signedIn:
+            Button(AccountConnectionPresentation.connectAction(for: descriptor.id)) {
+                if AccountConnectionPresentation.usesProviderLanguage(descriptor.id) {
+                    model.closeConsole()
+                    selectedHarness = descriptor.id
+                } else {
+                    Task { await model.login(descriptor: descriptor, runtimeSelections: runtimeSelections) }
+                }
+            }
+            .parityProminentButton()
+            .controlSize(.small)
+            .parityPointer()
+        case .failed:
+            Button(L10n.string("Installation guide")) { FileMenuActions.open(descriptor.websiteURL) }
+                .controlSize(.small)
+                .parityPointer()
+        default:
+            EmptyView()
+        }
+    }
+
     private var completedSignIn: Bool {
         model.loginController.phase == .completed && model.loginController.operation == .connect
     }
 
     private func finishConsole(usingAccount: Bool) {
-        if usingAccount { model.useFinishedSignIn() }
-        model.closeConsole()
-        if usingAccount { onFinish() }
+        Task {
+            if usingAccount { await model.useFinishedSignIn(runtimeSelections: runtimeSelections) }
+            model.closeConsole()
+            if usingAccount { onFinish() }
+        }
     }
 
     private func connectionHeading(descriptor: HarnessDescriptor) -> String {
@@ -1332,10 +1377,20 @@ struct ConnectionCenterContent: View {
             L10n.format("Connect %@", descriptor.displayName)
         case .disconnect:
             L10n.format("Disconnect %@", descriptor.displayName)
+        case .install:
+            L10n.format("Install %@", descriptor.displayName)
         }
     }
 
     private var connectionPhaseTitle: String {
+        if installing {
+            return switch model.loginController.phase {
+            case .preparing, .browserHandoff, .inputRequired: L10n.string("Installing…")
+            case .completed: L10n.string("Installed")
+            case .failed: L10n.string("Installation could not be completed")
+            case .cancelled: L10n.string("Installation cancelled")
+            }
+        }
         if model.loginController.operation == .disconnect {
             return switch model.loginController.phase {
             case .preparing: L10n.string("Signing out…")
@@ -1356,9 +1411,15 @@ struct ConnectionCenterContent: View {
         }
     }
 
-    /// A line under the step's title, where the title leaves something out.
     private var connectionPhaseDetail: String? {
-        switch model.loginController.phase {
+        if installing {
+            return switch model.loginController.phase {
+            case .preparing, .browserHandoff, .inputRequired, .completed: nil
+            case .failed: L10n.string("Check the terminal output, or follow the official installation guide.")
+            case .cancelled: L10n.string("The installer was stopped.")
+            }
+        }
+        return switch model.loginController.phase {
         case .preparing, .completed:
             nil
         case .browserHandoff:
@@ -1397,7 +1458,7 @@ struct ConnectionCenterContent: View {
         switch state {
         case .signedIn: "checkmark.circle.fill"
         case .signedOut: "person.crop.circle.badge.xmark"
-        case .actionRequired: "exclamationmark.circle"
+        case .actionRequired, .paymentRequired: "exclamationmark.circle"
         case .unavailable: "slash.circle"
         case .unknown: "questionmark.circle"
         }
@@ -1406,15 +1467,12 @@ struct ConnectionCenterContent: View {
     private func stateColor(_ state: AccountAuthState) -> SwiftUI.Color {
         switch state {
         case .signedIn: .green
-        case .signedOut, .actionRequired: .orange
+        case .signedOut, .actionRequired, .paymentRequired: .orange
         case .unavailable, .unknown: .secondary
         }
     }
 }
 
-/// The login console's terminal. Hiding the CLI details only clips it: the CLI sizes its screen
-/// from this terminal, and one a single row tall leaves a full-screen sign-in picker nowhere to
-/// draw the prompt the console answers, so the sign-in would wait without showing why.
 struct AccountLoginConsoleTerminal: View {
     let controller: AccountLoginController
     let isVisible: Bool
@@ -1484,9 +1542,6 @@ private struct AccountLoginTerminalHost: NSViewRepresentable {
     }
 }
 
-/// The login console's terminal. SwiftTerm reports that a process exited and delivers what it
-/// printed on separate paths, so the exit can come before the last lines; the view passes each
-/// delivery on, so those lines still reach `AccountLoginController.output`.
 final class AccountLoginTerminalView: LocalProcessTerminalView {
     var onOutput: (@MainActor () -> Void)?
 

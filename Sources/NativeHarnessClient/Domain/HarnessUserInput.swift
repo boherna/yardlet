@@ -1,9 +1,5 @@
 import Foundation
 
-/// A harness-neutral composer submission. Text always travels; local image attachments and file
-/// mentions keep their own slots instead of being flattened into the prompt up front, so an
-/// adapter whose protocol carries them can send them and one whose protocol cannot can refuse
-/// instead of silently dropping them.
 struct HarnessUserInput: Equatable, Sendable {
     struct ImageAttachment: Equatable, Sendable {
         let url: URL
@@ -20,46 +16,67 @@ struct HarnessUserInput: Equatable, Sendable {
         }
     }
 
-    /// One attachment already read off disk. Adapters share the same encoding so a fixture can
-    /// pin the wire shape without touching the file system.
     struct EncodedImage: Equatable, Sendable {
         let mimeType: String
         let base64Data: String
     }
 
+    struct MediaAttachment: Equatable, Sendable {
+        enum Kind: Equatable, Sendable {
+            case audio
+            case video
+            case pdf
+        }
+
+        let url: URL
+        let mimeType: String
+
+        var kind: Kind {
+            if mimeType == "application/pdf" { return .pdf }
+            return mimeType.hasPrefix("audio/") ? .audio : .video
+        }
+
+        init?(url: URL) {
+            guard let mimeType = HarnessUserInput.mediaMIMEType(for: url) else { return nil }
+            self.url = url.standardizedFileURL
+            self.mimeType = mimeType
+        }
+
+        var composerInput: CodexUserInput? {
+            kind == .audio ? .localAudio(url) : CodexUserInput.localMention(for: url)
+        }
+    }
+
     var text: String
     var images: [ImageAttachment]
+    var media: [MediaAttachment]
     var mentions: [URL]
 
-    init(text: String, images: [ImageAttachment] = [], mentions: [URL] = []) {
+    init(text: String, images: [ImageAttachment] = [], media: [MediaAttachment] = [], mentions: [URL] = []) {
         self.text = text
         self.images = images
+        self.media = media
         self.mentions = mentions.map(\.standardizedFileURL)
     }
 
-    var hasAttachments: Bool { !images.isEmpty || !mentions.isEmpty }
+    var hasAttachments: Bool { !images.isEmpty || !media.isEmpty || !mentions.isEmpty }
 
     var isEmpty: Bool {
         text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !hasAttachments
     }
 
-    /// Only Codex has a provider-owned mention envelope. Every other protocol gets one fixed
-    /// projection — the prompt, then one `@<absolute path>` line per mention — so adapters do
-    /// not each invent a separator. Text-only input is unchanged by this rule.
     var promptText: String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !mentions.isEmpty else { return trimmed }
-        let lines = mentions.map { "@\($0.path(percentEncoded: false))" }
+        let files = mentions + media.map(\.url)
+        guard !files.isEmpty else { return trimmed }
+        let lines = files.map { "@\($0.path(percentEncoded: false))" }
         return ([trimmed].filter { !$0.isEmpty } + lines).joined(separator: "\n")
     }
 
-    /// The images the conversation shows with this request, so a sent attachment is not invisible
-    /// in the transcript. The request's text is `promptText`.
     var transcriptImages: [TranscriptImageAttachment] {
         images.map { TranscriptImageAttachment(url: $0.url) }
     }
 
-    /// Reads every attachment once, at send time, in the adapter that is about to transmit it.
     func encodedImages() throws -> [EncodedImage] {
         try images.map { attachment in
             if attachment.url.scheme == "data" {
@@ -78,8 +95,6 @@ struct HarnessUserInput: Equatable, Sendable {
         }
     }
 
-    /// The picker admits only extensions with an unambiguous image media type. Anything else has
-    /// no honest `media_type`/`mimeType` to declare, so it is not an image attachment.
     static func imageMIMEType(for url: URL) -> String? {
         switch url.pathExtension.lowercased() {
         case "png": "image/png"
@@ -92,12 +107,25 @@ struct HarnessUserInput: Equatable, Sendable {
         default: nil
         }
     }
+
+    static func mediaMIMEType(for url: URL) -> String? {
+        switch url.pathExtension.lowercased() {
+        case "wav": "audio/wav"
+        case "mp3": "audio/mpeg"
+        case "m4a": "audio/mp4"
+        case "aac": "audio/aac"
+        case "flac": "audio/flac"
+        case "ogg": "audio/ogg"
+        case "mp4", "m4v": "video/mp4"
+        case "mov": "video/quicktime"
+        case "webm": "video/webm"
+        case "pdf": "application/pdf"
+        default: nil
+        }
+    }
 }
 
 extension HarnessUserInput {
-    /// What a shared composer draft becomes on the neutral boundary. Inputs with no neutral
-    /// representation (audio, skills, remote media, provider-owned envelopes) are reported
-    /// rather than dropped, so the composer can say so instead of sending less than was attached.
     struct Projection: Equatable, Sendable {
         var input: HarnessUserInput
         var unsupported: [CodexUserInput]
@@ -105,10 +133,10 @@ extension HarnessUserInput {
         var carriesEverything: Bool { unsupported.isEmpty }
     }
 
-    /// Projects the shared Codex-shaped composer draft onto the harness-neutral input.
     static func projecting(_ draft: CodexComposerDraft) -> Projection {
         var text: [String] = []
         var images: [ImageAttachment] = []
+        var media: [MediaAttachment] = []
         var mentions: [URL] = []
         var unsupported: [CodexUserInput] = []
         for input in draft.inputs {
@@ -127,7 +155,13 @@ extension HarnessUserInput {
                 if let image = InlineImageInput.image(from: url) {
                     images.append(.init(url: url, mimeType: image.mimeType))
                 } else { unsupported.append(input) }
-            case .audio, .localAudio, .skill, .unknown:
+            case let .localAudio(url):
+                if let attachment = MediaAttachment(url: url), attachment.kind == .audio {
+                    media.append(attachment)
+                } else {
+                    unsupported.append(input)
+                }
+            case .audio, .skill, .unknown:
                 unsupported.append(input)
             }
         }
@@ -135,6 +169,7 @@ extension HarnessUserInput {
             input: HarnessUserInput(
                 text: text.joined(separator: "\n"),
                 images: images,
+                media: media,
                 mentions: mentions
             ),
             unsupported: unsupported

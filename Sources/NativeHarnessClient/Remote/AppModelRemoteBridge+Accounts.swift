@@ -11,8 +11,6 @@ extension AppModelRemoteBridge {
         watchesHostAccounts = watching
         if watching {
             if hostAccountsDefaultsObserver == nil, let model {
-                // Observe off the main queue so a background UserDefaults write cannot deadlock with a
-                // main-thread flush on the same writer queue.
                 hostAccountsDefaultsObserver = NotificationCenter.default.addObserver(
                     forName: UserDefaults.didChangeNotification,
                     object: model.preferences,
@@ -33,8 +31,6 @@ extension AppModelRemoteBridge {
 
     func hostAccounts(refreshHarnesses: [String]) async -> Result<RemoteAccountsState, RemoteError> {
         guard let model else { return .failure(RemoteError(.unavailable)) }
-        // Refresh rereads accounts as the local button does, at most once a minute per harness, so a paired
-        // device cannot keep the host probing its CLIs and providers.
         let now = Date()
         let requested = Set(refreshHarnesses.contains("*")
             ? HarnessCatalog.builtIns.map(\.id)
@@ -47,7 +43,7 @@ extension AppModelRemoteBridge {
                 await model.connections.check(
                     defaultsOf: harnesses,
                     savedOf: harnesses,
-                    policy: .refresh,
+                    policy: .refresh, rechecksSubscription: true,
                     runtimeSelections: model.runtimeSelections
                 )
             }
@@ -95,6 +91,7 @@ extension AppModelRemoteBridge {
             guard let choice = choices.first(where: { $0.id == accountID }) else {
                 return .failure(RemoteError(.notFound))
             }
+            guard choice.duplicateOf == nil else { return .failure(RemoteError(.notAllowed)) }
             model.connections.setInAutomaticAssignment(included, for: choice)
             return .success(readAndWatchHostAccounts(in: model))
         }
@@ -182,8 +179,6 @@ extension AppModelRemoteBridge {
         return .success(readAndWatchHostAccounts(in: model))
     }
 
-    // MARK: - Projection & Observation
-
     func readAndWatchHostAccounts(in model: AppModel) -> RemoteAccountsState {
         let state = observeHostAccountsIfNeeded(in: model)
         if watchesHostAccounts {
@@ -251,28 +246,13 @@ extension AppModelRemoteBridge {
     }
 
     static func allHostAccountChoices(for harness: HarnessKind, in store: ProviderConnectionStore) -> [AccountChoice] {
-        let labels = store.knownAccountLabels
-        let defaultKey = AccountChoice.nativeID(for: harness)
-        let native = AccountChoice(
-            harness: harness,
-            connection: nil,
-            snapshot: store.defaultSnapshots[harness],
-            knownLabel: labels[defaultKey]
-        )
-        let saved = store.connections.filter { $0.harness == harness }.map { connection in
-            AccountChoice(
-                harness: harness,
-                connection: connection,
-                snapshot: store.snapshots[connection.id],
-                knownLabel: labels[connection.id]
-            )
+        [store.choice(for: harness, connection: nil)] + store.connections(for: harness).map {
+            store.choice(for: harness, connection: $0)
         }
-        return [native] + saved
     }
 
-    static func remoteHostAccount(_ choice: AccountChoice, store: ProviderConnectionStore) -> RemoteAccount {
-        let snapshot = choice.snapshot
-        let usage: [RemoteAccount.Usage] = (snapshot?.usage ?? [])
+    static func remoteUsage(_ snapshot: HarnessAccountSnapshot?) -> [RemoteAccount.Usage] {
+        (snapshot?.usage ?? [])
             .filter { !$0.id.hasPrefix(HarnessAccountBroker.dailyUsageIDPrefix) }
             .map { metric in
                 let window = AccountLimitWindow(metric: metric)
@@ -284,6 +264,19 @@ extension AppModelRemoteBridge {
                     evidence: metric.evidence.rawValue
                 )
             }
+    }
+
+    static func addReading(of choice: AccountChoice, to account: inout RemoteAccount) {
+        let snapshot = choice.snapshot
+        account.usage = remoteUsage(snapshot)
+        account.state = snapshot.flatMap { RemoteAccount.State(rawValue: $0.state.rawValue) }
+        account.checkedAt = snapshot.map { RemoteJSON.milliseconds($0.checkedAt) }
+        account.organization = snapshot?.accountOrganization
+    }
+
+    static func remoteHostAccount(_ choice: AccountChoice, store: ProviderConnectionStore) -> RemoteAccount {
+        let snapshot = choice.snapshot
+        let usage = choice.duplicateOf == nil ? remoteUsage(snapshot) : []
         let isSelectedForNewTasks = AccountListProjection.isSelected(choice, mode: .manage, store: store)
         let isDefaultSelected = store.selection[choice.harness] == choice.connection?.id
         let canChoose = AccountListProjection.canChoose(choice, mode: .manage) && !(choice.connection.map(store.isMovingAway) ?? false)
@@ -291,17 +284,22 @@ extension AppModelRemoteBridge {
         var account = RemoteAccount(
             id: choice.id,
             name: choice.title,
-            detail: snapshot?.detail ?? AccountListProjection.accountLine(choice),
+            detail: choice.duplicateOf == nil ? snapshot?.detail ?? AccountListProjection.accountLine(choice) : AccountChoice.duplicateGuidance,
             usage: usage,
             current: isSelectedForNewTasks ? true : nil,
             available: canChoose ? true : nil
         )
         account.state = snapshot.flatMap { RemoteAccount.State(rawValue: $0.state.rawValue) }
         account.checkedAt = snapshot.map { RemoteJSON.milliseconds($0.checkedAt) }
+        account.duplicateOf = choice.duplicateOf
         account.harness = choice.harness.rawValue
         account.connectionName = choice.connection?.name
         account.providerId = choice.connection?.providerID ?? snapshot?.providerID
         account.organization = snapshot?.accountOrganization
+        if snapshot?.accountLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
+            account.lastAccount = choice.knownLabel
+            account.lastAccountOrganization = choice.knownLabel == nil ? nil : choice.knownOrganization
+        }
         account.plan = snapshot?.accountPlan
         account.credentialOwner = snapshot?.credentialOwner
         account.readingStatus = store.readingStatus(for: choice)?.rawValue
@@ -313,7 +311,7 @@ extension AppModelRemoteBridge {
 
     private func remoteHarnessRuntime(for descriptor: HarnessDescriptor, in model: AppModel) -> RemoteHarnessRuntime {
         let selections = model.runtimeSelections
-        let selectedURL = selections.selectedURL(for: descriptor.id)
+        let selectedURL = selections.knownURL(for: descriptor.id)
         let automaticURL = selections.automaticURL(for: descriptor.id)
         let isExplicit = selections.isChosen(descriptor.id)
         let installs = selections.discoveredInstalls(for: descriptor.id)
@@ -462,7 +460,6 @@ extension AppModelRemoteBridge {
             presetId: record.presetID,
             localService: record.localService?.rawValue,
             account: accountOrHost,
-            // A local program's command line and a failure's text can name host paths or secrets.
             programSummary: record.program.map { scheduleText($0.summary, root: nil) },
             serverHost: serverHost,
             usesRegisteredClient: record.usesRegisteredClient ? true : nil,

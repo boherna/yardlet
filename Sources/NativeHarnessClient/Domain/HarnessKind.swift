@@ -49,6 +49,10 @@ enum HarnessTransportKind: String, Codable, Hashable, Sendable {
     case cursorStreamJSON
 }
 
+enum HarnessRole: String, Codable, Hashable, Sendable {
+    case coding, personalAgent
+}
+
 struct HarnessDescriptor: Identifiable, Codable, Hashable, Sendable {
     let id: HarnessKind
     let displayName: String
@@ -61,6 +65,9 @@ struct HarnessDescriptor: Identifiable, Codable, Hashable, Sendable {
     let websiteURL: URL
     let repositoryURL: URL?
     let isLegacy: Bool
+    let role: HarnessRole
+
+    var isPrimaryCodingHarness: Bool { role == .coding }
 
     init(
         id: HarnessKind,
@@ -73,7 +80,8 @@ struct HarnessDescriptor: Identifiable, Codable, Hashable, Sendable {
         relativeExecutablePaths: [String],
         websiteURL: URL,
         repositoryURL: URL? = nil,
-        isLegacy: Bool = false
+        isLegacy: Bool = false,
+        role: HarnessRole = .coding
     ) {
         self.id = id
         self.displayName = displayName
@@ -86,6 +94,7 @@ struct HarnessDescriptor: Identifiable, Codable, Hashable, Sendable {
         self.websiteURL = websiteURL
         self.repositoryURL = repositoryURL
         self.isLegacy = isLegacy
+        self.role = role
     }
 }
 
@@ -147,7 +156,8 @@ enum HarnessCatalog {
             executableName: "cursor-agent",
             launchArguments: ["--print", "--output-format", "stream-json"],
             relativeExecutablePaths: [".local/bin/cursor-agent"],
-            websiteURL: URL(string: "https://cursor.com/cli")!
+            websiteURL: URL(string: "https://cursor.com/cli")!,
+            isLegacy: true
         ),
         HarnessDescriptor(
             id: .antigravityCLI,
@@ -179,8 +189,8 @@ enum HarnessCatalog {
             transport: .acp,
             executableName: "grok",
             launchArguments: ["agent", "stdio"],
-            relativeExecutablePaths: [".local/bin/grok"],
-            websiteURL: URL(string: "https://github.com/xai-org/grok-build")!
+            relativeExecutablePaths: [".grok/bin/grok", ".local/bin/grok"],
+            websiteURL: URL(string: "https://docs.grok.com/build")!
         ),
         HarnessDescriptor(
             id: .hermes,
@@ -193,10 +203,9 @@ enum HarnessCatalog {
             relativeExecutablePaths: [".local/bin/hermes",
                                       HarnessCatalog.virtualEnvironmentProgram(".hermes/hermes-agent/venv", "hermes")],
             websiteURL: URL(string: "https://hermes-agent.nousresearch.com/")!,
-            repositoryURL: URL(string: "https://github.com/NousResearch/hermes-agent")!
+            repositoryURL: URL(string: "https://github.com/NousResearch/hermes-agent")!,
+            role: .personalAgent
         ),
-        // The v3 engine whatever `acp.agentEngine` says: v2 speaks ACP with other messages (its own
-        // model request, no session list), which Kiro calls legacy.
         HarnessDescriptor(
             id: .kiroCLI,
             displayName: "Kiro CLI",
@@ -221,10 +230,6 @@ enum HarnessCatalog {
         )
     ]
 
-    /// Harnesses that were built in and have been removed. Their saved tasks still load under
-    /// their identifiers; Yardlet's own settings for them (the chosen runtime, saved accounts,
-    /// remembered account readings, CLI update records and Yardlet's copies of earlier versions)
-    /// are dropped when those stores load. The harnesses' own files are untouched.
     static let retired: Set<HarnessKind> = [
         HarnessKind(rawValue: "gemini-cli"),
         HarnessKind(rawValue: "gajae-code"),
@@ -232,9 +237,6 @@ enum HarnessCatalog {
         HarnessKind(rawValue: "oh-my-pi")
     ]
 
-    /// `name` in the Python virtual environment at `environment`: in its `bin` folder, on Windows in
-    /// `Scripts`. A relative path names the program without an extension; on Windows it is looked for with
-    /// PATHEXT's (`ExecutableLookup`).
     static func virtualEnvironmentProgram(_ environment: String, _ name: String) -> String {
         #if os(Windows)
         environment + "/Scripts/" + name
@@ -251,9 +253,6 @@ enum HarnessCatalog {
         descriptorsByID[id]
     }
 
-    /// The built-in harness a name written for it means: its id, or, in any case, its display name, short
-    /// name or executable ("Antigravity", "agy"), as an agent may write one for a session tool. A name
-    /// that fits more than one harness, or none, means none.
     static func harness(named name: String) -> HarnessKind? {
         let name = name.trimmingCharacters(in: .whitespaces)
         if descriptor(for: HarnessKind(rawValue: name)) != nil { return HarnessKind(rawValue: name) }

@@ -3,8 +3,6 @@ import SwiftUI
 import XCTest
 @testable import NativeHarnessClient
 
-/// Renders Codex turns as the timeline draws them, in an unshown window, into
-/// `.build/codex-timeline-qa`.
 @MainActor
 final class CodexTimelineRenderingTests: XCTestCase {
     private let decoder = CodexTaskDecoder()
@@ -25,11 +23,8 @@ final class CodexTimelineRenderingTests: XCTestCase {
         ])
         try render(timeline(state), height: 300, name: "stopped-turn")
 
-        // The folded work of both turns, card by card.
         try render(commandCards(state).padding(24), height: 420, name: "stopped-command-card")
 
-        // A command approval answered "Deny and stop": the card still reads denied once Codex has said
-        // the request closed (without the answer) and the turn has stopped.
         let write = #"/bin/zsh -lc "printf 'hi\\n' > ../outside-test.txt""#
         var denied = thread([turn("turn-3", status: "inProgress", items: [
             user("u3", "Write hi to ../outside-test.txt using a shell command."),
@@ -130,11 +125,6 @@ final class CodexTimelineRenderingTests: XCTestCase {
         try render(timeline(state, onImplementPlan: { _ in }), height: 560, name: "writing-plan")
     }
 
-    /// A Codex message that asks with options (`request_user_input_async`) reads as its question, and
-    /// its options are the question card's, as the Codex app asks it, not a list in the answer. The
-    /// card sends the Codex app's reply message, and once the thread holds it the question turn reads
-    /// as what was answered; the reply draws no bubble of its own, and one no card reads reads as the
-    /// answer rather than its JSON.
     func testAnAsyncQuestionReadsAsItsTitleAndAnswersWithItsOptions() throws {
         let title = "The 1.03GB archive is ready, but Google asks to confirm the password right before the download. Tell me once you have signed in."
         let message: JSONValue = .object([
@@ -153,8 +143,6 @@ final class CodexTimelineRenderingTests: XCTestCase {
         XCTAssertEqual(latest.actions.questionsToAnswer.map(\.itemID), [#"["request_user_input_async","a1",0]"#],
                        "The question is known by the Codex app's ID for it")
         XCTAssertNil(latest.actions.answeredQuestions)
-        // Sent while the work went on, the question never closes the turn: it stays in the work where it
-        // was asked, in an answer's shape (`ConversationTurnLayout`), and a turn that ends on it does not fold.
         XCTAssertEqual(latest.answers, [])
         XCTAssertFalse(latest.foldsWork)
         let shown = latest.work.compactMap { item -> String? in
@@ -168,17 +156,14 @@ final class CodexTimelineRenderingTests: XCTestCase {
             actions: ConversationActions(retryTurn: { _ in }, answerQuestion: { answers.append($0) }))
         try render(view, height: 420, name: "async-question")
 
-        // The card starts on the first option and sends the Codex app's reply for the one it holds.
         var input = ConversationRequestFormInput()
         input.preselect(latest.actions.questionsToAnswer.map(ConversationQuestionStep.init))
         input.toggle("Download later", for: ConversationQuestionStep(latest.actions.questionsToAnswer[0]))
-        let reply = CodexQuestionOptions.reply(latest.actions.questionsToAnswer, input: input)
+        let reply = try XCTUnwrap(CodexQuestionOptions.reply(latest.actions.questionsToAnswer, input: input))
         XCTAssertEqual(reply, "<send_user_message_question_reply>\n"
             + #"[{"questionItemId":"[\"request_user_input_async\",\"a1\",0]","question":""# + title
             + #"","answer":"Download later"}]"# + "\n</send_user_message_question_reply>")
 
-        // Once the thread holds the reply, the next turn starts from it: the question turn reads as its
-        // answer, and the reply, which that card reads, draws no bubble of its own.
         let answered = thread([
             turn("turn-1", status: "completed", items: [user("u1", "Then let's download it here"), message]),
             turn("turn-2", status: "inProgress", items: [user("u2", reply)])
@@ -189,7 +174,6 @@ final class CodexTimelineRenderingTests: XCTestCase {
         let record = try XCTUnwrap(next.turns.first?.actions.answeredQuestions)
         XCTAssertEqual(record.answers, [#"["request_user_input_async","a1",0]"#: ConversationQuestionAnswer(options: ["Download later"])])
         XCTAssertEqual(next.turns.last?.prompt.map(\.isReadByQuestionCard), [true], "the question card reads the reply")
-        // A reply to questions no card reads stays the person's message, as the answer, not its JSON.
         let orphanReply = reply.replacingOccurrences(of: #"\"a1\""#, with: #"\"other\""#)
         let orphan = CodexConversationProjection.presentation(thread([
             turn("turn-1", status: "completed", items: [user("u1", "Then let's download it here"), message]),
@@ -203,8 +187,6 @@ final class CodexTimelineRenderingTests: XCTestCase {
             actions: ConversationActions(retryTurn: { _ in }, answerQuestion: { answers.append($0) })),
             height: 520, name: "async-question-answered")
 
-        // A reply Yardlet sent before it wrote the Codex app's reads back too; any other message is no
-        // answer, and the questions no longer wait.
         let legacyState = thread([
             turn("turn-1", status: "completed", items: [user("u1", "Then let's download it here"), message]),
             turn("turn-2", status: "completed", items: [user("u2", "Download sign-in done")])
@@ -220,14 +202,10 @@ final class CodexTimelineRenderingTests: XCTestCase {
             movedOnState, workspaceURL: URL(filePath: "/Users/me/yardlet"), historySelection: nil)
         XCTAssertNil(movedOn.turns.first?.actions.answeredQuestions)
         XCTAssertTrue(movedOn.turns.allSatisfy { $0.actions.questionsToAnswer.isEmpty })
-        // Through the renderer's cache, the question turn is read again whenever what follows it changes.
         CodexReducerSteps.assertCacheFollows([("asked", state), ("answered", answered), ("legacy reply", legacyState),
                                               ("moved on", movedOnState), ("asked again", state)])
     }
 
-    // MARK: - Fixtures
-
-    /// The timeline as a task draws it.
     private func timeline(_ state: CodexTaskState, onImplementPlan: ((String) -> Void)? = nil) -> some View {
         TaskConversationView(
             harness: .codex, workspaceURL: URL(filePath: "/Users/me/yardlet"), entries: [], codexTaskState: state,
@@ -235,7 +213,6 @@ final class CodexTimelineRenderingTests: XCTestCase {
         )
     }
 
-    /// The command cards of every turn, as the conversation draws them inside a turn's work.
     private func commandCards(_ state: CodexTaskState) -> some View {
         let workspace = URL(filePath: "/Users/me/yardlet")
         let presentation = CodexConversationProjection.presentation(state, workspaceURL: workspace, historySelection: nil)
@@ -249,10 +226,6 @@ final class CodexTimelineRenderingTests: XCTestCase {
         }
     }
 
-    /// A reply the question card reads stays the person's message in its turn, so the turn folds its work under the
-    /// answer it ends with and is announced; the conversation draws it only on the card.
-    /// A reply steered into the running turn is read the same way. A reply with an image, or one that also answers
-    /// questions the card does not ask, keeps its own message.
     func testAReplyTheQuestionCardReadsStaysInItsTurnButDrawsOnlyOnTheCard() throws {
         let asks: JSONValue = .object([
             "id": .string("a1"), "type": .string("agentMessage"), "phase": .string("final_answer"), "delivery": .string("async"),
@@ -260,7 +233,8 @@ final class CodexTimelineRenderingTests: XCTestCase {
             "questions": .array([.object(["title": .string("Download now?"), "options": .array([.string("Now"), .string("Later")])])])
         ])
         let questionID = CodexAsyncQuestionReply.itemID(messageID: "a1", index: 0)
-        let reply = CodexAsyncQuestionReply.message([.init(questionItemID: questionID, question: "Download now?", answer: "Later")])
+        let reply = try XCTUnwrap(CodexAsyncQuestionReply.message([.init(questionItemID: questionID, question: "Download now?",
+                                                                         answer: "Later")]))
         let call: JSONValue = .object(["id": .string("t2"), "type": .string("mcpToolCall"), "server": .string("files"),
                                        "tool": .string("download"), "status": .string("completed"),
                                        "arguments": .object([:]), "result": .null, "error": .null])
@@ -270,7 +244,6 @@ final class CodexTimelineRenderingTests: XCTestCase {
         }
         let asking = turn("turn-1", status: "completed", items: [user("u1", "Get the archive"), asks])
 
-        // The next turn opens with the reply, works, and answers.
         let opened = presentation([asking, turn("turn-2", status: "completed", items: [
             user("u2", reply), call, answer("m2", "Downloading it later.")
         ])])
@@ -281,7 +254,6 @@ final class CodexTimelineRenderingTests: XCTestCase {
         XCTAssertEqual(replying.answers.map(\.id), ["m2"])
         XCTAssertTrue(TurnCompletionAnnouncement.answersPerson(opened.turns), "the person's reply opened it")
 
-        // Steered into the turn that asked, while it still runs.
         let steered = presentation([turn("turn-1", status: "inProgress", items: [
             user("u1", "Get the archive"), asks, user("u2", reply)
         ])])
@@ -290,19 +262,118 @@ final class CodexTimelineRenderingTests: XCTestCase {
         XCTAssertEqual(running.work.first { $0.id == "u2" }?.isReadByQuestionCard, true)
         XCTAssertFalse(running.workKeptWhenFolded.contains { $0.id == "u2" }, "it does not part the fold")
 
-        // A reply with an image, or one that also answers another question, keeps its bubble.
         let withImage: JSONValue = .object(["id": .string("u2"), "type": .string("userMessage"), "content": .array([
             .object(["type": .string("text"), "text": .string(reply)]),
             .object(["type": .string("localImage"), "path": .string("/tmp/archive.png")])
         ])])
-        let partial = CodexAsyncQuestionReply.message([
+        let partial = try XCTUnwrap(CodexAsyncQuestionReply.message([
             .init(questionItemID: questionID, question: "Download now?", answer: "Later"),
             .init(questionItemID: CodexAsyncQuestionReply.itemID(messageID: "other", index: 0), question: "Keep it?", answer: "Yes")
-        ])
+        ]))
         for (name, message) in [("image", withImage), ("partial", user("u2", partial))] {
             let kept = presentation([asking, turn("turn-2", status: "completed", items: [message, answer("m2", "Done.")])])
             XCTAssertEqual(kept.turns.last?.prompt.map(\.isReadByQuestionCard), [false], name)
         }
+    }
+
+    func testASkippedOrBypassedAsyncQuestionStopsWaitingAndSendsNoEmptyReply() throws {
+        let run = UUID().uuidString
+        func asks(_ id: String, _ titles: [String]) -> JSONValue {
+            .object([
+                "id": .string(id), "type": .string("agentMessage"), "phase": .string("final_answer"),
+                "delivery": .string("async"), "text": .string(titles.joined(separator: "\n")),
+                "questions": .array(titles.map { .object(["title": .string($0), "options": .array([.string("Yes"), .string("No")])]) })
+            ])
+        }
+        let first = asks("first-\(run)", ["Download now?", "Keep the old copy?"])
+        func presentation(_ turns: [CodexTurnState]) -> ConversationPresentation {
+            CodexConversationProjection.presentation(thread(turns), workspaceURL: URL(filePath: "/Users/me/yardlet"),
+                                                     historySelection: nil)
+        }
+        func drawn(_ state: CodexTaskState) -> [String] {
+            let appearance = WindowlessRender.Appearance.allCases[0]
+            let host = WindowlessRender.Host(
+                TaskConversationView(harness: .codex, workspaceURL: URL(filePath: "/Users/me/yardlet"), entries: [],
+                                     codexTaskState: state, actions: ConversationActions(answerQuestionWhileWorking: { _ in }))
+                    .environment(\.colorScheme, appearance.colorScheme)
+                    .frame(width: 760, height: 900, alignment: .top).background(ParityTheme.canvas),
+                size: NSSize(width: 760, height: 900), appearance: appearance)
+            defer { host.close() }
+            host.settle(passes: 10)
+            return host.accessibilityElements().map(\.description)
+        }
+        let waiting = turn("turn-1", status: "inProgress", items: [user("u1", "Get the archive"), first])
+        let questions = try XCTUnwrap(presentation([waiting]).turns.last?.actions.questionsToAnswer)
+        XCTAssertEqual(questions.map(\.title), ["Download now?", "Keep the old copy?"], "a fresh question waits")
+        let steps = questions.map(ConversationQuestionStep.init)
+
+        var skipped = ConversationRequestFormInput()
+        skipped.preselect(steps)
+        steps.forEach { skipped.skip($0) }
+        XCTAssertTrue(steps.allSatisfy(skipped.isSettled))
+        XCTAssertNil(CodexQuestionOptions.reply(questions, input: skipped), "skipping every question sends nothing")
+        XCTAssertNil(CodexAsyncQuestionReply.message([]))
+        XCTAssertTrue(drawn(thread([waiting])).contains { $0.contains(L10n.string("Skip")) }, "the card waits")
+        CodexQuestionSkips.shared.skip(questions)
+        XCTAssertEqual(CodexQuestionSkips.shared.unskipped(questions), [], "the skipped card closes")
+        XCTAssertFalse(drawn(thread([waiting])).contains { $0.contains(L10n.string("Skip")) }, "and is not drawn again")
+
+        let later = turn("turn-1", status: "inProgress", items: [user("u1", "Get the archive"), first,
+                                                                  asks("second-\(run)", ["Rename the folder?"])])
+        let both = try XCTUnwrap(presentation([later]).turns.last?.actions.questionsToAnswer)
+        XCTAssertEqual(CodexQuestionSkips.shared.unskipped(both).map(\.title), ["Rename the folder?"])
+        let texts = drawn(thread([later]))
+        XCTAssertGreaterThan(texts.filter { $0.contains("Rename the folder?") }.count, 1,
+                             "a question asked after the skip gets its own card:\n\(texts.joined(separator: "\n"))")
+        XCTAssertEqual(texts.filter { $0.contains("Keep the old copy?") }.count, 1, "the skipped ones stay closed")
+        XCTAssertFalse(texts.contains { $0.contains(L10n.string("Not answered")) }, "the new card is not locked as answered")
+
+        var partial = ConversationRequestFormInput()
+        partial.preselect(steps)
+        partial.toggle("No", for: steps[0])
+        partial.skip(steps[1])
+        let partialReply = try XCTUnwrap(CodexQuestionOptions.reply(questions, input: partial))
+        XCTAssertEqual(CodexAsyncQuestionReply.answers(in: partialReply)?.map(\.questionItemID), [questions[0].itemID])
+        let partlyAnswered = turn("turn-1", status: "inProgress", items: [user("u1", "Get the archive"), first,
+                                                                           user("u2", partialReply)])
+        XCTAssertEqual(presentation([partlyAnswered]).turns.last?.actions.questionsToAnswer, [],
+                       "a reply that skips one question still closes the card")
+
+        let chatted = turn("turn-1", status: "inProgress", items: [user("u1", "Get the archive"), first,
+                                                                    user("u2", "Hold on, check the disk first")])
+        XCTAssertEqual(CodexConversationProjection.pendingQuestions(in: chatted), [], "a chat message moves past the card")
+        XCTAssertEqual(presentation([chatted]).turns.last?.actions.questionsToAnswer, [])
+
+        let emptyReply = CodexAsyncQuestionReply.opening + "\n[]\n" + CodexAsyncQuestionReply.closing
+        XCTAssertTrue(CodexAsyncQuestionReply.isSkip(emptyReply))
+        XCTAssertNil(CodexAsyncQuestionReply.answers(in: emptyReply))
+        let recordedWhileWorking = presentation([turn("turn-1", status: "inProgress", items: [
+            user("u1", "Get the archive"), first, user("u2", emptyReply)
+        ])])
+        let running = try XCTUnwrap(recordedWhileWorking.turns.last)
+        XCTAssertEqual(running.actions.questionsToAnswer, [])
+        XCTAssertFalse((running.prompt + running.work).contains { $0.id == "u2" }, "a recorded empty reply draws no bubble")
+        let recordedState = thread([
+            turn("turn-1", status: "completed", items: [user("u1", "Get the archive"), first]),
+            turn("turn-2", status: "completed", items: [user("u2", emptyReply), answer("m2", "Skipping those.")])
+        ])
+        let recordedAsTurn = CodexConversationProjection.presentation(
+            recordedState, workspaceURL: URL(filePath: "/Users/me/yardlet"), historySelection: nil)
+        XCTAssertTrue(recordedAsTurn.turns.allSatisfy { $0.actions.questionsToAnswer.isEmpty })
+        XCTAssertNil(recordedAsTurn.turns.first?.actions.answeredQuestions)
+        XCTAssertEqual(recordedAsTurn.turns.last?.prompt, [])
+        XCTAssertNil(recordedAsTurn.turns.last?.actions.editDraft)
+
+        let snapshot = CodexTranscriptSnapshotProjection.entries(from: recordedState)
+        XCTAssertFalse(snapshot.contains { if case let .user(text, _) = $0.content { text.contains(CodexAsyncQuestionReply.opening) }
+                                           else { false } }, "a snapshot keeps no empty reply")
+        var builder = TranscriptBuilder()
+        builder.appendUser("Get the archive")
+        builder.appendUser(emptyReply)
+        let kept = TranscriptConversationProjection.presentation(from: builder.entries, harness: .codex, status: .ready,
+                                                                 latestTurnIsComplete: true)
+        let sent = kept.turns.flatMap { ($0.prompt + $0.work).compactMap(\.sentText) }
+        XCTAssertEqual(sent, ["Get the archive"], "an archived or detached Codex transcript draws no empty reply")
     }
 
     private func thread(_ turns: [CodexTurnState]) -> CodexTaskState {

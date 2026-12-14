@@ -1,73 +1,50 @@
 import Foundation
 
-/// The turns Antigravity starts on its own, read from the conversation's log.
-///
-/// When a subagent or a background task the agent left running ends, the CLI writes a system message
-/// into the conversation and the agent answers it, with no request from anyone. `agy acp` streams a
-/// conversation only while a `session/prompt` runs, so no client hears of that turn until its next
-/// prompt, and then the steps it held come first on that prompt's stream. The conversation's log has
-/// them as they happen (`AntigravityConversationStore`), so between prompts the adapter reads what
-/// is added to it, and an agent's turn runs, answers and ends in Yardlet as any turn does. The
-/// repeat on the next prompt's stream is dropped (`AntigravityRedelivery`).
 struct AntigravityAgentTurnFollower: Sendable {
-    /// How long a running turn may add nothing to the log before the task goes back to ready. A step
-    /// that waits for an approval reaches no client between prompts either, and a next prompt is what
-    /// lets it be answered, so a queued message must not wait on it for ever: a turn whose last tool
-    /// call has no result by then ends, saying so, where a step can wait for approval. A tool that is
-    /// merely slow loses nothing: what it adds later runs the turn again.
     static let quietLimit: Duration = .seconds(300)
 
-    /// What a turn that ended on a step with no result says.
     static var waitingStepNotice: String {
         L10n.string("A step may be waiting for approval. Antigravity asks only while it answers a message, so send a message to continue.")
     }
 
     private let store: AntigravityConversationStore
-    private let conversationID: String
+    let conversationID: String
     private let quietLimit: Duration
-    /// Whether a step can wait for an approval: not on a process that approves for itself
-    /// (`ACPProcessLane`).
     var stepsWaitForApproval: Bool
-    /// The last response's step, and its tool calls the log has no result of yet: the CLI writes
-    /// each call's result as the step after the response, in call order, once the call has run.
     private var responseStep: Int64?
     private var callsWithoutResult: [String] = []
-    /// The end of what has been read of the log.
-    private var position: UInt64
-    /// The agent woke since the last prompt: a system message is what wakes it, and any line before
-    /// one belongs to the turn that just ended.
+    private(set) var place: AntigravityLogPlace
+    let followsPrompt: Bool
     private var isAwake = false
-    /// The running turn's lines, which the log's parser reads as one, since a failed call's line
-    /// refers to the response before it, and what of them has been shown.
     private var turnLines = Data()
     private var shown: [UUID: TranscriptEntryContent] = [:]
     private var isRunning = false
-    /// `agy acp` streamed this autonomous turn live over `session/update`, so the log only tracks
-    /// when the turn rests or goes quiet instead of emitting a second copy or expecting redelivery.
     private var streamsLive = false
     private var lastLine: ContinuousClock.Instant
-    /// What was shown from the log, which the next prompt's stream repeats.
     private(set) var redelivery: AntigravityRedelivery
 
-    /// Follows from the log's current end: what is there already reached the client on its prompt's
-    /// stream. `redelivery` is what an earlier prompt's stream had not repeated yet.
     init(
         store: AntigravityConversationStore,
         conversationID: String,
         redelivery: AntigravityRedelivery = AntigravityRedelivery(),
         quietLimit: Duration = Self.quietLimit,
-        stepsWaitForApproval: Bool = true
+        stepsWaitForApproval: Bool = true,
+        place: AntigravityLogPlace? = nil,
+        followsPrompt: Bool = false
     ) {
         self.store = store
         self.conversationID = conversationID
         self.quietLimit = quietLimit
         self.stepsWaitForApproval = stepsWaitForApproval
         self.redelivery = redelivery
+        self.followsPrompt = followsPrompt
         lastLine = .now
-        position = store.transcriptURL(conversationID: conversationID).flatMap(Self.size(of:)) ?? 0
+        self.place = place ?? {
+            let url = store.transcriptURL(conversationID: conversationID)
+            return AntigravityLogPlace(url: url, offset: url.flatMap(Self.size(of:)) ?? 0)
+        }()
     }
 
-    /// Marks that `agy acp` is streaming this autonomous turn live over `session/update`.
     mutating func noteLiveStream(at now: ContinuousClock.Instant = .now) -> [HarnessEventPayload] {
         streamsLive = true
         lastLine = now
@@ -76,19 +53,42 @@ struct AntigravityAgentTurnFollower: Sendable {
         return [.sessionStatusChanged(.running)]
     }
 
-    /// What the log added, as the events of the agent's turn.
+    mutating func compactions() -> [HarnessEventPayload] {
+        let marker = Data("CHECKPOINT".utf8)
+        return newLines().compactMap { line in
+            guard line.range(of: marker) != nil,
+                  let record = try? JSONDecoder().decode(JSONValue.self, from: line),
+                  record["type"]?.stringValue == "CHECKPOINT" else { return nil }
+            return AntigravityTranscriptParser.compaction(from: record).map(HarnessEventPayload.contextCompaction)
+        }
+    }
+
     mutating func read(at now: ContinuousClock.Instant = .now) -> [HarnessEventPayload] {
+        guard !followsPrompt else { return compactions() }
         let lines = newLines()
         guard !lines.isEmpty else { return settleIfQuiet(at: now) }
         var atRest: Bool?
+        var outside: [HarnessEventPayload] = []
+        var live: [HarnessEventPayload] = []
         for line in lines {
             guard let record = try? JSONDecoder().decode(JSONValue.self, from: line),
                   let type = record["type"]?.stringValue else { continue }
             isAwake = isAwake || type == "SYSTEM_MESSAGE"
+            let inTurn = isAwake && (isRunning || atRest != nil)
+            if type == "CHECKPOINT", !inTurn || streamsLive {
+                if inTurn { atRest = atRest ?? false }
+                if let compaction = AntigravityTranscriptParser.compaction(from: record) {
+                    if inTurn { live.append(.contextCompaction(compaction)) } else { outside.append(.contextCompaction(compaction)) }
+                }
+                continue
+            }
             guard isAwake else { continue }
             turnLines.append(line)
             turnLines.append(0x0A)
-            guard type != "CHECKPOINT" else { continue }
+            guard type != "CHECKPOINT" else {
+                atRest = atRest ?? false
+                continue
+            }
             let calls = record["tool_calls"]?.arrayValue ?? []
             if type == "PLANNER_RESPONSE" {
                 responseStep = record["step_index"]?.integerValue
@@ -98,9 +98,9 @@ struct AntigravityAgentTurnFollower: Sendable {
             }
             atRest = type == "PLANNER_RESPONSE" && calls.isEmpty
         }
-        guard let atRest else { return [] }
+        guard let atRest else { return outside }
         lastLine = now
-        var payloads: [HarnessEventPayload] = isRunning ? [] : [.sessionStatusChanged(.running)]
+        var payloads: [HarnessEventPayload] = outside + (isRunning ? [] : [.sessionStatusChanged(.running)]) + live
         isRunning = true
         if !streamsLive {
             for entry in AntigravityTranscriptParser.entries(conversationID: conversationID, jsonl: turnLines)
@@ -117,6 +117,8 @@ struct AntigravityAgentTurnFollower: Sendable {
                 case let .activity(activity, _):
                     if isNew { redelivery.expectToolCall() }
                     payloads.append(.activityCompleted(activity))
+                case let .compaction(compaction):
+                    if isNew { payloads.append(.contextCompaction(compaction)) }
                 default:
                     break
                 }
@@ -125,7 +127,6 @@ struct AntigravityAgentTurnFollower: Sendable {
         return atRest ? payloads + endTurn() : payloads
     }
 
-    /// Ends a running turn the person stopped.
     mutating func stop() -> [HarnessEventPayload] {
         isRunning ? endTurn() : []
     }
@@ -138,10 +139,6 @@ struct AntigravityAgentTurnFollower: Sendable {
         return [.turnCompleted, .sessionStatusChanged(.ready)]
     }
 
-    /// A turn quiet for `quietLimit` leaves the task ready. One stopped on a tool call that has no
-    /// result, where a step can wait for approval, ends as any turn does, which also tells a task
-    /// waiting on this one that it has stopped, with a row saying why. It is no failure: the step may
-    /// only be slow.
     private mutating func settleIfQuiet(at now: ContinuousClock.Instant) -> [HarnessEventPayload] {
         guard isRunning, lastLine.duration(to: now) >= quietLimit else { return [] }
         guard stepsWaitForApproval, let call = callsWithoutResult.first else {
@@ -159,18 +156,22 @@ struct AntigravityAgentTurnFollower: Sendable {
         return [.activityCompleted(row)] + endTurn()
     }
 
-    /// The whole lines past `position`. The CLI only adds to the log; a line still being written waits
-    /// for the next read.
     private mutating func newLines() -> [Data] {
         guard let url = store.transcriptURL(conversationID: conversationID),
-              let size = Self.size(of: url), size > position,
-              let handle = try? FileHandle(forReadingFrom: url) else { return [] }
+              let size = Self.size(of: url) else { return [] }
+        if place.url == nil {
+            place = AntigravityLogPlace(url: url, offset: 0)
+        } else if place.url != url || size < place.offset {
+            place = AntigravityLogPlace(url: url, offset: size)
+            return []
+        }
+        guard size > place.offset, let handle = try? FileHandle(forReadingFrom: url) else { return [] }
         defer { try? handle.close() }
-        guard (try? handle.seek(toOffset: position)) != nil,
+        guard (try? handle.seek(toOffset: place.offset)) != nil,
               let data = try? handle.readToEnd(),
               let end = data.lastIndex(of: 0x0A) else { return [] }
         let whole = data[..<end]
-        position += UInt64(whole.count + 1)
+        place.offset += UInt64(whole.count + 1)
         return whole.split(separator: 0x0A, omittingEmptySubsequences: true).map { Data($0) }
     }
 
@@ -180,11 +181,11 @@ struct AntigravityAgentTurnFollower: Sendable {
     }
 }
 
-/// What the log showed of an agent's turn and the next prompt's stream sends again, before that
-/// prompt's own steps. Thoughts and answers are the log's words exactly, and tool calls come in the
-/// log's order under IDs the log does not have, so each is recognised as the next one expected.
-/// Anything else ends the matching: a repeat that is not recognised shows twice, and the turn's own
-/// steps are never dropped.
+struct AntigravityLogPlace: Equatable, Sendable {
+    var url: URL?
+    var offset: UInt64
+}
+
 struct AntigravityRedelivery: Equatable, Sendable {
     private var thoughts: [String] = []
     private var answers: [String] = []
@@ -195,7 +196,6 @@ struct AntigravityRedelivery: Equatable, Sendable {
     mutating func expect(answer: String) { answers.append(answer) }
     mutating func expectToolCall() { toolCalls += 1 }
 
-    /// Whether `update` repeats what was shown, and goes no further.
     mutating func absorbs(_ update: JSONValue) -> Bool {
         switch update["sessionUpdate"]?.stringValue {
         case "agent_thought_chunk":
@@ -214,8 +214,6 @@ struct AntigravityRedelivery: Equatable, Sendable {
         }
     }
 
-    /// Takes `chunk` off the first expected text. A completed step comes as one chunk and a text may
-    /// come in several; the log's words are trimmed where the stream's may not be.
     private static func take(_ chunk: String?, from expected: inout [String]) -> Bool {
         guard let chunk, let first = expected.first else { return false }
         let candidates = [

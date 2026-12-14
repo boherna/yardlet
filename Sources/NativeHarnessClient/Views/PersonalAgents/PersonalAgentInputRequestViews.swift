@@ -1,22 +1,19 @@
 import SwiftUI
 
-/// What the conversation's request cards and option questions ask of their window.
 struct PersonalAgentRequestActions {
     var respond: (PersonalAgentInputRequest, DotsInputResult) -> Void = { _, _ in }
     var check: (PersonalAgentInputRequest) -> Void = { _ in }
     var choose: (_ messageID: String, _ index: Int) -> Void = { _, _ in }
     var retryOption: () -> Void = {}
+    var openLink: (URL) -> Bool = { _ in false }
 }
 
-/// An input request in a dot's message, where the message asks it: an approval to allow or deny, a
-/// form to fill in, or a request Yardlet shows but cannot answer, with a way to the dot's own page.
-/// It is drawn as the coding task's request card is, and answers only through its own buttons: a
-/// reply in the conversation never answers it.
 struct PersonalAgentRequestCard: View {
     @Environment(\.yardletInterfaceScale) private var interfaceScale
     @Bindable var item: PersonalAgentInputRequest
     let actions: PersonalAgentRequestActions
     var openWeb: (() -> Void)?
+    @State private var linkFailed: URL?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -32,10 +29,6 @@ struct PersonalAgentRequestCard: View {
     private var phase: PersonalAgentInputRequest.Phase { item.phase }
     private var isWaiting: Bool { phase == .answerable || phase == .sending }
 
-    // MARK: - Header
-
-    /// How the request stands, in the secondary colour with its symbol, over what it asks, as the coding task's
-    /// card heads itself.
     private var header: some View {
         VStack(alignment: .leading, spacing: 2) {
             Label(stateTitle, systemImage: icon)
@@ -72,7 +65,7 @@ struct PersonalAgentRequestCard: View {
         case .closed(.allowed): isQuestion ? L10n.string("Answered") : L10n.string("Allowed")
         case .closed(.denied): isQuestion ? L10n.string("Declined") : L10n.string("Denied")
         case .closed(.answered), .closed(.resolved): L10n.string("Resolved")
-        case .closed(.expired): L10n.string("Expired")
+        case .closed(.expired), .closed(.lapsed): L10n.string("Expired")
         case .unconfirmed: L10n.string("Status unknown")
         default:
             switch item.request.kind {
@@ -87,7 +80,7 @@ struct PersonalAgentRequestCard: View {
         switch phase {
         case .closed(.allowed), .closed(.answered), .closed(.resolved): "checkmark.circle"
         case .closed(.denied): "xmark.circle"
-        case .closed(.expired): "clock"
+        case .closed(.expired), .closed(.lapsed): "clock"
         case .unconfirmed: "questionmark.circle"
         default:
             switch item.request.kind {
@@ -97,8 +90,6 @@ struct PersonalAgentRequestCard: View {
             }
         }
     }
-
-    // MARK: - What is asked
 
     @ViewBuilder
     private var content: some View {
@@ -110,10 +101,30 @@ struct PersonalAgentRequestCard: View {
                 EmptyView()
             } else {
                 CodexMCPElicitationFormView(form: form, input: $item.formInput, isAnswerable: phase == .answerable)
+                if item.isSecureForm {
+                    caution(L10n.string("What you type here stays only in memory. Yardlet clears it when you send, cancel or leave this conversation."),
+                            systemImage: "lock", color: .secondary)
+                }
             }
         case let .unsupported(request):
             if let detail = request.detail, !detail.isEmpty { bodyText(detail) }
-            note(Self.reason(request.reason))
+            if request.reason == .link, let link = PersonalAgentHandoff.url(request.link) {
+                note(L10n.string("This request continues on a web page. Open it in your browser, finish there, then come back."))
+                detailRow(L10n.string("Site"), link.host() ?? link.absoluteString)
+                Button(L10n.string("Open in Browser")) { linkFailed = actions.openLink(link) ? nil : link }
+                    .buttonStyle(.bordered)
+                    .parityPointer()
+                    .accessibilityLabel(L10n.string("Open in Browser"))
+                if let linkFailed {
+                    Text(L10n.format("Could not open %@.", linkFailed.host() ?? linkFailed.absoluteString))
+                        .font(.yardlet(.caption, scale: interfaceScale)).foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else if request.reason == .link, request.link != nil {
+                note(L10n.string("This request opens a link that isn't a secure https address, so Yardlet doesn't open it."))
+            } else {
+                note(Self.reason(request.reason))
+            }
             if let openWeb {
                 Button(L10n.string("Open This Dot on the Web"), action: openWeb)
                     .parityLinkButton()
@@ -138,6 +149,7 @@ struct PersonalAgentRequestCard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(ParityTheme.subtleFill, in: RoundedRectangle(cornerRadius: 8))
         }
+        if isWaiting, !item.changes.isEmpty { changesBlock(item.changes) }
         if approval.presentation.isHighRisk, isWaiting {
             Label(L10n.string("Check the details before allowing this."), systemImage: "exclamationmark.triangle.fill")
                 .font(.yardlet(.caption, scale: interfaceScale))
@@ -147,6 +159,11 @@ struct PersonalAgentRequestCard: View {
             note(L10n.string("Yardlet can't confirm what this change would do, so it can't be allowed here. You can deny it, or open the dot on the web."))
         } else if approval.isExecutionBound, isWaiting {
             note(L10n.string("This change runs once. Allowing it can't be remembered."))
+        } else if isWaiting, !approval.persist.isEmpty, item.offeredPersist.isEmpty {
+            caution(item.changes.isEmpty
+                    ? L10n.string("This sends, pays, deletes or changes access, so it can only be allowed once.")
+                    : L10n.string("The details changed, so this needs a new answer and can only be allowed once."),
+                    systemImage: "lock", color: .secondary)
         }
         if let parameters = approval.parameters {
             DisclosureGroup(L10n.string("Full parameters")) {
@@ -160,6 +177,63 @@ struct PersonalAgentRequestCard: View {
             }
             .font(.yardlet(.caption, scale: interfaceScale))
             .foregroundStyle(.secondary)
+        }
+    }
+
+    private func changesBlock(_ changes: [PersonalAgentApprovalPolicy.Change]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label(L10n.string("Changed since you last allowed this"), systemImage: "exclamationmark.triangle.fill")
+                .font(.yardlet(.caption, scale: interfaceScale).weight(.semibold))
+                .foregroundStyle(.orange)
+            ForEach(changes) { change in
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(change.name)
+                        .font(.yardlet(.caption2, scale: interfaceScale).weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(change.before ?? L10n.string("None"))
+                            .strikethrough(change.before != nil)
+                            .foregroundStyle(.secondary)
+                        Image(systemName: "arrow.right").foregroundStyle(.secondary).accessibilityHidden(true)
+                        Text(change.after ?? L10n.string("Removed")).fontWeight(.semibold)
+                        if let difference = change.difference {
+                            Text(difference).fontWeight(.semibold).foregroundStyle(.orange)
+                        }
+                    }
+                    .font(.system(.caption, design: .monospaced)).fontDesign(nil)
+                    .textSelection(.enabled)
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.orange.opacity(0.35)))
+    }
+
+    private func caution(_ text: String, systemImage: String, color: Color) -> some View {
+        Label {
+            Text(text).fixedSize(horizontal: false, vertical: true)
+        } icon: {
+            Image(systemName: systemImage)
+        }
+        .font(.yardlet(.caption, scale: interfaceScale))
+        .foregroundStyle(color)
+    }
+
+    @ViewBuilder
+    private var deadlineNote: some View {
+        if let deadline = item.deadline, phase == .answerable {
+            TimelineView(.periodic(from: .now, by: 30)) { context in
+                let minutes = Int((deadline.timeIntervalSince(context.date) / 60).rounded(.up))
+                caution(minutes <= 1 ? L10n.string("Expires in less than a minute")
+                        : L10n.format("Expires in %lld min", Int64(minutes)), systemImage: "timer", color: .secondary)
+            }
+        } else if phase == .closed(.lapsed) {
+            note(item.deadlineIsProviders
+                 ? L10n.string("The time to answer this request has run out, so Yardlet no longer takes an answer. Nothing was sent.")
+                 : L10n.string("Yardlet stops taking answers 30 minutes after a request arrives, so an old request isn't answered by mistake. Nothing was sent."))
         }
     }
 
@@ -205,13 +279,12 @@ struct PersonalAgentRequestCard: View {
         }
     }
 
-    // MARK: - Answers
-
     @ViewBuilder
     private var footer: some View {
         if case .unsupported = item.request.kind {
             EmptyView()
         } else {
+            deadlineNote
             switch phase {
             case .answerable, .sending:
                 if let attempt = item.attempt { attemptNote(attempt) }
@@ -240,7 +313,6 @@ struct PersonalAgentRequestCard: View {
         return Text(text).font(.yardlet(.caption, scale: interfaceScale)).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
     }
 
-    /// Why the request cannot be answered now, and a way to read it again; nothing is sent from here.
     private func statusRow(_ text: String) -> some View {
         HStack(spacing: 8) {
             note(text)
@@ -266,10 +338,10 @@ struct PersonalAgentRequestCard: View {
         case let .approval(approval):
             var answers = [Answer(id: "deny", title: L10n.string("Deny"), result: approval.deny, role: .destructive)]
             if let cancel = approval.cancel { answers.append(.init(id: "cancel", title: L10n.string("Cancel"), result: cancel)) }
-            if approval.persist.contains(.always), let allow = approval.allow(.always) {
+            if item.offeredPersist.contains(.always), let allow = approval.allow(.always) {
                 answers.append(.init(id: "always", title: L10n.string("Always allow"), result: allow))
             }
-            if approval.persist.contains(.session), let allow = approval.allow(.session) {
+            if item.offeredPersist.contains(.session), let allow = approval.allow(.session) {
                 answers.append(.init(id: "session", title: L10n.string("Allow this conversation"), result: allow))
             }
             let once = approval.family == .tool || !approval.persist.isEmpty
@@ -322,14 +394,9 @@ struct PersonalAgentRequestCard: View {
     }
 }
 
-/// The state of option answers above the editor, when the question view cannot show it: an answer
-/// that could not be saved or read, which locks the options until it is, or a waiting answer whose
-/// question is no longer shown, deleted or without its options. It names neither question nor answer,
-/// and sends nothing.
 struct PersonalAgentOptionAnswerStatus: View {
     @Environment(\.yardletInterfaceScale) private var interfaceScale
     @Bindable var reply: PersonalAgentOptionReply
-    /// Whether the waiting answer's question is shown, with its own way to stop waiting.
     let showsQuestion: Bool
     let actions: PersonalAgentRequestActions
     @State private var confirming: PersonalAgentConfirmation?
@@ -343,7 +410,6 @@ struct PersonalAgentOptionAnswerStatus: View {
             if reply.needsRecovery {
                 Button(L10n.string("Keep as a backup")) { ask(.keepUnreadableAnswer) }
             } else if reply.storageFailed {
-                // Saving again sends nothing; it only lets the options take an answer again.
                 Button(L10n.string("Try again")) { reply.retrySave() }
             }
             if reply.pending != nil, !showsQuestion {
@@ -376,16 +442,12 @@ struct PersonalAgentOptionAnswerStatus: View {
     }
 }
 
-/// What the person confirms before an option answer is let go.
 enum PersonalAgentConfirmation: Identifiable, Hashable {
-    /// Stops waiting for the answer with this request identity, which may already have arrived.
     case stopWaiting(String)
-    /// Keeps an unreadable saved answer as a backup, then starts with none.
     case keepUnreadableAnswer
     var id: Self { self }
 }
 
-/// The confirmation every way to let an option answer go passes through.
 struct PersonalAgentConfirmationAlert: ViewModifier {
     @Binding var confirming: PersonalAgentConfirmation?
     let confirm: @MainActor (PersonalAgentConfirmation) -> Void
@@ -413,8 +475,6 @@ struct PersonalAgentConfirmationAlert: ViewModifier {
     }
 }
 
-/// Where a render receives a request to confirm, instead of an alert on a window that is never shown;
-/// `confirm` runs only if the render confirms.
 @MainActor
 struct PersonalAgentConfirmationPrompt {
     var ask: @MainActor (_ confirmation: PersonalAgentConfirmation, _ confirm: @escaping @MainActor () -> Void) -> Void
@@ -431,13 +491,10 @@ extension EnvironmentValues {
     }
 }
 
-/// A dot's question with options under its message. Choosing one sends its exact text as a reply to
-/// the question, after reading the question again; the draft in the editor is left as it is.
 struct PersonalAgentOptionQuestion: View {
     @Environment(\.yardletInterfaceScale) private var interfaceScale
     let messageID: String
     let picker: DotsOptionPicker
-    /// The option the provider records, or a reply chose.
     let chosen: Int?
     let isAnswered: Bool
     @Bindable var reply: PersonalAgentOptionReply
@@ -445,7 +502,6 @@ struct PersonalAgentOptionQuestion: View {
     @State private var confirming: PersonalAgentConfirmation?
     @Environment(\.personalAgentConfirmationPrompt) private var prompt
 
-    /// Whether the waiting answer is this question's.
     private var waitsHere: Bool { reply.pending?.replyToMessageID == messageID }
     private var isEnabled: Bool { !isAnswered && reply.pending == nil && !reply.isSending && !reply.storageFailed }
 
@@ -500,7 +556,6 @@ struct PersonalAgentOptionQuestion: View {
                 HStack {
                     Button(L10n.string("Send the same answer again"), action: actions.retryOption)
                     Button(L10n.string("Stop waiting")) {
-                        // The answer stopped is the one waiting when the person asked, bound to this reply.
                         guard let id = reply.pending?.requestID else { return }
                         if let prompt { prompt.ask(.stopWaiting(id)) { [reply] in reply.discard(requestID: id) } }
                         else { confirming = .stopWaiting(id) }

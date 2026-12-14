@@ -1,15 +1,10 @@
 import SwiftUI
 import YardletRemote
 
-/// ⌘K in another Mac's window (docs/REMOTE_PROTOCOL.md §18): the local palette's commands that this window carries out
-/// through the host, read from the window's own Task and View menu commands (`YardletTaskCommandSet`), and the host's
-/// tasks. What acts on this Mac alone (importing conversations, harnesses, task resource usage, Show in Finder, split
-/// views) stays out, as the window's menus leave it out; so does an action the host does not advertise.
 @MainActor
 struct RemoteCommandPalette {
     let model: RemoteHostModel
     let commands: YardletTaskCommandSet
-    /// Whether the shown task's session rail is on, which its item names.
     let showsRail: Bool
 
     private var shownSession: SessionRecord? {
@@ -62,12 +57,18 @@ struct RemoteCommandPalette {
             items.append(CommandPaletteItem(
                 id: "settings", title: L10n.string("Settings"), subtitle: L10n.format("Change %@'s settings.", model.name),
                 systemName: "gearshape.2", shortcut: MacShortcut.settings.binding, action: { [model] in model.openSettings() }))
+            let sections = model.hostSettingsSections
+            for section in [SettingsSection.usage, .accounts] where sections.contains(section) {
+                items.append(CommandPaletteItem(
+                    id: "settings-\(section.rawValue)", title: section.title,
+                    subtitle: L10n.format("Change %@'s settings.", model.name), systemName: section.systemName,
+                    action: { [model] in model.openSettings(section: section.rawValue) }))
+            }
         }
         if let session = shownSession { items += taskItems(session) }
         return items
     }
 
-    /// The shown task's commands, as the local palette lists them for its task.
     private func taskItems(_ session: SessionRecord) -> [CommandPaletteItem] {
         var items: [CommandPaletteItem] = []
         let header = model.taskHeaderActions
@@ -101,7 +102,6 @@ struct RemoteCommandPalette {
                                             action: { open(session) }))
         }
         if model.taskActions {
-            // One command per project the task can move to, as the local palette lists them.
             for command in TaskProjectMove.commands(header.projectMoveOptions(session)) {
                 items.append(CommandPaletteItem(id: "\(command.id)-\(session.id)", title: command.title,
                                                 subtitle: session.title,
@@ -112,8 +112,6 @@ struct RemoteCommandPalette {
         return items
     }
 
-    /// The host's tasks ⌘K finds: those its sidebar lists, most recent first, without the one on screen, each opening as
-    /// its row does.
     var tasks: [CommandPaletteItem] {
         let mirror = model.sidebar
         let names = Dictionary(mirror.groups.flatMap { group in group.sessions.map { ($0.id, group.displayName) } },

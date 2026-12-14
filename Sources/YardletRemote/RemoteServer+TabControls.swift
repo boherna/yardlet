@@ -1,8 +1,6 @@
 import Foundation
 
 extension RemoteServer {
-    /// Address and close actions, and answers to a site's permission prompt, share the watched task's revocable permit
-    /// and bounded input queue. A permission prompt is answered only on the tab whose page the connection watches.
     func tabControl(_ requestID: String, request: RemoteRequest, on id: UUID) {
         let device = connections[id]?.deviceID
         guard let watch = tabs.watches[id], watch.taskID == request.taskID else {
@@ -10,7 +8,11 @@ extension RemoteServer {
             auditTabControl(request, device: device, result: RemoteErrorCode.notAllowed.rawValue)
             return
         }
-        if case let .answerTabPermission(_, tabID, _, _) = request, watch.tabID != tabID {
+        let watchedTabOnly: String? = switch request {
+        case let .answerTabPermission(_, tabID, _, _), let .takeTabControl(_, tabID): tabID
+        default: nil
+        }
+        if let tabID = watchedTabOnly, watch.tabID != tabID {
             respond(.failure(requestID, RemoteError(.notAllowed, "Watch the tab first")), to: id)
             auditTabControl(request, device: device, result: RemoteErrorCode.notAllowed.rawValue)
             return
@@ -46,6 +48,10 @@ extension RemoteServer {
                 if let error = await bridge.closeTab(taskID: taskID, tabID: tabID, permit: permit) {
                     response = .failure(requestID, error)
                 }
+            case let .takeTabControl(taskID, tabID):
+                if let error = await bridge.takeTabControl(taskID: taskID, tabID: tabID, permit: permit) {
+                    response = .failure(requestID, error)
+                }
             case let .answerTabPermission(taskID, tabID, prompt, answer):
                 switch await bridge.answerTabPermission(taskID: taskID, tabID: tabID, prompt: prompt, answer: answer,
                                                         permit: permit) {
@@ -59,9 +65,6 @@ extension RemoteServer {
         auditTabControl(request, device: device, result: response.error?.code.rawValue ?? "ok", answered: answered)
     }
 
-    /// The request's type, task and result; for a permission answer also the answer and the prompt's origin and
-    /// permissions, never the address or the page. A refusal a client can repeat at will is written at most once a
-    /// minute per device, request, task and result (§4.4).
     private func auditTabControl(_ request: RemoteRequest, device: String?, result: String,
                                  answered: RemoteTabPermission? = nil) {
         let time = now()

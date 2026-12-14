@@ -1,10 +1,8 @@
 import Foundation
+import YardletRemote
 
-/// A browser tab the agent hands to the person (`browser_handoff`, docs/AGENT_BROWSER_TOOLS.md, "Tools"): the task's side panel shows the
-/// tab, with the agent's reason and Done and Decline in a bar above the page, and a notification tells the person; a
-/// click opens the task with its panel on the tab. The notification goes when the handoff ends.
 extension AppModel: BrowserHandoffPresenting {
-    func handoffStarted(session: UUID, tabKey: UUID?, reason: String, notice: String) {
+    func handoffStarted(session: UUID, tabKey: UUID?, reason: String, notice: String, code: BrowserHandoffCode?) {
         if let tabKey {
             let workspace = taskWorkspaces.state(for: session)
             workspace.setPanels(TaskSurfaceNavigationProjection.showing(
@@ -12,7 +10,8 @@ extension AppModel: BrowserHandoffPresenting {
         }
         let title = store.sessions.first { $0.id == session }?.title ?? ""
         BrowserHandoffNotices.pending.insert(notice)
-        browserHandoffWaits[session, default: []].append(BrowserHandoffWait(notice: notice, tabKey: tabKey, reason: reason))
+        browserHandoffWaits[session, default: []].append(BrowserHandoffWait(notice: notice, tabKey: tabKey, reason: reason,
+                                                                            code: code))
         Task {
             guard (await systemNotificationCenter.authorization()).isDeliverable,
                   BrowserHandoffNotices.pending.contains(notice) else { return }
@@ -20,7 +19,6 @@ extension AppModel: BrowserHandoffPresenting {
                 title: L10n.string("The agent needs you in the browser"),
                 body: title.isEmpty ? reason : "\(title): \(reason)",
                 identifier: notice, target: SystemNotificationTarget(sessionID: session, browserTab: tabKey)))
-            // The handoff may have ended while the notification was on its way.
             if !BrowserHandoffNotices.pending.contains(notice) {
                 systemNotificationCenter.removeNotifications(identifiers: [notice])
             }
@@ -36,18 +34,11 @@ extension AppModel: BrowserHandoffPresenting {
         }
     }
 
-    /// The person's answer to a handoff from elsewhere than the tab's bar (the phone remote): the bar's own answer, to
-    /// the tab it is over, which ends the wait and its notification as the bar does. False when the tab is gone or
-    /// already answered.
     func answerBrowserHandoff(_ notice: String, done: Bool, in session: UUID) -> Bool {
-        // The agent's ask to keep a two-factor setup (docs/BROWSER_VAULT_DESIGN.md §20): I'm done saves it where the
-        // panel's bar suggests, Decline is its Not Now.
         answerBrowserWait(notice, in: session, handoff: done ? .done : .declined,
                           setupAsk: done ? .save(.suggested) : .declined)
     }
 
-    /// The person sent the task a message while its tabs wait on them (`answerWaits(_:forPersonsMessageIn:)`): each wait ends
-    /// as that message, so the agent's call returns and the message reaches it, as the bar's Decline would end it.
     func endBrowserWaitsForPersonsMessage(in session: UUID) {
         for wait in browserHandoffWaits[session] ?? [] {
             answerBrowserWait(wait.notice, in: session, handoff: .personSentMessage, setupAsk: .personSentMessage)
@@ -70,9 +61,73 @@ extension AppModel: BrowserHandoffPresenting {
         return true
     }
 
-    /// The site the handed-over tab shows, by its host.
+    func handoffEndedAfterTurn(_ handoff: BrowserHandoff.ID, answer: BrowserHandoff.Answer, in tab: BrowserTab) {
+        handoffEnded(notice: BrowserAgentTools.handoffNotice(handoff))
+        let entered: String? = if case .codeEntered(let site) = answer { site } else { nil }
+        guard answer == .done || answer == .declined || entered != nil, let session = tab.session,
+              let task = store.sessions.first(where: { $0.id == session }), task.status == .ready,
+              !followUps.queue(for: session).contains(where: { $0.state != .failed }) else { return }
+        let scrub = { (text: String) in self.agentTools?.scrubBrowserText(text) ?? VaultSetupText.scrub(CredentialText.scrub(text)) }
+        let notice: YardletSystemNotice
+        if let entered {
+            notice = .handoffCodeEntered(scrub(entered))
+        } else if answer == .done {
+            let address = tab.currentURL.flatMap { current -> String? in
+                guard !current.isEmpty else { return nil }
+                guard let client = browserWaitSource else { return current }
+                return client.shownAddress(current)
+            }
+            notice = .handoffDone(address: address.map(scrub), title: scrub(tab.title))
+        } else {
+            notice = .browserHandoffDeclined
+        }
+        Task { _ = await deliverMessage(.systemNotice(notice), to: task) }
+    }
+
+    func endBrowserHandoffsAfterTurn(in session: UUID) {
+        guard browserHandoffWaits[session] != nil else { return }
+        let tabs = taskWorkspaces.state(for: session).browserClient?.tabs(forSession: session) ?? []
+        for tab in tabs where tab.handoff?.outlivedTurn == true { tab.answerHandoff(.turnEnded) }
+    }
+
     func browserHandoffSite(_ wait: BrowserHandoffWait, in session: UUID) -> String? {
-        handoffTab(wait, in: session).flatMap { URL(string: $0.lastPageURL ?? "")?.host() }
+        if let field = wait.code?.remoteField { return field.site }
+        return handoffTab(wait, in: session).flatMap { URL(string: $0.lastPageURL ?? "")?.host() }
+    }
+
+    func fillHandoffCode(_ notice: String, tab: BrowserTab, code: String,
+                         in session: UUID) async -> Result<String, BrowserHandoffCodeRefusal> {
+        guard let code = RemoteOneTimeCode.normalized(code),
+              let wait = browserHandoffWaits[session]?.first(where: { $0.notice == notice }),
+              let binding = wait.code, binding.isLive(), tab.session == session, !tab.isClosed,
+              wait.tabKey.map({ $0 == tab.key }) ?? true,
+              let handoff = tab.handoff, handoff.answer == nil,
+              notice == BrowserAgentTools.handoffNotice(handoff.id) else { return .failure(.ended) }
+        guard !binding.claimed else { return .failure(.used) }
+        setHandoffCodeClaimed(true, notice, in: session)
+        func refuse(_ refusal: BrowserHandoffCodeRefusal) -> Result<String, BrowserHandoffCodeRefusal> {
+            setHandoffCodeClaimed(false, notice, in: session)
+            return .failure(refusal)
+        }
+        guard let frame = try? await VaultPageScripts.mainFrame(tab.devTools, timeout: .seconds(5)) else {
+            return refuse(.ended)
+        }
+        guard BrowserHandoffCode.boundOrigin(frame.origin) == binding.origin else { return refuse(.siteChanged) }
+        guard await VaultPageScripts.hasCodeField(tab.devTools, timeout: .seconds(5)) else { return refuse(.noCodeField) }
+        guard binding.isLive(), !tab.isClosed, tab.session == session, tab.handoff?.id == handoff.id, tab.handoff?.answer == nil,
+              browserHandoffWaits[session]?.contains(where: { $0.notice == notice }) == true else { return refuse(.ended) }
+        agentTools?.noteVaultValues([code])
+        guard await VaultPageScripts.fillCode(tab.devTools, frame: frame, fills: tab.vaultFills, code: code) else {
+            return .failure(.notFilled)
+        }
+        if tab.handoff?.id == handoff.id { tab.answerHandoff(.codeEntered(site: binding.site)) }
+        handoffEnded(notice: notice)
+        return .success(binding.origin)
+    }
+
+    private func setHandoffCodeClaimed(_ claimed: Bool, _ notice: String, in session: UUID) {
+        guard let index = browserHandoffWaits[session]?.firstIndex(where: { $0.notice == notice }) else { return }
+        browserHandoffWaits[session]?[index].code?.claimed = claimed
     }
 
     private func handoffTab(_ wait: BrowserHandoffWait, in session: UUID) -> BrowserTab? {
@@ -87,9 +142,6 @@ extension AppModel: BrowserHandoffPresenting {
 }
 
 extension AppModel {
-    /// A task's panel shows its browser tab `tabKey`: a tab that waits on the person while the task's panel is not on
-    /// screen, so the person finds its window or dialog when they come to the task, as `browser_handoff` leaves it;
-    /// and a click on such a tab's notification. The task in front stays.
     func showBrowserTab(_ tabKey: UUID, under session: UUID) {
         let workspace = taskWorkspaces.state(for: session)
         workspace.setPanels(TaskSurfaceNavigationProjection.showing(
@@ -97,14 +149,13 @@ extension AppModel {
     }
 }
 
-/// A tab the agent handed to the person and waits on: its notification's name, the tab, and the agent's reason.
 struct BrowserHandoffWait: Equatable, Sendable {
     let notice: String
     let tabKey: UUID?
     let reason: String
+    var code: BrowserHandoffCode?
 }
 
-/// The handoffs whose notification may still be shown.
 @MainActor
 enum BrowserHandoffNotices {
     static var pending: Set<String> = []

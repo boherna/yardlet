@@ -11,7 +11,7 @@ final class TranscriptReadingTests: XCTestCase {
         XCTAssertTrue(first.hasMore)
         let expanded = TranscriptRenderWindow(text: source, characterLimit: 64_000, lineLimit: 160)
         XCTAssertEqual(expanded.text, lines.prefix(160).joined(separator: "\r\n") + "\n\n…")
-        let all = TranscriptRenderWindow(text: source, characterLimit: 128_000, lineLimit: 3000)
+        let all = TranscriptRenderWindow(text: source, characterLimit: 32_000, showsAll: true)
         XCTAssertEqual(all.text, source)
         XCTAssertFalse(all.hasMore)
         XCTAssertTrue(all.isWindowed)
@@ -44,6 +44,43 @@ final class TranscriptReadingTests: XCTestCase {
         XCTAssertEqual(TranscriptRecoveryProjection.errorSummary("{\"error\":{\"message\":\"Nested failure\"}}"), "Nested failure")
         let unicode = String(repeating: "👩🏽‍💻", count: 310)
         XCTAssertEqual(TranscriptRecoveryProjection.errorSummary(unicode), String(unicode.prefix(300)) + "…")
+    }
+
+    func testErrorCardsDistinguishOverloadAndHTTPServerFailures() {
+        let harness = HarnessKind.claudeCode
+        let name = harness.displayName
+        for message in ["529 Overloaded", "API Error: Repeated 529 Overloaded errors", "HTTP 529",
+                        #"{"error":{"type":"overloaded_error"}}"#] {
+            XCTAssertEqual(TranscriptRecoveryProjection.errorCardTitle(nil, message: message, harness: harness),
+                           L10n.format("%@ is temporarily overloaded", name))
+            XCTAssertEqual(TranscriptRecoveryProjection.errorCardSummary(message, harness: harness),
+                           L10n.format("%@ returned an overloaded error (HTTP 529). Try again in a moment.", name))
+        }
+        for (code, message) in [("500", "API Error: 500 Internal Server Error"), ("502", "HTTP/1.1 502 Bad Gateway"),
+                                ("503", "unexpected status 503 Service Unavailable"),
+                                ("504", #"{"codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":504}}}"#)] {
+            XCTAssertEqual(TranscriptRecoveryProjection.errorCardTitle(nil, message: message, harness: harness),
+                           L10n.format("%@ server error", name))
+            XCTAssertEqual(TranscriptRecoveryProjection.errorCardSummary(message, harness: harness),
+                           L10n.format("%@ returned a server error (HTTP %@). Try again in a moment.", name, code))
+        }
+        for message in ["500 files", "500 items", "Processed 529 files", "HTTP 5000", "HTTP 501", "API Error: 500ms"] {
+            XCTAssertEqual(TranscriptRecoveryProjection.errorCardTitle(nil, message: message, harness: harness),
+                           L10n.format("%@ could not complete the request", name))
+            XCTAssertEqual(TranscriptRecoveryProjection.errorCardSummary(message, harness: harness), message)
+        }
+        let login = "HTTP 503. Please run /login"
+        XCTAssertEqual(TranscriptRecoveryProjection.errorCardTitle(nil, message: login, harness: harness),
+                       L10n.format("%@ isn't signed in", name))
+        XCTAssertEqual(TranscriptRecoveryProjection.errorCardSummary(login, harness: harness), ProviderSignIn.nextStep)
+        for message in ["HTTP 529", login] {
+            XCTAssertEqual(TranscriptRecoveryProjection.errorCardTitle("Original", message: message, harness: harness), "Original")
+        }
+        let payment = "API Error: 529. Payment is past due. Please run /login"
+        XCTAssertEqual(TranscriptRecoveryProjection.errorCardTitle("Original", message: payment, harness: harness),
+                       AccountAuthState.paymentRequired.displayName)
+        XCTAssertEqual(TranscriptRecoveryProjection.errorCardSummary(payment, harness: harness),
+                       L10n.string("After paying or renewing your subscription, you can retry this request."))
     }
 
     func testApprovalContextPreservesDecisionFieldsWithoutRenderingAccountOrRoutingData() throws {
@@ -185,9 +222,6 @@ final class TranscriptReadingTests: XCTestCase {
             let turn = TranscriptConversationProjection.presentation(
                 from: [user, work, final], harness: .claudeCode, status: .ready, latestTurnIsComplete: true
             ).turns[0]
-            // Work still going keeps the turn open; an error is the turn's outcome card, drawn above the
-            // fold, or one the turn went past stays in view when the work folds (2026-10-23, the one rule
-            // for every harness).
             XCTAssertTrue(!turn.foldsWork || turn.outcome != nil || turn.workKeptWhenFolded.map(\.id) == [work.id.uuidString],
                           "\(content)")
             XCTAssertEqual(turn.answers.map(\.id), [final.id.uuidString], "\(content)")

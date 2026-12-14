@@ -3,8 +3,6 @@ import SwiftUI
 import XCTest
 @testable import NativeHarnessClient
 
-/// Hardened fork: the Claude app's scheduled tasks in the Scheduled tasks list, by project, drawn in an unshown window
-/// into `.build/hardened-qa`.
 @MainActor
 final class HardenedForkRenderingTests: XCTestCase {
     func testClaudeAppSchedulesDrawByProject() throws {
@@ -89,7 +87,8 @@ final class HardenedForkRenderingTests: XCTestCase {
         host.settle()
         XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Scheduled tasks")))
         host.settle()
-        XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: run.title), "\(host.accessibilityElements())")
+        XCTAssertEqual(host.hosting.pressAccessibilityElements(labelled: run.title, valueContaining: "1 run"), 1,
+                       "\(host.accessibilityElements())")
         host.settle(passes: 6)
         let directory = try WindowlessRender.directory("hardened-qa")
         try WindowlessRender.writePNG(host.capture().bitmap, to: directory.appending(path: "open-run.png"))
@@ -99,7 +98,6 @@ final class HardenedForkRenderingTests: XCTestCase {
         XCTAssertTrue(elements.contains { $0.label == L10n.string("New scheduled task") },
                       "Scheduled tasks stays in the sidebar beside the run: \(elements)")
         XCTAssertFalse(elements.contains { $0.label == "Familion COO" }, "The task list is not shown")
-        // Back leaves Scheduled tasks for the task list, the run still shown.
         XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: L10n.string("Back to tasks")))
         host.settle()
         XCTAssertTrue(host.accessibilityElements().contains { $0.label.hasPrefix("Familion COO") })

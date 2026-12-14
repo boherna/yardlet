@@ -20,19 +20,13 @@ struct YardletApp: App {
     }
 }
 
-/// Push registration, opened notifications, and background pushes that withdraw a notification.
-/// The notification center's delegate methods are `nonisolated`: the center is documented to call them on the main
-/// thread, but a cold launch from a tapped notification must not depend on it, since Swift 6 stops the app on a main
-/// actor method entered from another thread. They read the notification where they are called and do the app's part
-/// on the main actor, calling the completion handler once that is done.
 final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         let center = UNUserNotificationCenter.current()
         center.delegate = self
-        center.setNotificationCategories(PushNotice.categories)
+        center.setNotificationCategories(PushNotice.categories(appLock: UserDefaults.standard.bool(forKey: "appLock")))
         Task {
-            // Asked for once a Mac is paired; registered again on each launch once allowed.
             let settings = await center.notificationSettings()
             if settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional {
                 application.registerForRemoteNotifications()
@@ -47,8 +41,6 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 
     func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {}
 
-    /// A background push (docs/REMOTE_PROTOCOL.md §16): a task stopped waiting, so its notification goes, and its count
-    /// on the badge with it. Or the push target a relay sent while the app registers with it (§14.5).
     func application(_ application: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any])
         async -> UIBackgroundFetchResult {
         if let target = userInfo["pushTarget"] as? String, let room = userInfo["room"] as? String {
@@ -66,19 +58,19 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         completionHandler([.banner, .list, .sound, .badge])
     }
 
-    /// A notification opened, or its Allow Once chosen (`PushNotice.allowOnceAction`).
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                             withCompletionHandler completionHandler: @escaping () -> Void) {
         let opened = OpenedNotification(response)
         let done = UncheckedSendable(completionHandler)
         Self.onMain {
-            opened.open()
-            done.value()
+            let completion = NoticeCompletion(done.value)
+            completion.work = Task {
+                await opened.open()
+                completion.finish()
+            }
         }
     }
 
-    /// Runs `work` on the main actor: right away when already on the main thread, so a cold launch sets the task to
-    /// open before the first frame, and otherwise as soon as the main queue runs.
     private nonisolated static func onMain(_ work: @escaping @MainActor @Sendable () -> Void) {
         if Thread.isMainThread {
             MainActor.assumeIsolated(work)
@@ -88,13 +80,16 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     }
 }
 
-/// What the app needs of an opened notification, read where the notification center hands it over.
 private struct OpenedNotification: Sendable {
     let taskID: String?
     let hostID: String?
     let requestID: String?
-    let allowOnce: Bool
+    let action: String
+    let reply: String?
     let browser: Bool
+    let noticeID: String
+    let title: String
+    let subtitle: String
 
     init(_ response: UNNotificationResponse) {
         let content = response.notification.request.content
@@ -102,22 +97,38 @@ private struct OpenedNotification: Sendable {
         taskID = info[PushNotice.taskKey] as? String
         hostID = info[PushNotice.hostKey] as? String
         requestID = info[PushNotice.requestKey] as? String
-        allowOnce = response.actionIdentifier == PushNotice.allowOnceAction
-        // A tab handed to the person opens over its task (§15.18).
-        browser = content.categoryIdentifier == PushNotice.Kind.browser.rawValue
+        action = response.actionIdentifier
+        reply = (response as? UNTextInputNotificationResponse)?.userText
+        browser = PushNotice.Kind(rawValue: content.categoryIdentifier)?.opensBrowser == true
+        noticeID = response.notification.request.identifier
+        title = content.title
+        subtitle = content.subtitle
     }
 
-    @MainActor func open() {
-        if allowOnce, let taskID, let hostID, let requestID {
-            PhoneModel.shared.allowOnceFromNotification(taskID: taskID, hostID: hostID, requestID: requestID)
-        } else {
-            PhoneModel.shared.openNotification(taskID: taskID, hostID: hostID, browser: browser)
+    @MainActor func open() async {
+        let model = PhoneModel.shared
+        guard let taskID, let hostID else {
+            return model.openNotification(taskID: taskID, hostID: hostID, browser: browser)
         }
+        let answer = { (kind: NoticeAnswer.Kind) in
+            NoticeAnswer(kind: kind, macID: hostID, taskID: taskID, noticeID: noticeID, title: title, subtitle: subtitle)
+        }
+        switch action {
+        case PushNotice.allowOnceAction:
+            guard let requestID else { break }
+            return model.allowOnceFromNotification(taskID: taskID, hostID: hostID, requestID: requestID)
+        case PushNotice.denyAction:
+            guard let requestID else { break }
+            return await model.answerNotification(answer(.deny(requestID: requestID)))
+        case PushNotice.replyAction:
+            return await model.answerNotification(answer(.reply(reply ?? "")))
+        default:
+            break
+        }
+        model.openNotification(taskID: taskID, hostID: hostID, browser: browser)
     }
 }
 
-/// A completion handler the notification center hands over without marking it `Sendable`; it is called once, on the
-/// main actor.
 private struct UncheckedSendable<Value>: @unchecked Sendable {
     let value: Value
     init(_ value: Value) { self.value = value }

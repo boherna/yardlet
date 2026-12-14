@@ -3,16 +3,8 @@ import UWP
 @preconcurrency import WindowsFoundation
 import WinUI
 
-/// The pictures in a conversation as the Mac draws them (`SentImageAttachments`, `ConversationToolImages`): a sent
-/// message's images as squares above its bubble, and the pictures a call looked at, made or returned
-/// (`ConversationTool.pictures`), small at the end of its folded line and whole when the line opens. Each is decoded
-/// off the window's thread, a file as the app reads its own pictures (`PackagedImage`) and bytes from memory. A picture
-/// that cannot be read reads as its name, and a line whose pictures cannot be read reads as its words alone. A web
-/// image is never fetched. The Mac opens a picture over its window on a click; here it shows its name on hover.
 @MainActor
 enum ConversationImages {
-    /// A sent message's images, five to a row against the right: an 80-point square for each that can be read, filled
-    /// from its middle, with 8-point corners and a ring, and its name otherwise.
     static func sent(_ images: [TranscriptImageAttachment]) -> UIElement {
         let pictures = images.map { image in
             ConversationPicture(key: image.url?.absoluteString ?? "", name: image.name ?? L10n.string("Image"),
@@ -28,6 +20,7 @@ enum ConversationImages {
             let frame = framed(image, corner: 8, name: picture.name)
             frame.width = side
             frame.height = side
+            opensPreview(frame, picture)
             return frame
         }
         let rows = StackPanel()
@@ -41,9 +34,6 @@ enum ConversationImages {
         return rows
     }
 
-    /// A call's pictures at the end of its folded line (the Claude app's `size: "sm"`): the last three that can be
-    /// read, each as tall as the line and at most 44 points wide, filled from its middle, with the count of the earlier
-    /// ones before them. Nil when none can be read.
     static func thumbnails(_ pictures: [ConversationPicture]) -> FrameworkElement? {
         let shown = pictures.filter(\.canShow)
         guard !shown.isEmpty else { return nil }
@@ -72,8 +62,6 @@ enum ConversationImages {
         return row
     }
 
-    /// A call's pictures when its line opens (the Claude app's `size: "lg"`): each whole and no larger than it is, as
-    /// wide as the column allows and at most 320 points high, or 240 among several, one under another. Nil for none.
     static func details(_ pictures: [ConversationPicture]) -> UIElement? {
         guard !pictures.isEmpty else { return nil }
         let stack = StackPanel()
@@ -82,29 +70,63 @@ enum ConversationImages {
         return stack
     }
 
-    /// One picture of an opened line, or its name where it cannot be read.
     static func tile(_ picture: ConversationPicture, isOneOfSeveral: Bool) -> UIElement {
         guard let bitmap = bitmap(for: picture, decodeHeight: nil) else { return nameChip(picture.name) }
         let image = Image()
         image.source = bitmap
         image.stretch = .uniform
         image.maxHeight = isOneOfSeveral ? 240 : 320
-        // Scaled down to fit, never up: once read, the picture is at most as wide as it is.
         image.imageOpened.addHandler { sender, _ in
             guard let shown = sender as? Image, bitmap.pixelWidth > 0 else { return }
             shown.maxWidth = Double(bitmap.pixelWidth)
         }
         let frame = framed(image, corner: 8, name: picture.name)
         frame.horizontalAlignment = .left
+        opensPreview(frame, picture)
         return frame
     }
 
-    // MARK: - Pieces
+    private static func opensPreview(_ frame: Border, _ picture: ConversationPicture) {
+        frame.tapped.addHandler { sender, args in
+            args?.handled = true
+            preview(picture, over: (sender as? UIElement)?.xamlRoot)
+        }
+    }
 
-    /// A picture in a ring with rounded corners, on the subtle fill while it is read, named for assistive apps and on
-    /// hover.
-    /// Has a picture that fills more than its frame keep its middle: Windows lays out a picture larger than its place
-    /// from the place's top left unless it is centered, so it would keep its left or top part.
+    private static var isPreviewing = false
+
+    private static func preview(_ picture: ConversationPicture, over root: XamlRoot?) {
+        guard !isPreviewing, let root, let bitmap = bitmap(for: picture, decodeHeight: nil) else { return }
+        isPreviewing = true
+        let width = Double(root.size.width), height = Double(root.size.height)
+        let scale = max(Double(root.rasterizationScale), 1)
+        let image = Image()
+        image.source = bitmap
+        image.stretch = .uniform
+        image.horizontalAlignment = .center
+        image.verticalAlignment = .center
+        image.maxWidth = max(240, width - 160)
+        image.maxHeight = max(200, height - 220)
+        image.imageOpened.addHandler { sender, _ in
+            guard let shown = sender as? Image, bitmap.pixelWidth > 0, bitmap.pixelHeight > 0 else { return }
+            shown.maxWidth = min(shown.maxWidth, Double(bitmap.pixelWidth) / scale)
+            shown.maxHeight = min(shown.maxHeight, Double(bitmap.pixelHeight) / scale)
+        }
+        try? AutomationProperties.setName(image, picture.name)
+        let dialog = ContentDialog()
+        dialog.title = picture.name
+        dialog.content = image
+        dialog.closeButtonText = L10n.string("Close")
+        dialog.xamlRoot = root
+        _ = dialog.resources?.insert("ContentDialogMaxWidth", max(548, width - 96))
+        _ = dialog.resources?.insert("ContentDialogMaxHeight", max(400, height - 64))
+        QAEventLog.shared.write("image preview: \(picture.name)")
+        Task {
+            _ = try? await dialog.showAsync()?.get()
+            isPreviewing = false
+        }
+    }
+
     private static func centerCrop(_ image: Image) {
         image.horizontalAlignment = .center
         image.verticalAlignment = .center
@@ -122,7 +144,6 @@ enum ConversationImages {
         return frame
     }
 
-    /// A picture that cannot be shown, by its name beside a picture mark (the Mac's `SentImageNameChip`).
     static func nameChip(_ name: String) -> UIElement {
         let words = ConversationStyle.text(name, size: ConversationStyle.captionSize, tone: .secondary, wraps: false)
         words.maxWidth = 200
@@ -140,8 +161,6 @@ enum ConversationImages {
         return chip
     }
 
-    /// The picture's bitmap, decoded at most `decodeHeight` pixels high where one is given; nil for a picture that
-    /// cannot be read: a file that is gone, a web image, or one whose bytes were not kept.
     private static func bitmap(for picture: ConversationPicture, decodeHeight: Int32?) -> BitmapImage? {
         if let file = picture.file {
             guard picture.canShow else { return nil }
@@ -167,7 +186,6 @@ enum ConversationImages {
         }
     }
 
-    /// Bytes go to the bitmap through a stream in memory, as XAML reads a picture only from a stream.
     private static func read(_ data: Data, into bitmap: BitmapImage) async {
         do {
             let stream = InMemoryRandomAccessStream()
@@ -184,7 +202,6 @@ enum ConversationImages {
 }
 
 private extension ConversationPicture {
-    /// Whether the picture can be drawn: a file that is there, or bytes it carries.
     var canShow: Bool {
         if let file { return (try? file.checkResourceIsReachable()) == true }
         return inlineData?.isEmpty == false

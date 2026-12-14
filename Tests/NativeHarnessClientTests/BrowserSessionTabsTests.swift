@@ -1,8 +1,6 @@
 import XCTest
 @testable import NativeHarnessClient
 
-/// A task keeps several browser tabs in strip order with one fronted, as the Claude app's Browser
-/// pane and the Codex app's in-app browser do.
 @MainActor
 final class BrowserSessionTabsTests: XCTestCase {
     private final class FakeConnection: BrowserHostConnection {
@@ -22,10 +20,6 @@ final class BrowserSessionTabsTests: XCTestCase {
         connection.sent.compactMap { if case .open(_, let url, _, _) = $0 { url } else { nil } }
     }
 
-    /// Every tab of a task opens in that task's profile, a tab of no task in the default one, and a task that takes a
-    /// profile of its own opens its tabs again in their places, at their pages, in it: a tab's profile is fixed once it
-    /// opens, so a tab left behind would sign the agent in where the person's sign-ins are
-    /// (docs/BROWSER_SESSION_ISOLATION.md 3).
     func testATasksTabsOpenInItsProfileAndOpenAgainInPlaceWhenItTakesOne() throws {
         let client = makeClient()
         let task = UUID()
@@ -75,7 +69,6 @@ final class BrowserSessionTabsTests: XCTestCase {
         let second = try client.newTab(forSession: session, url: "https://b.test", viewport: .offscreenDefault, select: true)
         let third = try client.newTab(forSession: session, url: "https://c.test", viewport: .offscreenDefault, select: false)
         connection.eventHandler?(.address(tab: second.id, url: "https://b.test/page"))
-        // A page whose address or title carries a value the vault filled is not one the tab remembers.
         client.carriesFilledValue = { $0.contains("hunter22") }
         connection.eventHandler?(.address(tab: second.id, url: "https://b.test/login?password=hunter22"))
         connection.eventHandler?(.title(tab: second.id, title: "Signed in as hunter22"))
@@ -141,7 +134,6 @@ final class BrowserSessionTabsTests: XCTestCase {
         XCTAssertEqual(opened(), ["https://c.test/", "https://a.test/"], "the other loads as the agent uses it")
         XCTAssertNil(waiting.pendingAddress)
 
-        // The address field's history: each page a tab commits once, typed only from the address field.
         for (tab, url) in zip(client.tabs(forSession: session), ["https://a.test/", "https://c.test/"]) {
             connection.eventHandler?(.address(tab: tab.id, url: url))
         }
@@ -158,6 +150,13 @@ final class BrowserSessionTabsTests: XCTestCase {
         connection.eventHandler?(.loadError(tab: fronted.id, url: "https://gone.test/", code: -105, message: "ERR_NAME_NOT_RESOLVED"))
         connection.eventHandler?(.address(tab: fronted.id, url: "https://gone.test/"))
         connection.eventHandler?(.address(tab: fronted.id, url: "https://c.test/after"))
+        let privateTask = UUID()
+        client.profileSummary = { $0 == privateTask ? BrowserProfileSummary(kind: .ephemeral) : BrowserProfileSummary(kind: .shared) }
+        let privateTab = try client.openTab(forSession: privateTask, url: "about:blank", viewport: .offscreenDefault)
+        privateTab.noteTypedNavigation()
+        connection.eventHandler?(.address(tab: privateTab.id, url: "https://private.test/secret"))
+        connection.eventHandler?(.title(tab: privateTab.id, title: "Secret"))
+        XCTAssertNil(history.pages["https://private.test/secret"], "a Private task's pages stay out of the shared address history")
         client.carriesFilledValue = { $0.contains("hunter22") }
         connection.eventHandler?(.address(tab: fronted.id, url: "https://c.test/login?password=hunter22"))
         connection.eventHandler?(.address(tab: fronted.id, url: "https://www.google.com/search?q=hunter22"))
@@ -241,8 +240,6 @@ final class BrowserSessionTabsTests: XCTestCase {
         XCTAssertEqual(visibility(shown), [false], "the panel's tab stays shown")
     }
 
-    // MARK: New windows
-
     func testANewWindowRequestOpensAnotherTabOfTheTask() throws {
         let client = makeClient()
         let session = UUID()
@@ -269,7 +266,6 @@ final class BrowserSessionTabsTests: XCTestCase {
         XCTAssertEqual(client.tabs(forSession: session).count, 3, "no tab without a user gesture, as Chrome blocks those pop-ups")
         XCTAssertFalse(connection.sent.contains(.navigate(tab: opener.id, url: "https://ad.test/")))
 
-        // The host made the new window itself, so it keeps window.opener: Yardlet shows that tab.
         let sent = connection.sent.count
         connection.eventHandler?(.popupOpened(tab: 1 << 30, opener: opener.id, url: "https://issuer.test/", background: false))
         let popup = try XCTUnwrap(client.tab(forSession: session))
@@ -331,9 +327,6 @@ final class BrowserSessionTabsTests: XCTestCase {
         second.notePersonInput()
         XCTAssertFalse(second.isDrivenByAgent, "the person's own input takes over the popup")
 
-        // The host hears who drives each tab, where a site's saved camera or microphone allow is not used for the
-        // agent: as soon as it changes, before the input that changed it goes, and for a pop-up the host opened (which
-        // started as its opener) at once.
         func told(_ tab: BrowserTab) -> [Bool] {
             connection.sent.compactMap { if case .drivenByAgent(tab.id, let driven) = $0 { driven } else { nil } }
         }
@@ -350,6 +343,63 @@ final class BrowserSessionTabsTests: XCTestCase {
                           try XCTUnwrap(connection.sent.lastIndex(of: click)), "told before the person's click reaches the page")
     }
 
+    func testAgentTabsStartMutedAndKeepThePersonsChoice() throws {
+        let client = makeClient()
+        let session = UUID()
+        func told(_ tab: BrowserTab) -> [Bool] {
+            connection.sent.compactMap { if case .audioMuted(tab.id, let muted) = $0 { muted } else { nil } }
+        }
+        let agents = try client.openTab(forSession: session, url: "https://ads.test/", viewport: .offscreenDefault, byAgent: true)
+        let persons = try client.newTab(forSession: session, url: "https://music.test/", viewport: .offscreenDefault, select: false)
+        XCTAssertTrue(agents.isMuted)
+        XCTAssertNil(agents.audio, "a muted tab that has played no sound shows no speaker")
+        XCTAssertEqual(told(agents), [true])
+        XCTAssertFalse(persons.isMuted, "a tab the person opened plays sound")
+        XCTAssertEqual(told(persons), [])
+
+        persons.noteAgentActivity()
+        XCTAssertTrue(persons.isMuted, "the agent's use mutes a tab the person never chose for")
+        persons.setMuted(false)
+        persons.noteAgentActivity()
+        XCTAssertFalse(persons.isMuted, "the person's unmute stays through the agent's next use")
+        XCTAssertEqual(told(persons), [true, false])
+
+        connection.eventHandler?(.audible(tab: agents.id))
+        XCTAssertEqual(agents.audio, .muted)
+        XCTAssertNil(persons.audio, "a silent tab shows no speaker")
+        connection.eventHandler?(.audible(tab: persons.id))
+        XCTAssertEqual(persons.audio, .playing)
+        persons.setMuted(true)
+        XCTAssertEqual(persons.audio, .muted, "the crossed speaker stays so the tab can be unmuted again")
+        persons.setMuted(false)
+        XCTAssertEqual(persons.audio, .playing)
+        connection.eventHandler?(.newDocument(tab: agents.id, url: "https://ads.test/next"))
+        XCTAssertNil(agents.audio, "a new document has not played sound yet")
+        connection.eventHandler?(.audible(tab: agents.id))
+        connection.eventHandler?(.pageCrashed(tab: agents.id, reason: "crashed"))
+        XCTAssertNil(agents.audio, "nor has a page whose renderer ended")
+
+        let chosen = try client.newTab(forSession: session, url: "https://video.test/", viewport: .offscreenDefault, select: false,
+                                       byAgent: true)
+        chosen.setMuted(true)
+        client.mutesAgentTabs = false
+        XCTAssertFalse(agents.isMuted, "turning the setting off unmutes what it muted")
+        XCTAssertTrue(chosen.isMuted, "and leaves the person's own mute")
+        client.mutesAgentTabs = true
+        XCTAssertTrue(agents.isMuted)
+        XCTAssertFalse(persons.isMuted)
+
+        connection.eventHandler?(.popupOpened(tab: 1 << 30, opener: persons.id, url: "https://music.test/popup", background: false))
+        let popup = try XCTUnwrap(client.tabs(forSession: session).first { $0.id == 1 << 30 })
+        XCTAssertFalse(popup.isMuted, "a popup keeps its opener's unmute")
+
+        connection.sent.removeAll()
+        let replacement = try client.replace(persons, url: "https://music.test/")
+        XCTAssertFalse(replacement.isMuted, "a reopened tab keeps the person's choice")
+        replacement.noteAgentActivity()
+        XCTAssertFalse(replacement.isMuted)
+    }
+
     func testPopupDownloadRestrictionsIncludeInputBeforeApprovalAndEndWithLocalInput() throws {
         let client = makeClient()
         let session = UUID()
@@ -358,7 +408,6 @@ final class BrowserSessionTabsTests: XCTestCase {
             opener.notePersonInput()
             let url = "https://issuer.test/"
             if legacy {
-                // The URL-only fallback must keep the original restriction even after local input.
                 opener.notePersonInput(remote: true)
                 opener.noteAgentActivity()
                 connection.eventHandler?(.newWindow(tab: opener.id, url: url, background: false, userGesture: false))
@@ -472,7 +521,6 @@ final class BrowserSessionTabsTests: XCTestCase {
         XCTAssertEqual(connection.sent.last, .navigate(tab: opener.id, url: "https://c.test/"))
         XCTAssertEqual(opened, [nil], "the page goes there itself and the agent is told")
 
-        // A new window the host made has nowhere to go either: it closes and the page goes there itself.
         connection.eventHandler?(.popupOpened(tab: 1 << 30, opener: opener.id, url: "https://d.test/", background: false))
         XCTAssertEqual(Array(connection.sent.suffix(2)), [.close(tab: 1 << 30), .navigate(tab: opener.id, url: "https://d.test/")])
         XCTAssertEqual(client.tabs(forSession: session).count, BrowserHostClient.maxTabsPerSession)
@@ -499,7 +547,6 @@ final class BrowserSessionTabsTests: XCTestCase {
         let fronted = try XCTUnwrap(client.restoreTabs(forSession: session, viewport: .offscreenDefault))
         XCTAssertEqual(opened(), ["https://b.test/"])
         XCTAssertTrue(client.tabs(forSession: session).last === fronted)
-        // The other waits in the strip as it was, a page not loaded, until it is shown or used.
         let waiting = try XCTUnwrap(client.tabs(forSession: session).first)
         XCTAssertEqual([waiting.lastPageURL, waiting.title], ["https://a.test/", "A"])
         XCTAssertTrue(waiting.isDiscarded)

@@ -27,7 +27,6 @@ final class WorkspaceFilesState {
     private(set) var resolvedWorkspace: URL?
     private(set) var index = WorkspaceFileIndex(paths: [], isLimited: false)
     private(set) var document: WorkspaceFileDocument?
-    /// An image or a PDF the panel shows in place of text.
     private(set) var media: WorkspaceFileMedia?
     private(set) var isIndexing = false
     private(set) var isLoading = false
@@ -37,6 +36,9 @@ final class WorkspaceFilesState {
     private(set) var fileError: String?
     private(set) var navigationID = UUID()
     private(set) var requestedLocation: WorkspaceFileLocation?
+    private(set) var fileView: WorkspaceFileView = .source
+    var previewKind: WorkspaceFilePreviewKind? { document.flatMap { WorkspaceFilePreviewKind(path: $0.path) } }
+    @ObservationIgnored private let viewDefaults: UserDefaults
     @ObservationIgnored var onChange: (() -> Void)?
     @ObservationIgnored private var indexedWorkspace: URL?
     @ObservationIgnored private var loadTask: Task<Void, Never>?
@@ -47,9 +49,17 @@ final class WorkspaceFilesState {
     @ObservationIgnored let provider: any WorkspaceFiles
     var isLocal: Bool { provider.isLocal }
 
-    init(preferences: WorkspaceFilePreferences = .init(), provider: any WorkspaceFiles = LocalWorkspaceFiles()) {
+    init(preferences: WorkspaceFilePreferences = .init(), provider: any WorkspaceFiles = LocalWorkspaceFiles(),
+         viewDefaults: UserDefaults = .standard) {
         self.preferences = preferences
         self.provider = provider
+        self.viewDefaults = viewDefaults
+    }
+
+    func selectFileView(_ view: WorkspaceFileView) {
+        guard let kind = previewKind else { return }
+        fileView = view
+        viewDefaults.set(view.rawValue, forKey: kind.preferenceKey)
     }
     var isDirty: Bool { document.flatMap { preferences.drafts?[$0.path] } != nil }
     var canEdit: Bool { document?.isEditable == true && document?.sourceDigest != nil && !isSaving }
@@ -67,8 +77,6 @@ final class WorkspaceFilesState {
         highlightLater()
     }
 
-    /// Works out the colors of the text once the person has stopped typing, off the main thread,
-    /// and keeps them only for that text.
     private func highlightLater() {
         highlightTask?.cancel()
         guard let document else { return }
@@ -136,7 +144,6 @@ final class WorkspaceFilesState {
         if indexID == id { isIndexing = false }
     }
 
-    /// A file link the person clicked: a file outside the task's folder opens read-only.
     func open(_ url: URL, in workspace: URL) {
         do {
             guard isLocal else {
@@ -162,6 +169,10 @@ final class WorkspaceFilesState {
         requestedLocation = location
         navigationID = UUID()
         fileError = nil
+        if location.line != nil || location.column != nil { fileView = .source }
+        else if document?.path != location.relativePath {
+            fileView = WorkspaceFilePreviewKind(path: location.relativePath)?.preferredView(in: viewDefaults) ?? .source
+        }
         if !refresh, document?.path == location.relativePath { return }
         loadTask?.cancel()
         let id = UUID()
@@ -177,8 +188,10 @@ final class WorkspaceFilesState {
                 try Task.checkCancellation()
                 var shown: WorkspaceFileDocument?
                 if case let .document(file) = content, let draft {
+                    let editable = !provider.isLocal || !location.isOutsideWorkspace
                     shown = await Task.detached(priority: .utility) {
-                        WorkspaceFileDocument(path: file.path, text: draft.text, sourceDigest: draft.digest, encoding: draft.encoding)
+                        WorkspaceFileDocument(path: file.path, text: draft.text, sourceDigest: draft.digest,
+                                              encoding: draft.encoding, isEditable: editable)
                     }.value
                 }
                 guard let self, !Task.isCancelled, self.loadID == id else { return }

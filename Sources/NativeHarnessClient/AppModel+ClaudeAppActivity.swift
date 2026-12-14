@@ -1,15 +1,8 @@
 import Foundation
 
-/// Hardened fork: a task the Claude app runs shows the mark the Claude app's own list shows for it
-/// (`ClaudeAppActivity`): the running dot while a turn runs there, the waiting mark while its last
-/// turn asks the person something, and the unread dot while the app lists the session unread
-/// (`ClaudeAppUnreadList`). The Claude app's files, its web storage and its processes'
-/// registrations are only read.
 extension AppModel {
-    /// How often the Claude app's state is read again. Only changed files are reread.
     static let claudeAppActivityInterval: Duration = .seconds(3)
 
-    /// Reads the Claude app's state now and then every `claudeAppActivityInterval`, until stopped.
     func startClaudeAppActivityWatch() {
         guard !isVisualFixture, claudeAppActivity.watch == nil else { return }
         claudeAppActivity.watch = Task { [weak self] in
@@ -21,8 +14,6 @@ extension AppModel {
         }
     }
 
-    /// One read of the Claude app's sessions, unread list and running processes, off the main
-    /// thread, then the tasks whose conversation changed since the last read are brought in step.
     func refreshClaudeAppActivity() async {
         guard !isVisualFixture else { return }
         let connection = connections.defaultImportChoice(for: .claudeCode)?.connection
@@ -44,8 +35,6 @@ extension AppModel {
         await followClaudeAppActivity(activity)
     }
 
-    /// Brings the tasks whose conversation's state changed in step with it. The work is in
-    /// proportion to what changed: nothing when nothing did.
     func followClaudeAppActivity(_ activity: [String: ClaudeAppActivity]) async {
         let previous = claudeAppActivity.byConversation
         guard activity != previous else { return }
@@ -68,7 +57,6 @@ extension AppModel {
                 claudeAppActivity.byTask[id] = shown
                 refreshAttentionDetail(for: id)
             }
-            // A task Yardlet went on with is its own: the Claude app's list no longer speaks for it.
             guard let current, describes else {
                 if state != nil, !runsHere { mirrored.remove(id) }
                 continue
@@ -91,8 +79,6 @@ extension AppModel {
         if mirrored != before { saveClaudeAppMirroredUnread(mirrored) }
     }
 
-    /// Adds the Claude app's state to a task's attention detail, unless Yardlet runs the task
-    /// itself, which drops it until the Claude app works in the conversation again.
     func applyClaudeAppActivity(to detail: inout TaskAttentionDetail, of id: UUID) {
         guard let activity = claudeAppActivity.byTask[id] else { return }
         if handlesBySessionID[id] != nil || adaptersBySessionID[id] != nil {
@@ -106,16 +92,12 @@ extension AppModel {
         }
     }
 
-    /// The task is in front of the person: selected or in the split view shown.
     private func isInFrontOfPerson(_ id: UUID) -> Bool {
         store.selectedSessionID == id || splits.focusedSessionID == id || splits.groupedSessionIDs.contains(id)
     }
 
     private static let claudeAppMirroredUnreadKey = "Yardlet.claudeAppActivity.mirroredUnread"
 
-    /// The tasks the Claude app's unread list made unread while their session is on it, so each is
-    /// made unread once, a read in Yardlet stays read, and a read in the Claude app reads it here.
-    /// Kept for the tasks in the index only.
     func claudeAppMirroredUnread() -> Set<UUID> {
         Set((preferences.stringArray(forKey: Self.claudeAppMirroredUnreadKey) ?? []).compactMap(UUID.init(uuidString:)))
     }

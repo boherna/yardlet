@@ -4,9 +4,7 @@ import Observation
 @MainActor @Observable
 final class PersonalAgentConversation {
     let draft: PersonalAgentDraft
-    /// An option question's answer waiting to be confirmed, kept apart from the draft.
     let optionReply: PersonalAgentOptionReply
-    /// The input requests the loaded messages carry, by message.
     var requests: [String: PersonalAgentInputRequest] = [:]
     var messages: [PersonalAgentMessage] = []
     var sentMessages: [PersonalAgentMessage] = []
@@ -18,30 +16,29 @@ final class PersonalAgentConversation {
     var anchor: String?
     var loaded = false
     var isLoading = false
-    /// The room's lifecycle as last read; an unknown or missing one keeps the earlier value.
     var roomLifecycle: String?
-    /// Whether the room takes files; the picker, a drop, a paste, a retry and Send all ask this.
     var allowsAttachments: Bool { DotsProjection.allowsAttachments(lifecycle: roomLifecycle) }
-    /// Whether a reply can be sent here: the provider gates replies on the same lifecycle as files.
-    /// Reading a thread never depends on it.
     var allowsReplies: Bool { DotsProjection.allowsAttachments(lifecycle: roomLifecycle) }
-    /// The conversation's reply threads, counts and the reply dialog's focus.
     let replies = PersonalAgentReplies()
-    /// The loaded window was last read through to the latest message.
     @ObservationIgnored var hasCompleteTail = false
     @ObservationIgnored var loadID: UUID?
     var failure: PersonalAgentFailure?
-    /// Why the last read of earlier messages failed; the conversation stays as it was.
     var olderFailure: PersonalAgentFailure?
 
     init(draft: PersonalAgentDraft = PersonalAgentDraft(), optionReply: PersonalAgentOptionReply = PersonalAgentOptionReply()) {
         self.draft = draft
         self.optionReply = optionReply
     }
+
+    func forgetSecureInput() {
+        for item in requests.values where item.isSecureForm { item.clearInput() }
+    }
+
+    func close() {
+        requests.values.forEach { $0.close() }
+    }
 }
 
-/// What the selected dot's details show beside its conversation. Each part loads and fails on its
-/// own, so an optional read never blocks the messages; a changed account clears them with the rest.
 @MainActor @Observable
 final class PersonalAgentDetails {
     enum Part<Value: Equatable>: Equatable {
@@ -51,41 +48,33 @@ final class PersonalAgentDetails {
     var activity: Part<[PersonalAgentActivity]> = .loading
     var activityCursor: String?
     var isLoadingMoreActivity = false
-    /// Which refresh is current: a reply to an earlier one, or a later Activity page of it, is dropped.
     @ObservationIgnored var refreshEpoch = 0
     var schedules: Part<[PersonalAgentSchedule]> = .loading
     var computers: Part<[PersonalAgentComputer]> = .loading
-    /// What the dot produced, as far as read; a new one with each refresh of the details.
+    var memory: Part<[PersonalAgentMemoryFile]> = .loading
+    var savingMemory: Set<PersonalAgentMemoryFile.Kind> = []
+    var memoryFailures: [PersonalAgentMemoryFile.Kind: PersonalAgentFailure] = [:]
     var outputs: PersonalAgentOutputs?
-    /// The dot's bound threads, read when the details are first shown; a new list with each refresh.
     var threads: PersonalAgentThreadList?
 }
 
-/// A dot's bound threads as one read of the details found them; read once, when first shown.
 @MainActor @Observable
 final class PersonalAgentThreadList {
     var state: PersonalAgentDetails.Part<[PersonalAgentThread]> = .loading
     @ObservationIgnored var started = false
-    /// The tasks the dot's roots spawned, which the details list.
     var tasks: [PersonalAgentThread] { state.value?.filter { $0.kind == .task } ?? [] }
 }
 
-/// The draft files go to, fixed when the person starts choosing them.
 struct PersonalAgentFileTarget {
     let agent: PersonalAgent
     let draft: PersonalAgentDraft
     let generation: Int
 }
 
-/// A task from the selected dot's Activity, opened to read its execution record. It belongs to the
-/// dot and the reading that listed it: another dot, another connection or another login closes it,
-/// and a read that outlives it changes nothing.
 @MainActor @Observable
 final class PersonalAgentActivityReading {
     let agentID: PersonalAgentIdentity
     let activity: PersonalAgentActivity
-    /// A thread the dot's profile binds, read through the transport's bound-thread scope, rather than
-    /// an Activity task.
     let isBoundThread: Bool
     var history: PersonalAgentActivityHistory
     @ObservationIgnored fileprivate var tasks: [Task<Void, Never>] = []
@@ -97,7 +86,6 @@ final class PersonalAgentActivityReading {
         history = PersonalAgentActivityHistory(threadID: activity.id)
     }
 
-    /// The reads of this thread, from the scope it was listed in.
     func thread(from reader: any PersonalAgentClient, for agent: PersonalAgent) async throws -> CodexThreadState {
         isBoundThread ? try await reader.outputThread(activity.id, for: agent)
             : try await reader.activityThread(activity.id, for: agent)
@@ -120,14 +108,11 @@ final class PersonalAgentActivityReading {
     }
 }
 
-/// What a screen keeps of a conversation's pictures; the center only tells it when a connection ends.
 @MainActor
 protocol PersonalAgentThumbnailStore: AnyObject {
     func forgetFailures()
 }
 
-/// Window-owned reading state. Switching the shell does not modify the selected
-/// coding task, its draft, or provider history. Nothing here writes read receipts.
 @MainActor @Observable
 final class PersonalAgentCenter {
     private(set) var agents: [PersonalAgent] = []
@@ -138,61 +123,41 @@ final class PersonalAgentCenter {
     private(set) var isReconnecting = false
     private(set) var sourceKey: String?
     @ObservationIgnored private var draftSourceKey = ""
-    @ObservationIgnored private(set) var client: (any PersonalAgentClient)?
+    @ObservationIgnored private(set) var client: PersonalAgentRouter?
+    @ObservationIgnored private(set) var providerIDs: [PersonalAgentProviderID] = []
+    private(set) var providerFailures: [PersonalAgentProviderID: PersonalAgentFailure] = [:]
     @ObservationIgnored private(set) var generation = 0
     @ObservationIgnored private var events: Task<Void, Never>?
     @ObservationIgnored private var pendingRefresh = false
     @ObservationIgnored private let drafts: PersonalAgentDrafts
     @ObservationIgnored private let preparer: any PersonalAgentFilePreparing
-    /// This window's uploads, by draft file; a changed connection cancels them all.
     @ObservationIgnored private var uploads: [UUID: Task<Void, Never>] = [:]
-    /// The last upload queued for each draft, which the next one waits for: one at a time, in order.
     @ObservationIgnored private var uploadQueues: [ObjectIdentifier: Task<Void, Never>] = [:]
-    /// The claims and acknowledgements of input-request answers, shared by every window and home.
     @ObservationIgnored let responses: any DotsResponseJournal
+    @ObservationIgnored var now: @MainActor () -> Date = { Date() }
     private var conversations: [PersonalAgentIdentity: PersonalAgentConversation] = [:]
     private var detailsByAgent: [PersonalAgentIdentity: PersonalAgentDetails] = [:]
-    /// The Activity task open in place of the conversation, if any.
     private(set) var activityReading: PersonalAgentActivityReading?
-    /// Profile pictures read in this window, by dot and picture version; memory only.
     private var avatarData: [AvatarKey: Data] = [:]
     @ObservationIgnored private var unavailableAvatars: Set<AvatarKey> = []
     @ObservationIgnored private var avatarTask: Task<Void, Never>?
-    /// Sprite sheets read in this window, by pet; each carries its version. Memory only.
     private var spriteSheets: [String: PersonalAgentSpriteSheet] = [:]
     @ObservationIgnored private var unavailableSprites: Set<String> = []
-    /// Thumbnails of the conversation's pictures, kept by the screens for this connection's account;
-    /// memory only, and dropped when the connection or account changes.
     @ObservationIgnored var thumbnailStore: (any PersonalAgentThumbnailStore)?
-    /// What the selected dot is doing, from its room's bound state; idle while none is shown.
     private(set) var liveStatus: PersonalAgentStatus = .idle
-    /// The selected dot's motion, kept apart from its words so a new heading redraws no picture.
     private(set) var liveMotion: PersonalAgentSpriteLayout.Motion = .idle
     @ObservationIgnored private var live: Task<Void, Never>?
-    /// Which dot and connection the observation is for: asked again for the same, it carries on.
     @ObservationIgnored private var liveKey: (identity: PersonalAgentIdentity, generation: Int)?
-    /// Dots whose profile, read paused, has since shown a turn under way in its room: its pause is
-    /// older than that, and stands no longer until the profiles are read again.
     private var resumedSinceRead: Set<PersonalAgentIdentity> = []
-    /// The views that report the window shows the dots: the room is observed only while one does.
-    /// A view replaced by another may report after it, so each speaks only for itself.
     @ObservationIgnored private var visibleReporters: Set<UUID> = []
     private var isVisible: Bool { !visibleReporters.isEmpty }
-    /// The reporter a caller that speaks for the whole window uses.
     static let windowReporter = UUID()
-    /// The app's watch, told which dot this window shows so it is read and not announced.
     @ObservationIgnored weak var watch: PersonalAgentWatch? {
         didSet { if oldValue !== watch { oldValue?.setShown(nil, by: ObjectIdentifier(self)); reportShown() } }
     }
-    /// The dot a notification asked to show, chosen once the agents are read.
     @ObservationIgnored private var preferredID: PersonalAgentIdentity?
-    /// A task of a dot's to open in its reader once that dot is shown on a connection
-    /// (`reveal(_:thread:)`, from the sidebar's Cloud rows).
-    @ObservationIgnored private var pendingThread: (agent: PersonalAgentIdentity, thread: PersonalAgentThread)?
-    /// What every window of the app last read of each source, shown while this window reads its own.
     @ObservationIgnored let readings: PersonalAgentReadings?
-    /// The account the shown dots were kept under, until this connection's own read replaces them.
-    @ObservationIgnored private var keptAccount: (accountID: String, userID: String)?
+    @ObservationIgnored private var keptAccounts: [PersonalAgentProviderID: (accountID: String, userID: String)] = [:]
 
     private struct AvatarKey: Hashable {
         let identity: PersonalAgentIdentity
@@ -203,17 +168,14 @@ final class PersonalAgentCenter {
     var conversation: PersonalAgentConversation? { selectedID.flatMap { conversations[$0] } }
     var details: PersonalAgentDetails? { selectedID.flatMap { detailsByAgent[$0] } }
 
-    /// The picture read for `agent`'s current profile, if any; the view decodes and bounds it.
     func avatar(for agent: PersonalAgent) -> Data? {
         agent.avatar.flatMap { avatarData[AvatarKey(identity: agent.id, version: $0.version)] }
     }
 
-    /// The sheet read for the pet `agent`'s profile names, if any; the view decodes and bounds it.
     func spriteSheet(for agent: PersonalAgent) -> PersonalAgentSpriteSheet? {
-        agent.petID.flatMap { spriteSheets[$0] }
+        agent.petID.flatMap { spriteSheets[agent.provider.scoped($0)] }
     }
 
-    /// The pet's motion for `agent`: only the selected dot's room is observed, so any other is idle.
     func motion(for agent: PersonalAgent) -> PersonalAgentSpriteLayout.Motion {
         agent.id == selectedID ? liveMotion : .idle
     }
@@ -222,7 +184,6 @@ final class PersonalAgentCenter {
         agent.id == selectedID ? liveStatus : PersonalAgentStatus(live: nil, isPaused: isPaused(agent))
     }
 
-    /// Whether `agent` is paused, as far as anything read since its profile says.
     func isPaused(_ agent: PersonalAgent) -> Bool { agent.isPaused && !resumedSinceRead.contains(agent.id) }
 
     init(drafts: PersonalAgentDrafts = PersonalAgentDrafts(),
@@ -235,62 +196,41 @@ final class PersonalAgentCenter {
         self.readings = readings
     }
 
-    /// The window shows the dots, or no longer does (covered, minimized, hidden), as `reporter` sees
-    /// it: the selected room is observed only while it does. Its conversation keeps reading either way.
     func setVisible(_ visible: Bool, reporter: UUID = PersonalAgentCenter.windowReporter) {
         let was = isVisible
         if visible { visibleReporters.insert(reporter) } else { visibleReporters.remove(reporter) }
         guard isVisible != was else { return }
+        if !isVisible { conversation?.forgetSecureInput() } else { lapseInputRequests() }
         reportShown()
         if isVisible { observeSelected() } else { stopObserving() }
     }
 
-    /// Tells the watch the dot whose conversation the window shows now, if any.
     private func reportShown() {
         watch?.setShown(isVisible ? selectedID : nil, by: ObjectIdentifier(self))
     }
 
-    /// Shows `id` once it is among the agents read: now, if it is, or after the next connection reads it.
-    /// With `thread`, a task of that dot's, it then opens the task in the reader, as the details' list
-    /// does, through the bound-thread reads (`openThread`): on this connection when the dot is shown
-    /// on it, or on the next one.
-    func reveal(_ id: PersonalAgentIdentity, thread: PersonalAgentThread? = nil) async {
-        pendingThread = thread.map { (id, $0) }
+    func reveal(_ id: PersonalAgentIdentity) async {
         if agents.contains(where: { $0.id == id }) {
             preferredID = nil
             await select(id)
-            openPendingThread()
         } else {
             preferredID = id
         }
     }
 
-    /// Opens the task `reveal` was given once its dot is the one shown and a connection can read it.
-    private func openPendingThread() {
-        guard let pending = pendingThread, let agent = selected, agent.id == pending.agent, client != nil else { return }
-        pendingThread = nil
-        if let open = activityReading, open.agentID == agent.id, open.activity.id == pending.thread.id { return }
-        closeActivity()
-        let reading = PersonalAgentActivityReading(agentID: agent.id, activity: pending.thread.activity, isBoundThread: true)
-        activityReading = reading
-        startActivity(reading)
-    }
-
     private func observeSelected() {
         if let key = liveKey, live != nil, key.identity == selectedID, key.generation == generation, isVisible { return }
         stopObserving()
-        // Dots kept from an earlier reading are observed once this connection has read them.
         guard isVisible, !isLoading, let agent = selected, let client else { return }
         let current = generation
         liveKey = (agent.id, current)
         live = Task { [weak self] in
             let stream = await client.liveState(for: agent)
             for await update in stream {
-                // A state that arrives after the window moved on belongs to nothing shown here.
                 guard let self, !Task.isCancelled, self.generation == current, self.selectedID == agent.id else { break }
                 switch update {
                 case let .state(state): self.showLive(state)
-                case let .failed(failure): self.accept(failure)
+                case let .failed(failure): self.accept(failure, provider: agent.provider)
                 }
             }
         }
@@ -306,7 +246,6 @@ final class PersonalAgentCenter {
     private func showLive(_ state: PersonalAgentLiveState?) {
         if let agent = selected, agent.isPaused, let thread = state?.threads.first, thread.streamState == .attached,
            thread.isActive == true || thread.isInProgressTurn, !resumedSinceRead.contains(agent.id) {
-            // Inserted once: writing the same set again would tell every view of it to redraw.
             resumedSinceRead.insert(agent.id)
         }
         let status = PersonalAgentStatus(live: state, isPaused: selected.map(isPaused) ?? false)
@@ -315,121 +254,174 @@ final class PersonalAgentCenter {
     }
 
     func connect(sourceKey: String, draftSourceKey: String? = nil, makeClient: () -> any PersonalAgentClient) async {
+        await connect(sourceKey: sourceKey, draftSourceKey: draftSourceKey, providerIDs: [.dots]) {
+            PersonalAgentRouter([(.dots, makeClient())])
+        }
+    }
+
+    func connect(sourceKey: String, draftSourceKey: String? = nil, providers: [PersonalAgentProvider]) async {
+        await connect(sourceKey: sourceKey, draftSourceKey: draftSourceKey, providerIDs: providers.map(\.id)) {
+            providers.makeRouter()
+        }
+    }
+
+    private func readingSource(_ provider: PersonalAgentProviderID) -> String { provider.scoped(draftSourceKey) }
+
+    private func connect(sourceKey: String, draftSourceKey: String?, providerIDs ids: [PersonalAgentProviderID],
+                         makeRouter: () -> PersonalAgentRouter) async {
         let sameSource = self.sourceKey == sourceKey
-        let oldIdentity = sameSource ? agents.first?.id : nil
+        let oldIdentities = sameSource
+            ? Dictionary(agents.map { ($0.id.provider, $0.id) }, uniquingKeysWith: { first, _ in first }) : [:]
         let old = detach()
         let current = generation
         if !sameSource { clear() }
         self.sourceKey = sourceKey
         self.draftSourceKey = draftSourceKey ?? sourceKey
-        let source = self.draftSourceKey
+        providerIDs = ids
         await old?.stop()
         guard current == generation, !Task.isCancelled else { return }
-        // What this or another window last read of the source shows until the provider answers.
-        if agents.isEmpty, !hasLoaded, let kept = await readings?.reading(for: source) {
+        if agents.isEmpty, !hasLoaded, let readings {
+            var kept: [(PersonalAgentProviderID, PersonalAgentReading)] = []
+            for id in ids {
+                if let reading = await readings.reading(for: readingSource(id)) { kept.append((id, reading)) }
+            }
             guard current == generation, !Task.isCancelled else { return }
-            showKept(kept)
+            if !kept.isEmpty { showKept(kept) }
         }
-        let reader = makeClient()
+        let reader = makeRouter()
         client = reader
         isLoading = true
         failure = nil
         do {
-            let values = try await reader.agents()
+            var values = try await reader.agents()
+            var failures = await reader.providerFailures()
             guard current == generation, !Task.isCancelled else { return }
-            if let oldIdentity, let next = values.first?.id,
-               oldIdentity.accountID != next.accountID || oldIdentity.userID != next.userID {
-                throw PersonalAgentFailure.accountChanged
+            for id in ids where failures[id] == nil {
+                guard let old = oldIdentities[id], let next = values.first(where: { $0.id.provider == id })?.id,
+                      old.accountID != next.accountID || old.userID != next.userID else { continue }
+                if ids.count == 1 { throw PersonalAgentFailure.accountChanged }
+                failures[id] = .accountChanged
+                values.removeAll { $0.id.provider == id }
             }
-            // Dots kept under another account, or none now, are not this login's.
-            if let kept = keptAccount, values.first.map({ $0.id.accountID != kept.accountID || $0.id.userID != kept.userID }) ?? true {
-                dropKept()
+            endLogins(failures, of: ids)
+            for (id, kept) in keptAccounts where failures[id] == nil {
+                let first = values.first { $0.id.provider == id }?.id
+                if first.map({ $0.accountID != kept.accountID || $0.userID != kept.userID }) ?? true { dropKept(id) }
+                keptAccounts[id] = nil
             }
-            keptAccount = nil
-            readings?.noteAgents(values, source: source)
-            if agents != values { agents = values }
+            for id in ids where failures[id] == nil {
+                readings?.noteAgents(values.filter { $0.id.provider == id }, source: readingSource(id))
+            }
+            let shown = ids.flatMap { id in
+                failures[id] == nil ? values.filter { $0.id.provider == id }
+                    : agents.filter { $0.id.provider == id }.map { $0.with(connection: .offline) }
+            }
+            if providerFailures != failures { providerFailures = failures }
+            if agents != shown { agents = shown }
+            if ids.allSatisfy({ failures[$0] != nil }) { failure = ids.first.flatMap { failures[$0] } }
             hasLoaded = true
             isLoading = false
-            if let preferredID, values.contains(where: { $0.id == preferredID }) {
+            if let preferredID, shown.contains(where: { $0.id == preferredID }) {
                 closeActivity()
                 selectedID = preferredID
-            } else if !values.contains(where: { $0.id == selectedID }) {
-                selectedID = values.first(where: \.isPrimary)?.id ?? values.first?.id
+            } else if !shown.contains(where: { $0.id == selectedID }) {
+                selectedID = shown.first(where: \.isPrimary)?.id ?? shown.first?.id
             }
             preferredID = nil
             reportShown()
-            // A new connection rereads the profiles, whose signed picture locations and pauses may be new.
             resumedSinceRead = []
             unavailableAvatars = []
             unavailableSprites = []
             loadAvatars(values, from: reader, generation: current)
             await showSelected()
-            guard current == generation, !Task.isCancelled else { return }
-            openPendingThread()
         } catch {
+            let failures = ids.count > 1 ? await reader.providerFailures() : [:]
             guard current == generation, !Task.isCancelled else { return }
-            // A connection that fails takes the task it was to open with it: a later one is the person's.
-            pendingThread = nil
             isLoading = false
-            accept(error)
+            guard ids.count > 1 else { return acceptAll(error) }
+            if providerFailures != failures { providerFailures = failures }
+            endLogins(failures, of: ids)
+            let marked = agents.map { failures[$0.provider] == nil ? $0 : $0.with(connection: .offline) }
+            if marked != agents { agents = marked }
+            failure = ids.first.flatMap { failures[$0] } ?? error as? PersonalAgentFailure ?? .network
         }
     }
 
-    /// Shows what was kept of the source: the dots, the chosen dot's newest messages and the pictures.
-    /// Nothing of it counts as read now; this connection's reads replace it.
-    private func showKept(_ kept: PersonalAgentReading) {
-        keptAccount = (kept.accountID, kept.userID)
-        agents = kept.agents
+    private func endLogins(_ failures: [PersonalAgentProviderID: PersonalAgentFailure], of ids: [PersonalAgentProviderID]) {
+        for id in ids {
+            guard let failure = failures[id], Self.endsTheLogin(failure) else { continue }
+            if !draftSourceKey.isEmpty { readings?.forget(source: readingSource(id)) }
+            remove(id)
+        }
+    }
+
+    private func showKept(_ readings: [(PersonalAgentProviderID, PersonalAgentReading)]) {
+        var shown: [PersonalAgent] = []
+        for (id, kept) in readings {
+            let listed = kept.agents.filter { $0.id.provider == id }
+            keptAccounts[id] = (kept.accountID, kept.userID)
+            shown += listed
+            for agent in listed {
+                guard let avatar = agent.avatar, let data = kept.avatars[
+                    PersonalAgentReading.pictureKey(agentID: agent.id.agentID, version: avatar.version)] else { continue }
+                avatarData[AvatarKey(identity: agent.id, version: avatar.version)] = data
+            }
+            spriteSheets.merge(kept.sheets.map { (id.scoped($0.key), $0.value) }) { first, _ in first }
+        }
+        agents = shown
         hasLoaded = true
-        if let preferredID, kept.agents.contains(where: { $0.id == preferredID }) {
+        if let preferredID, shown.contains(where: { $0.id == preferredID }) {
             selectedID = preferredID
         } else {
-            selectedID = kept.agents.first(where: \.isPrimary)?.id ?? kept.agents.first?.id
+            selectedID = shown.first(where: \.isPrimary)?.id ?? shown.first?.id
         }
-        avatarData = Dictionary(kept.agents.compactMap { agent in
-            agent.avatar.flatMap { avatar in
-                kept.avatars[PersonalAgentReading.pictureKey(agentID: agent.id.agentID, version: avatar.version)]
-                    .map { (AvatarKey(identity: agent.id, version: avatar.version), $0) }
-            }
-        }, uniquingKeysWith: { first, _ in first })
-        spriteSheets = kept.sheets
         if let selectedID { prepareConversation(selectedID) }
         reportShown()
     }
 
-    /// Forgets dots kept under an account this connection's read did not find.
-    private func dropKept() {
-        selectedID = nil
+    private func dropKept(_ provider: PersonalAgentProviderID) {
+        if selectedID.map({ $0.provider == provider }) ?? true { selectedID = nil }
         reportShown()
-        conversations = [:]
-        detailsByAgent = [:]
-        avatarData = [:]
-        spriteSheets = [:]
+        let pets = Set(agents.filter { $0.id.provider == provider }.compactMap(\.petID).map(provider.scoped))
+        conversations.filter { $0.key.provider == provider }.values.forEach { $0.close() }
+        conversations = conversations.filter { $0.key.provider != provider }
+        detailsByAgent = detailsByAgent.filter { $0.key.provider != provider }
+        avatarData = avatarData.filter { $0.key.identity.provider != provider }
+        spriteSheets = spriteSheets.filter { !pets.contains($0.key) }
     }
 
-    /// The dot's conversation, made with its draft and, when one was kept, its newest messages as
-    /// last shown, not yet read on this connection.
+    private func remove(_ provider: PersonalAgentProviderID) {
+        if selectedID?.provider == provider {
+            stopObserving()
+            closeActivity()
+            cancelOutputs()
+            events?.cancel()
+        }
+        dropKept(provider)
+        keptAccounts[provider] = nil
+        agents.removeAll { $0.id.provider == provider }
+    }
+
     private func prepareConversation(_ id: PersonalAgentIdentity) {
         guard conversations[id] == nil else { return }
         let state = PersonalAgentConversation(draft: drafts.draft(source: draftSourceKey, identity: id),
             optionReply: drafts.optionReply(source: draftSourceKey, identity: id))
         conversations[id] = state
-        guard let room = readings?.room(of: id, source: draftSourceKey) else { return }
+        guard let room = readings?.room(of: id, source: readingSource(id.provider)) else { return }
         state.messages = room.messages
         state.roomLifecycle = room.lifecycle
         reconcileReplies(state)
     }
 
     func select(_ id: PersonalAgentIdentity) async {
-        if let pending = pendingThread, pending.agent != id { pendingThread = nil }
         guard agents.contains(where: { $0.id == id }), selectedID != id else { return }
+        conversation?.forgetSecureInput()
         closeActivity()
         cancelOutputs()
         events?.cancel()
         selectedID = id
         reportShown()
         stopObserving()
-        // While the dots are read, a kept dot shows what was kept; the read shows it once it ends.
         if isLoading { return prepareConversation(id) }
         await showSelected()
     }
@@ -438,7 +430,6 @@ final class PersonalAgentCenter {
         guard let agent = selected, let client else { return }
         let current = generation
         prepareConversation(agent.id)
-        // Each connection reads the details again: an earlier connection's reads were dropped with it.
         refreshDetails()
         await refreshConversation()
         guard selectedID == agent.id, current == generation, !Task.isCancelled else { return }
@@ -450,11 +441,9 @@ final class PersonalAgentCenter {
                 switch update {
                 case .connected: self.isReconnecting = false
                 case .reconnecting: self.isReconnecting = true
-                case let .failed(failure): self.accept(failure)
+                case let .failed(failure): self.accept(failure, provider: agent.provider)
                 case .changed:
-                    // The open reply thread reads its latest page on the same signal; nothing polls.
                     Task { await self.refreshFocusedReplies() }
-                    // Coalesce updates while a bounded read is already in flight.
                     if self.conversation?.isLoading == true { self.pendingRefresh = true }
                     else { await self.refreshConversation() }
                 }
@@ -463,8 +452,6 @@ final class PersonalAgentCenter {
         observeSelected()
     }
 
-    /// Reads the latest page again, back to the oldest message shown, or the next earlier page.
-    /// True only when this read completed and its result is shown.
     @discardableResult
     func refreshConversation(older: Bool = false) async -> Bool {
         guard let agent = selected, let reader = client, let state = conversations[agent.id], !state.isLoading else { return false }
@@ -490,8 +477,6 @@ final class PersonalAgentCenter {
             if !older, state.loaded, !previousIDs.isEmpty {
                 var visited = Set<String>()
                 let oldest = state.messages.first!
-                // Revalidate the displayed range, including old edits/deletions.
-                // Separately accepted sends never serve as a history boundary.
                 func reachesBoundary() -> Bool {
                     if incoming.contains(where: { $0.id == oldest.id }) { return true }
                     if let target = oldest.createdAt, let start = incoming.first?.createdAt { return start <= target }
@@ -507,16 +492,12 @@ final class PersonalAgentCenter {
                 }
             }
             let shown = older ? DotsProjection.merge(state.messages, with: incoming, older: true) : incoming
-            // The same messages read again draw nothing again.
             if state.messages != shown { state.messages = shown }
             state.replies.noteRoom(incoming, epoch: epoch)
-            // The Outputs look only at the messages this read returned.
             let outputs = detailsByAgent[agent.id]?.outputs
             outputs?.noteRoom(incoming)
             if !older, let lifecycle = page.roomLifecycle, state.roomLifecycle != lifecycle { state.roomLifecycle = lifecycle }
             let confirmed = Set(state.messages.map(\.id))
-            // A successful latest read is authoritative even if an accepted
-            // message was deleted before that read. Do not retain a ghost copy.
             state.sentMessages.removeAll { confirmed.contains($0.id) || (!older && acceptedBeforeRead.contains($0.id)) }
             if let request = state.draft.pending,
                state.messages.contains(where: { $0.author == .person && $0.requestID == request.requestID }) {
@@ -528,7 +509,7 @@ final class PersonalAgentCenter {
             outputs?.noteConversation(before: state.before, loaded: true)
             if !older {
                 state.hasCompleteTail = true
-                readings?.noteRoom(state.messages, lifecycle: state.roomLifecycle, of: agent, source: draftSourceKey)
+                readings?.noteRoom(state.messages, lifecycle: state.roomLifecycle, of: agent, source: readingSource(agent.provider))
             }
             succeeded = true
             reconcileReplies(state)
@@ -537,9 +518,8 @@ final class PersonalAgentCenter {
             guard current == generation, !Task.isCancelled else { return false }
             let failure = error as? PersonalAgentFailure ?? .network
             if older { state.olderFailure = failure } else { state.failure = failure }
-            // A window not read through to the latest message counts no thread for certain.
             if !older, state.hasCompleteTail { state.hasCompleteTail = false; reconcileReplies(state) }
-            if failure == .accountChanged || failure == .signInRequired { accept(failure) }
+            if failure == .accountChanged || failure == .signInRequired { accept(failure, provider: agent.provider) }
         }
         state.isLoading = false
         if pendingRefresh, current == generation {
@@ -549,15 +529,12 @@ final class PersonalAgentCenter {
         return succeeded
     }
 
-    /// Reads the selected dot's Activity, schedules and computers again, each on its own.
     func refreshDetails() {
         guard let agent = selected, let reader = client else { return }
         let current = generation
         let details = detailsByAgent[agent.id] ?? PersonalAgentDetails()
         detailsByAgent[agent.id] = details
         details.refreshEpoch += 1
-        // The Outputs read again from the first of the tasks' work when they are next shown; the
-        // conversation's loaded messages are looked at once to begin it.
         details.outputs?.cancel()
         let outputs = PersonalAgentOutputs(roomID: agent.id.roomID)
         if let state = conversations[agent.id], state.loaded {
@@ -567,7 +544,6 @@ final class PersonalAgentCenter {
         details.outputs = outputs
         details.threads = PersonalAgentThreadList()
         let epoch = details.refreshEpoch
-        // The shown list stays; its next page is the old read's, so "Show more" waits for the new first page.
         details.activityCursor = nil
         Task {
             do {
@@ -576,7 +552,7 @@ final class PersonalAgentCenter {
                 details.activity = .loaded(page.items)
                 details.activityCursor = page.cursor
             } catch {
-                if current == generation, epoch == details.refreshEpoch { details.activity = .failed(detailFailure(error)) }
+                if current == generation, epoch == details.refreshEpoch { details.activity = .failed(detailFailure(error, provider: agent.provider)) }
             }
         }
         Task {
@@ -584,17 +560,68 @@ final class PersonalAgentCenter {
                 let values = try await reader.schedules(for: agent)
                 if current == generation, epoch == details.refreshEpoch { details.schedules = .loaded(values) }
             } catch {
-                if current == generation, epoch == details.refreshEpoch { details.schedules = .failed(detailFailure(error)) }
+                if current == generation, epoch == details.refreshEpoch { details.schedules = .failed(detailFailure(error, provider: agent.provider)) }
             }
+        }
+        if agent.capabilities.contains(.memoryFiles) {
+            Task { await loadMemory(agent, from: reader, into: details, generation: current, epoch: epoch) }
         }
         Task {
             do {
                 let values = try await reader.computers(for: agent)
                 if current == generation, epoch == details.refreshEpoch { details.computers = .loaded(values) }
             } catch {
-                if current == generation, epoch == details.refreshEpoch { details.computers = .failed(detailFailure(error)) }
+                if current == generation, epoch == details.refreshEpoch { details.computers = .failed(detailFailure(error, provider: agent.provider)) }
             }
         }
+    }
+
+    private func loadMemory(_ agent: PersonalAgent, from reader: PersonalAgentRouter, into details: PersonalAgentDetails,
+                            generation current: Int, epoch: Int) async {
+        do {
+            let files = try await reader.memoryFiles(for: agent)
+            if current == generation, epoch == details.refreshEpoch { details.memory = .loaded(files) }
+        } catch {
+            if current == generation, epoch == details.refreshEpoch { details.memory = .failed(detailFailure(error, provider: agent.provider)) }
+        }
+    }
+
+    func revertMemory(_ kind: PersonalAgentMemoryFile.Kind) async {
+        guard let agent = selected, let reader = client, let details = detailsByAgent[agent.id] else { return }
+        let current = generation
+        details.memoryFailures[kind] = nil
+        do {
+            let files = try await reader.memoryFiles(for: agent)
+            guard current == generation, let fresh = files.first(where: { $0.kind == kind }) else { return }
+            guard let shown = details.memory.value else { details.memory = .loaded(files); return }
+            details.memory = .loaded(shown.map { $0.kind == kind ? fresh : $0 })
+        } catch {
+            if current == generation { details.memoryFailures[kind] = detailFailure(error, provider: agent.provider) }
+        }
+    }
+
+    @discardableResult
+    func saveMemoryFile(_ file: PersonalAgentMemoryFile, text: String) async -> Bool {
+        guard let agent = selected, let reader = client, let details = detailsByAgent[agent.id],
+              !details.savingMemory.contains(file.kind) else { return false }
+        let current = generation
+        details.savingMemory.insert(file.kind)
+        defer { details.savingMemory.remove(file.kind) }
+        do {
+            let saved = try await reader.saveMemoryFile(file.kind, text: text, replacing: file.revision, for: agent)
+            guard current == generation, let files = details.memory.value else { return false }
+            details.memory = .loaded(files.map { $0.kind == saved.kind ? saved : $0 })
+            details.memoryFailures[file.kind] = nil
+            return true
+        } catch {
+            if current == generation { details.memoryFailures[file.kind] = detailFailure(error, provider: agent.provider) }
+            return false
+        }
+    }
+
+    func cancelTurn() async {
+        guard let agent = selected, agent.capabilities.contains(.stopTurn), let reader = client else { return }
+        do { try await reader.cancelTurn(for: agent) } catch { _ = detailFailure(error, provider: agent.provider) }
     }
 
     func loadMoreActivity() async {
@@ -606,43 +633,37 @@ final class PersonalAgentCenter {
         defer { details.isLoadingMoreActivity = false }
         do {
             let page = try await reader.activity(for: agent, cursor: cursor)
-            // A refresh since then replaced the list this page continued.
             guard current == generation, epoch == details.refreshEpoch, let shown = details.activity.value else { return }
             let known = Set(shown.map(\.id))
             details.activity = .loaded(DotsProjection.sortedActivity(shown + page.items.filter { !known.contains($0.id) }))
             details.activityCursor = page.cursor
         } catch {
-            if current == generation { _ = detailFailure(error) }
+            if current == generation { _ = detailFailure(error, provider: agent.provider) }
         }
     }
 
-    /// A part's own failure; a changed account or sign-in also ends the whole view, as any read does.
-    private func detailFailure(_ error: Error) -> PersonalAgentFailure {
+    private func detailFailure(_ error: Error, provider: PersonalAgentProviderID) -> PersonalAgentFailure {
         let failure = error as? PersonalAgentFailure ?? .network
-        if failure == .accountChanged || failure == .signInRequired { accept(failure) }
+        if failure == .accountChanged || failure == .signInRequired { accept(failure, provider: provider) }
         return failure
     }
 
-    // MARK: Outputs
-
-    /// Begins reading the selected dot's Outputs, once, when they are first shown.
     func startOutputs() {
         guard let (outputs, agent, reader, isCurrent) = currentOutputs() else { return }
         outputs.start(reader: reader, agent: agent, conversationBefore: conversation?.before, isCurrent: isCurrent,
-                      failed: { [weak self] in _ = self?.detailFailure($0) })
+                      failed: { [weak self] in _ = self?.detailFailure($0, provider: agent.provider) })
     }
 
-    /// Reads further back: an earlier page of messages and more of the tasks' work.
     func readEarlierOutputs() {
         guard let (outputs, agent, reader, isCurrent) = currentOutputs() else { return }
         outputs.readEarlier(reader: reader, agent: agent, conversationBefore: conversation?.before, isCurrent: isCurrent,
-                            failed: { [weak self] in _ = self?.detailFailure($0) })
+                            failed: { [weak self] in _ = self?.detailFailure($0, provider: agent.provider) })
     }
 
     func retryOutputs() {
         guard let (outputs, agent, reader, isCurrent) = currentOutputs() else { return }
         outputs.retry(reader: reader, agent: agent, conversationBefore: conversation?.before, isCurrent: isCurrent,
-                      failed: { [weak self] in _ = self?.detailFailure($0) })
+                      failed: { [weak self] in _ = self?.detailFailure($0, provider: agent.provider) })
     }
 
     private func currentOutputs() -> (PersonalAgentOutputs, PersonalAgent, any PersonalAgentClient, @MainActor () -> Bool)? {
@@ -657,7 +678,6 @@ final class PersonalAgentCenter {
         return (outputs, agent, reader, isCurrent)
     }
 
-    /// The bytes of a file a task left on the dot's computer, for the dot shown on this connection.
     func download(_ file: PersonalAgentRemoteFile, for identity: PersonalAgentIdentity) async throws -> PersonalAgentDownload {
         guard let agent = selected, agent.id == identity, let client else { throw PersonalAgentFailure.stopped }
         let current = generation
@@ -666,17 +686,13 @@ final class PersonalAgentCenter {
             guard current == generation, selectedID == identity else { throw PersonalAgentFailure.stopped }
             return value
         } catch let error as DotsRemoteFileError {
-            // The person is told what failed; the step and code stay with the transport's checks.
             throw error.failure
         } catch {
-            if current == generation { _ = detailFailure(error) }
+            if current == generation { _ = detailFailure(error, provider: agent.provider) }
             throw error
         }
     }
 
-    // MARK: Bound threads
-
-    /// Reads the selected dot's bound threads, once for each refresh of its details, when first shown.
     func startThreads() {
         guard let agent = selected, let reader = client, let details = detailsByAgent[agent.id],
               let list = details.threads, !list.started else { return }
@@ -687,12 +703,11 @@ final class PersonalAgentCenter {
                 let values = try await PersonalAgentThreads.read(from: reader, agent: agent)
                 if current == generation, details.threads === list { list.state = .loaded(values) }
             } catch {
-                if current == generation, details.threads === list { list.state = .failed(detailFailure(error)) }
+                if current == generation, details.threads === list { list.state = .failed(detailFailure(error, provider: agent.provider)) }
             }
         }
     }
 
-    /// Opens a task the dot spawned, from its details' list, in the same reader as an Activity task.
     func openThread(_ id: String) {
         guard let agent = selected, let thread = detailsByAgent[agent.id]?.threads?.tasks.first(where: { $0.id == id })
         else { return }
@@ -707,10 +722,6 @@ final class PersonalAgentCenter {
         for details in detailsByAgent.values { details.outputs?.cancel() }
     }
 
-    // MARK: An Activity task's execution record
-
-    /// Opens a task the selected dot's Activity lists. Only a task in that list opens: it is how the
-    /// provider's own app knows the task is the dot's, and no other thread is read.
     func openActivity(_ id: String) {
         guard let agent = selected, let details = detailsByAgent[agent.id],
               let activity = details.activity.value?.first(where: { $0.id == id }) else { return }
@@ -721,13 +732,11 @@ final class PersonalAgentCenter {
         startActivity(reading)
     }
 
-    /// Back to the dot's conversation; reads still running are dropped.
     func closeActivity() {
         activityReading?.cancel()
         activityReading = nil
     }
 
-    /// Reads the open task again from its newest turns, as when it opened.
     func reloadActivity() {
         guard let reading = activityReading else { return }
         reading.cancel()
@@ -735,7 +744,6 @@ final class PersonalAgentCenter {
         startActivity(reading)
     }
 
-    /// The turns before the ones read.
     func loadEarlierActivityTurns() {
         guard let (reading, agent, reader) = currentActivity(), !reading.history.isLoadingEarlierTurns,
               let cursor = reading.history.state.thread?.turnsNextCursor else { return }
@@ -751,12 +759,11 @@ final class PersonalAgentCenter {
             } catch {
                 guard isCurrent() else { return }
                 reading.history.isLoadingEarlierTurns = false
-                reading.history.earlierTurnsFailure = self?.detailFailure(error)
+                reading.history.earlierTurnsFailure = self?.detailFailure(error, provider: agent.provider)
             }
         }
     }
 
-    /// The next items of one turn: its first page if none were read, else the page after them.
     func loadActivityItems(of turnID: String) {
         guard let (reading, agent, reader) = currentActivity(), !reading.history.loadingItems.contains(turnID) else { return }
         let next = reading.history.itemsToRead(of: turnID)
@@ -766,7 +773,6 @@ final class PersonalAgentCenter {
         }
     }
 
-    /// Reads again every turn whose items could not be read.
     func retryActivityItems() {
         guard let reading = activityReading else { return }
         for turnID in reading.history.turns.map(\.id) where reading.history.itemFailures[turnID] != nil {
@@ -789,13 +795,12 @@ final class PersonalAgentCenter {
                 self?.readFirstItems(of: added, in: reading, agent: agent, reader: reader)
             } catch {
                 guard isCurrent() else { return }
-                let failure = self?.detailFailure(error) ?? .network
+                let failure = self?.detailFailure(error, provider: agent.provider) ?? .network
                 reading.history.phase = failure == .missing ? .missing : .failed(failure)
             }
         }
     }
 
-    /// The first items of the turns a page added, newest first, each read on its own.
     private func readFirstItems(of turnIDs: [String], in reading: PersonalAgentActivityReading, agent: PersonalAgent,
                                 reader: any PersonalAgentClient) {
         for turnID in turnIDs.reversed() {
@@ -820,7 +825,7 @@ final class PersonalAgentCenter {
         } catch {
             guard isCurrent() else { return }
             reading.history.loadingItems.remove(turnID)
-            reading.history.itemFailures[turnID] = detailFailure(error)
+            reading.history.itemFailures[turnID] = detailFailure(error, provider: agent.provider)
         }
     }
 
@@ -830,8 +835,6 @@ final class PersonalAgentCenter {
         return (reading, agent, reader)
     }
 
-    /// Runs a read of the open task. It applies only while the task is still open, on the same
-    /// connection, and was not cancelled.
     private func runActivity(_ reading: PersonalAgentActivityReading,
                              _ body: @escaping @MainActor (_ isCurrent: @escaping @MainActor () -> Bool) async -> Void) {
         let current = generation
@@ -854,14 +857,12 @@ final class PersonalAgentCenter {
                     let data = try await reader.avatar(for: agent)
                     guard self.generation == current, !Task.isCancelled else { return }
                     self.avatarData[key] = data
-                    self.readings?.noteAvatar(data, of: agent, source: self.draftSourceKey)
+                    self.readings?.noteAvatar(data, of: agent, source: self.readingSource(agent.provider))
                 } catch {
-                    // A picture that cannot be read leaves the dot's initial; the messages carry on.
                     guard self.generation == current else { return }
                     self.unavailableAvatars.insert(key)
                 }
             }
-            // The animated forms after every still picture: a dot without one keeps its picture.
             await self?.loadSpriteSheets(values, from: reader, generation: current)
         }
     }
@@ -874,62 +875,53 @@ final class PersonalAgentCenter {
     private func loadSpriteSheets(_ values: [PersonalAgent], from reader: any PersonalAgentClient, generation current: Int) async {
         var looked = Set<String>()
         for agent in values {
-            // Dots that share a pet share its sheet.
-            guard let id = agent.petID, looked.insert(id).inserted else { continue }
+            guard let id = agent.petID, case let key = agent.provider.scoped(id), looked.insert(key).inserted else { continue }
             let pet: PersonalAgentPet?
             do { pet = try await reader.pet(id, for: agent) } catch {
                 guard generation == current, !Task.isCancelled else { return }
-                // Another login clears the whole reading, as the details do; a passing failure keeps
-                // what is shown, as reconnecting does.
-                if Self.endsTheLogin(error) { return accept(error) }
+                if Self.endsTheLogin(error) { return accept(error, provider: agent.provider) }
                 continue
             }
             guard generation == current, !Task.isCancelled else { return }
-            // A pet gone, or one without a sheet to read, leaves the still picture.
             guard let pet else {
-                if spriteSheets[id] != nil { spriteSheets[id] = nil }
-                readings?.noteSheet(nil, pet: id, of: agent, source: draftSourceKey)
+                if spriteSheets[key] != nil { spriteSheets[key] = nil }
+                readings?.noteSheet(nil, pet: id, of: agent, source: readingSource(agent.provider))
                 continue
             }
-            let key = id + "|" + pet.version
-            guard spriteSheets[id]?.version != pet.version else { continue }
-            // A new version that cannot be read does not leave the old one playing.
-            spriteSheets[id] = nil
-            guard !unavailableSprites.contains(key) else { continue }
+            let version = key + "|" + pet.version
+            guard spriteSheets[key]?.version != pet.version else { continue }
+            spriteSheets[key] = nil
+            guard !unavailableSprites.contains(version) else { continue }
             do {
                 let data = try await reader.spriteSheet(pet, for: agent)
                 guard generation == current, !Task.isCancelled else { return }
                 let sheet = PersonalAgentSpriteSheet(data: data, version: pet.version)
-                spriteSheets[id] = sheet
-                readings?.noteSheet(sheet, pet: id, of: agent, source: draftSourceKey)
+                spriteSheets[key] = sheet
+                readings?.noteSheet(sheet, pet: id, of: agent, source: readingSource(agent.provider))
             } catch {
                 guard generation == current else { return }
-                if Self.endsTheLogin(error) { return accept(error) }
-                unavailableSprites.insert(key)
+                if Self.endsTheLogin(error) { return accept(error, provider: agent.provider) }
+                unavailableSprites.insert(version)
             }
         }
     }
 
     func disconnect() async {
-        pendingThread = nil
         let old = detach()
         await old?.stop()
     }
 
-    /// Where files picked or dropped now go: the shown dot's draft on this connection. Taken when the
-    /// person starts choosing, so a dot, account or home chosen before the files arrive never gets them.
     func fileTarget() -> PersonalAgentFileTarget? {
-        guard client != nil, let agent = selected, let state = conversation, state.allowsAttachments else { return nil }
+        guard client != nil, let agent = selected, let state = conversation, state.allowsAttachments,
+              agent.capabilities.contains(.attachments) else { return nil }
         let draft = state.draft
         return .init(agent: agent, draft: draft, generation: generation)
     }
 
-    /// Copies the files into the target's draft, and uploads each once copied.
     func attach(_ sources: [PersonalAgentFileSource], to target: PersonalAgentFileTarget) async {
         await attach(to: target) { await $0.addFiles(sources) }
     }
 
-    /// A pasted picture, as the PNG bytes `encode` makes.
     func attachImage(to target: PersonalAgentFileTarget, encode: @escaping @Sendable () -> Data?) async {
         await attach(to: target) { await $0.addImage(name: "image.png", mimeType: "image/png", encode: encode) }
     }
@@ -937,22 +929,20 @@ final class PersonalAgentCenter {
     private func attach(to target: PersonalAgentFileTarget, _ add: (PersonalAgentDraft) async -> [UUID]) async {
         guard target.generation == generation else { return }
         let added = await add(target.draft)
-        // Files copied after the connection changed stay in their own dot's draft, for a retry there.
         for id in added {
             if target.generation == generation { startUpload(id, in: target.draft, for: target.agent) }
             else { target.draft.setState(id, .failed(.uploadInterrupted)) }
         }
     }
 
-    /// Uploads again every file of the selected dot's draft whose upload failed or was interrupted.
     func retryUploads() {
-        guard let agent = selected, let state = conversation, state.allowsAttachments else { return }
+        guard let agent = selected, let state = conversation, state.allowsAttachments,
+              agent.capabilities.contains(.attachments) else { return }
         let draft = state.draft
         guard draft.pending == nil, !draft.isSending else { return }
         for file in draft.files where file.failure != nil { startUpload(file.id, in: draft, for: agent) }
     }
 
-    /// Removing a file stops its upload here; what the room may already hold stays there.
     func removeFile(_ id: UUID) {
         guard let draft = conversation?.draft, draft.pending == nil, !draft.isSending else { return }
         uploads.removeValue(forKey: id)?.cancel()
@@ -972,11 +962,9 @@ final class PersonalAgentCenter {
             draft.setState(id, .uploading)
             do {
                 let prepared = try await preparer.prepare(file.copy, name: file.name, mimeType: file.mimeType)
-                // Preparation may convert or re-encode a picture; what goes up is checked again.
                 guard PersonalAgentFileRules.accepts(size: prepared.data.count) else { throw PersonalAgentFailure.attachmentLimit }
                 try Task.checkCancellation()
                 let uploaded = try await reader.upload(prepared, to: agent)
-                // A result that outlives its connection is not this draft's to keep.
                 guard !Task.isCancelled, generation == current else { throw CancellationError() }
                 draft.setState(id, .uploaded(uploaded))
             } catch {
@@ -989,7 +977,7 @@ final class PersonalAgentCenter {
                     draft.setState(id, .failed(failure.flatMap { known.contains($0) ? $0 : nil } ?? .uploadFailed))
                 }
                 if generation == current, let failure, failure == .accountChanged || failure == .signInRequired {
-                    accept(failure)
+                    accept(failure, provider: agent.provider)
                 }
             }
         }
@@ -1003,19 +991,14 @@ final class PersonalAgentCenter {
         let draft = state.draft
         var intended: PersonalAgentDraft.Intended?
         if draft.pending == nil {
-            // Files still being copied in are not yet part of what Send would take.
             guard !draft.isSending, !draft.isAddingFiles else { return }
-            // Send during uploads sends this text and these files once they are in, as the provider's
-            // composer does; the editor stays locked meanwhile, and a file that fails stops the send.
-            // The reply target is the open thread's as Send is pressed, kept through the uploads below:
-            // closing the dialog or opening another thread meanwhile does not move it.
             let pressed = draft.intended(replyingTo: state.replies.focus?.target)
             intended = pressed
-            if pressed.reply != nil, !state.allowsReplies {
+            if pressed.reply != nil, !state.allowsReplies || !agent.capabilities.contains(.replies) {
                 draft.failure = .repliesNotAllowed
                 return
             }
-            if !pressed.files.isEmpty, !state.allowsAttachments {
+            if !pressed.files.isEmpty, !state.allowsAttachments || !agent.capabilities.contains(.attachments) {
                 draft.failure = .attachmentsNotAllowed
                 return
             }
@@ -1041,15 +1024,11 @@ final class PersonalAgentCenter {
         let epoch = state.replies.beginRead()
         do {
             var message = try await reader.send(submission, to: agent)
-            // A reply the response does not describe as one still answers the message it was sent to.
             if message.replyToMessageID == nil, let target = submission.replyTarget { message.replyToMessageID = target.messageID }
-            // The old account's own draft may finish after navigation. It must
-            // never clear the new account's input or append to its conversation.
             draft.accepted(submission.requestID)
             if current == generation {
                 state.sentMessages = DotsProjection.merge(state.sentMessages, with: [message], older: false)
                 state.replies.noteSent(message, epoch: epoch)
-                // A reply shows in its thread; the room stays where the person was reading.
                 if submission.replyTarget == nil { state.anchor = message.id }
                 reconcileReplies(state)
                 refreshAfterSend = selectedID == agent.id
@@ -1058,12 +1037,9 @@ final class PersonalAgentCenter {
             let failure = error as? PersonalAgentFailure ?? .deliveryUnknown
             if draft.pending?.requestID == submission.requestID { draft.failed(failure, retry: retry) }
             if current == generation { reconcileReplies(state) }
-            if current == generation, failure == .accountChanged || failure == .signInRequired { accept(failure) }
+            if current == generation, failure == .accountChanged || failure == .signInRequired { accept(failure, provider: agent.provider) }
         }
-        // A slow history backfill must not hold the shared editor's send lock.
         draft.isSending = false
-        // A read that showed this request arrived while it was being sent settles it now, from what is
-        // already read: nothing is read or sent for it.
         if current == generation, draft.pending?.requestID == submission.requestID { reconcileReplies(state) }
         if refreshAfterSend, current == generation, selectedID == agent.id {
             if state.isLoading { pendingRefresh = true }
@@ -1079,10 +1055,9 @@ final class PersonalAgentCenter {
         return value
     }
 
-    private func detach() -> (any PersonalAgentClient)? {
+    private func detach() -> PersonalAgentRouter? {
         generation += 1
         thumbnailStore?.forgetFailures()
-        // A local stop: each file is left to retry, and nothing is deleted on the provider.
         uploads.values.forEach { $0.cancel() }
         uploads = [:]
         uploadQueues = [:]
@@ -1097,9 +1072,9 @@ final class PersonalAgentCenter {
         isLoading = false
         isReconnecting = false
         for state in conversations.values {
+            state.close()
             state.isLoading = false
             state.loadID = nil
-            // A reply page that answers after this is not the new connection's.
             for thread in state.replies.threads.values {
                 thread.isLoadingOlder = false
                 thread.olderLoad = nil
@@ -1112,7 +1087,6 @@ final class PersonalAgentCenter {
         return old
     }
 
-    /// Explicitly reconnecting acknowledges a changed login in the same home.
     func forgetReadings() {
         clear()
         sourceKey = nil
@@ -1124,6 +1098,7 @@ final class PersonalAgentCenter {
     }
 
     private func clear() {
+        conversations.values.forEach { $0.close() }
         stopObserving()
         resumedSinceRead = []
         closeActivity()
@@ -1138,23 +1113,46 @@ final class PersonalAgentCenter {
         spriteSheets = [:]
         unavailableSprites = []
         thumbnailStore = nil
-        keptAccount = nil
+        keptAccounts = [:]
         hasLoaded = false
         failure = nil
+        providerFailures = [:]
     }
 
-    func accept(_ error: Error) {
+    func accept(_ error: Error, provider: PersonalAgentProviderID? = nil) {
+        let value = error as? PersonalAgentFailure ?? .network
+        let endsLogin = value == .accountChanged || value == .signInRequired
+        if providerIDs.count > 1, let scope = provider {
+            providerFailures[scope] = value
+            if endsLogin {
+                if !draftSourceKey.isEmpty { readings?.forget(source: readingSource(scope)) }
+                remove(scope)
+            } else {
+                let marked = agents.map { $0.provider == scope ? $0.with(connection: .offline) : $0 }
+                if marked != agents { agents = marked }
+            }
+            if providerIDs.allSatisfy({ providerFailures[$0] != nil }) {
+                failure = providerIDs.first.flatMap { providerFailures[$0] } ?? value
+            }
+            return
+        }
+        acceptAll(value)
+    }
+
+    private func acceptAll(_ error: Error) {
         let value = error as? PersonalAgentFailure ?? .network
         if value == .accountChanged || value == .signInRequired {
-            // What was kept of this source belongs to a login that ended or changed.
-            if !draftSourceKey.isEmpty { readings?.forget(source: draftSourceKey) }
-            keptAccount = nil
+            if !draftSourceKey.isEmpty {
+                (providerIDs.isEmpty ? [.dots] : providerIDs).forEach { readings?.forget(source: readingSource($0)) }
+            }
+            keptAccounts = [:]
             stopObserving()
             closeActivity()
             cancelOutputs()
             agents = []
             selectedID = nil
             reportShown()
+            conversations.values.forEach { $0.close() }
             conversations = [:]
             detailsByAgent = [:]
             avatarData = [:]

@@ -1,22 +1,5 @@
 import SwiftUI
 
-// A turn's work as the Claude desktop app's Code screen draws it (`TurnStatus`, `TurnStatusStep` in
-// its design system; 2026-10-15 user decision), the same for every
-// harness. Each call and the provider's own thinking is one line — what was done, muted, and what it
-// was done to — with a caret after the words when it opens into what it holds. A run of two or more
-// calls reads as one summary line that opens into a card with a one-point ring and a cell per call,
-// the thinking among them in its place.
-// The colors are Yardlet's own; the words are each provider's (`ConversationLineWording`): a Codex
-// command reads as the Codex app words it ("Read Parser.swift", "Ran swift test"), a Claude Code
-// call as Claude Code does ("Searched TODO", "Ran tests").
-//
-// A line keeps what the cards it replaced offered: a command's whole command, live output and exit
-// code and "Run in terminal" (plan B10), a file change's diff box and file links, a call's input,
-// output, MCP result and error, the "Allowed" mark of an answered request, "Copy item details", the
-// history match's tint, and a failed call opening itself. Its actions stay in view at the end of the
-// line. A command starts folded while it runs and after (2026-10-16, `ConversationWorkDisclosure`);
-// its line marks that it runs, and a Claude Code shell task stops from it.
-
 private struct OpensDetailsForReviewKey: EnvironmentKey {
     static let defaultValue = false
 }
@@ -26,26 +9,21 @@ private struct ConversationDisclosureChoicesKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
-    /// Opens a file change's diff and the thinking when their lines appear, for window-less review
-    /// renders that cannot click them open. False in the app.
     var opensDetailsForReview: Bool {
         get { self[OpensDetailsForReviewKey.self] }
         set { self[OpensDetailsForReviewKey.self] = newValue }
     }
 
-    /// The turn's record of what the person opened and folded, which its lines start from.
     var conversationDisclosureChoices: ConversationDisclosureChoices? {
         get { self[ConversationDisclosureChoicesKey.self] }
         set { self[ConversationDisclosureChoicesKey.self] = newValue }
     }
 }
 
-/// The size of a status line's words, which the marks beside them are set on.
 enum ConversationStatusLineFont {
     static let size: CGFloat = 14
 }
 
-/// The words, trailing marks and caret of one status line.
 private struct ConversationStatusLineLabel<Trailing: View>: View {
     let words: ConversationLineWords
     let phase: ConversationItemPhase
@@ -55,7 +33,6 @@ private struct ConversationStatusLineLabel<Trailing: View>: View {
 
     @Environment(\.yardletInterfaceScale) private var interfaceScale
 
-    /// The line's words (Claude Code's `--chat-body`), which its marks are set on.
     static var fontSize: CGFloat { ConversationStatusLineFont.size }
 
     var body: some View {
@@ -69,7 +46,6 @@ private struct ConversationStatusLineLabel<Trailing: View>: View {
                 }
                 if !words.trailing.isEmpty { subject(words.trailing) }
             }
-            // A selection across the conversation takes the line's words, as the apps copy a folded line.
             .conversationSelectionText(words.text)
             .layoutPriority(1)
             trailing
@@ -82,7 +58,6 @@ private struct ConversationStatusLineLabel<Trailing: View>: View {
         }
         .font(.system(size: Self.fontSize * interfaceScale))
         .lineLimit(1)
-        // `--cds-h-control`: a 24 pt row around the 20 pt line.
         .frame(minHeight: 24 * interfaceScale)
         .contentShape(Rectangle())
     }
@@ -95,31 +70,22 @@ private struct ConversationStatusLineLabel<Trailing: View>: View {
     }
 }
 
-/// One line that opens into what it holds, set under the line. A Codex command the App Server parsed
-/// into several things (two files read in one `&&`) reads one line of words for each, as the Codex
-/// app gives each its row; they open together.
 struct ConversationStatusLine<Trailing: View, Actions: View, Detail: View>: View {
     let words: [ConversationLineWords]
     let phase: ConversationItemPhase
     let hasDetail: Bool
-    /// What assistive apps call the line: the kind of call ("Command", "File change", the tool's name).
     let accessibilityLabel: String
-    /// Opens for a review render (`opensDetailsForReview`).
     let opensForReview: Bool
     let isHistoryMatch: Bool
     let trailing: Trailing
     let actions: Actions
     let detail: Detail
-    /// The call's images, small at the line's end while it is folded; opened, its details show them.
     let images: [ConversationToolImage]
-    /// The person opened or folded the line.
     let onToggle: ((Bool) -> Void)?
 
     @Environment(\.opensDetailsForReview) private var reviewOpensDetails
     @State private var isOpen: Bool
 
-    /// `startsOpen` is where the line starts (`ConversationWorkDisclosure.lineStartsOpen`); a call
-    /// that fails later opens itself.
     init(
         words: [ConversationLineWords], phase: ConversationItemPhase, hasDetail: Bool, startsOpen: Bool,
         accessibilityLabel: String, opensForReview: Bool = false,
@@ -138,7 +104,6 @@ struct ConversationStatusLine<Trailing: View, Actions: View, Detail: View>: View
         self.trailing = trailing()
         self.actions = actions()
         self.detail = detail()
-        // A finished turn still folds its work (D2).
         _isOpen = State(initialValue: startsOpen)
     }
 
@@ -183,7 +148,6 @@ struct ConversationStatusLine<Trailing: View, Actions: View, Detail: View>: View
         .accessibilityValue(ConversationActivityAccessibility.value(phase: phase, isHistoryMatch: isHistoryMatch))
     }
 
-    /// The first line carries the marks and the caret.
     private func labels(isOpen: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(words.enumerated()), id: \.offset) { index, line in
@@ -199,14 +163,9 @@ struct ConversationStatusLine<Trailing: View, Actions: View, Detail: View>: View
     }
 }
 
-/// A run of calls as Claude Code folds it: one summary line that opens into a card with a one-point
-/// ring (`shadow-card-ring`, 10 pt corners) and a cell per call and per thought among them (`px-md`),
-/// divided by rules. Where it starts is `ConversationWorkDisclosure.groupStartsOpen`; it opens when
-/// one of its calls fails, and folded while one runs, it marks that it runs.
 struct ConversationWorkGroup<Cell: View>: View {
     let items: [ConversationItem]
     let harness: HarnessKind
-    /// The person opened or folded the summary.
     let onToggle: ((Bool) -> Void)?
     let cell: (ConversationItem) -> Cell
 
@@ -239,7 +198,6 @@ struct ConversationWorkGroup<Cell: View>: View {
                 .parityPointer()
                 .accessibilityLabel(title.text)
                 .accessibilityValue(L10n.string(isOpen ? "Expanded" : "Collapsed"))
-                // Folded, the summary shows its calls' images, as the Claude app's turn summary does.
                 if !isOpen {
                     ConversationToolImageThumbnails(images: items.flatMap(\.toolPreviewImages))
                 }
@@ -270,8 +228,6 @@ struct ConversationWorkGroup<Cell: View>: View {
     }
 }
 
-/// The small spinner a folded line shows while what it stands for runs. The line's own value already
-/// says it is in progress, so assistive apps skip the spinner.
 struct ConversationRunningMark: View {
     let isShown: Bool
 
@@ -284,34 +240,30 @@ struct ConversationRunningMark: View {
     }
 }
 
-/// The status line of each kind of call, and of the provider's thinking.
 struct ConversationWorkLine: View, Equatable {
     let item: ConversationItem
-    /// Whose words the line reads in (`ConversationLineWording`).
     let harness: HarnessKind
-    /// The task's folder: a file change's rows and a call's paths are read against it.
     let workspaceURL: URL?
     var runInTerminal: ((String) -> Void)? = nil
-    /// Stops a Claude Code shell task from its command's line, as the subagent card stops a task.
     var subtaskControls: HarnessActivityActions? = nil
-    /// Reads what a line holds beyond its words, by the item's ID, when the person opens it.
     var loadDetail: ((String) -> Void)? = nil
-    /// What the line draws from its closures, for telling an unchanged line apart.
     private let offers: Offers
 
     private struct Offers: Equatable, Sendable {
-        /// Whose words the line reads in, which is all the line takes from its harness.
+        let isLiveThought: Bool
         let wording: HarnessKind
         let workspaceURL: URL?
         let canRunInTerminal: Bool
         let canStop: Bool
         let isStopping: Bool
+        let canRunInBackground: Bool
+        let isMovingToBackground: Bool
         let stopError: String?
     }
 
     init(item: ConversationItem, harness: HarnessKind, workspaceURL: URL?,
          runInTerminal: ((String) -> Void)? = nil, subtaskControls: HarnessActivityActions? = nil,
-         loadDetail: ((String) -> Void)? = nil) {
+         loadDetail: ((String) -> Void)? = nil, isLiveThought: Bool = false) {
         self.item = item
         self.harness = harness
         self.workspaceURL = workspaceURL
@@ -320,15 +272,14 @@ struct ConversationWorkLine: View, Equatable {
         self.loadDetail = loadDetail
         let task: String? = if case let .command(command) = item.kind { command.task?.activityID } else { nil }
         offers = Offers(
-            wording: harness, workspaceURL: workspaceURL, canRunInTerminal: runInTerminal != nil, canStop: subtaskControls?.stop != nil,
+            isLiveThought: isLiveThought, wording: harness, workspaceURL: workspaceURL, canRunInTerminal: runInTerminal != nil, canStop: subtaskControls?.stop != nil,
             isStopping: task.map { subtaskControls?.isStopping($0) ?? false } ?? false,
+            canRunInBackground: subtaskControls?.runInBackground != nil,
+            isMovingToBackground: task.map { subtaskControls?.isMovingToBackground($0) ?? false } ?? false,
             stopError: task.flatMap { subtaskControls?.error($0) }
         )
     }
 
-    /// A running turn's lines are drawn again each time the turn streams; their closures are made
-    /// afresh each time, so a line compared `.equatable()` is drawn again only when its item, its
-    /// words or what it offers changed, not once per streamed fragment for every call of the turn.
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.item == rhs.item && lhs.offers == rhs.offers
     }
@@ -338,10 +289,9 @@ struct ConversationWorkLine: View, Equatable {
     @Environment(\.conversationDisclosureChoices) private var choices
     @Environment(\.connectorViews) private var connectorViews
 
-    /// Where the line starts: folded unless it failed or the person opened it, here or wherever
-    /// it was drawn before in the turn.
     private var startsOpen: Bool {
-        ConversationWorkDisclosure.lineStartsOpen(item, choice: choices?.choice(item.id))
+        ConversationWorkDisclosure.lineStartsOpen(item, choice: choices?.choice(item.id),
+                                                  isLiveThought: offers.isLiveThought)
     }
 
     private func record(_ isOpen: Bool) {
@@ -358,8 +308,6 @@ struct ConversationWorkLine: View, Equatable {
         case let .tool(tool):
             toolLine(tool)
         case let .reasoning(summary, detail, isStreaming) where ConversationWorkGrouping.showsThought(item):
-            // A summary (Codex) reads first, then the provider's own words, as the Codex app folds its
-            // reasoning on "Thinking" and "Thought" and the Claude app its thinking.
             let texts = [summary, detail].compactMap { $0 }.filter { !$0.isEmpty }
             ConversationStatusLine(
                 words: [ConversationLineWords(verb: isStreaming ? L10n.string("Thinking") : L10n.string("Thought process"))],
@@ -395,20 +343,20 @@ struct ConversationWorkLine: View, Equatable {
         }
     }
 
-    // MARK: Command
-
     private func commandLine(_ command: ConversationCommand) -> some View {
         let output = command.output ?? ""
         let words = ConversationLineWording.command(command, phase: item.phase, harness: harness)
-        // The details keep the whole command as it ran whenever the line words it otherwise.
         let showsCommand = !ConversationLineWording.showsWholeCommand(command, words: words)
             && !command.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let failedExit = command.exitCode.map { $0 != 0 } ?? false
         let stop = stopTask(command)
+        let background = backgroundTask(command)
+        let error = stop != nil || background != nil
+            ? command.task.flatMap { subtaskControls?.error($0.activityID) } : nil
         return VStack(alignment: .leading, spacing: 2) {
             commandStatusLine(command, words: words, output: output, showsCommand: showsCommand,
-                              failedExit: failedExit, stop: stop)
-            if let error = stop?.error {
+                              failedExit: failedExit, stop: stop, background: background)
+            if let error {
                 Text(error)
                     .font(.yardlet(.caption, scale: interfaceScale))
                     .foregroundStyle(.red)
@@ -419,7 +367,7 @@ struct ConversationWorkLine: View, Equatable {
 
     private func commandStatusLine(
         _ command: ConversationCommand, words: [ConversationLineWords], output: String, showsCommand: Bool,
-        failedExit: Bool, stop: ConversationStopTaskButton?
+        failedExit: Bool, stop: ConversationStopTaskButton?, background: ConversationBackgroundTaskButton?
     ) -> some View {
         ConversationStatusLine(
             words: words, phase: item.phase,
@@ -427,13 +375,12 @@ struct ConversationWorkLine: View, Equatable {
             startsOpen: startsOpen,
             accessibilityLabel: L10n.string("Command"), isHistoryMatch: item.isHistoryMatch, onToggle: record
         ) {
-            // Folded while it runs, the line says so.
             ConversationRunningMark(isShown: item.phase == .running)
                 .centeredOnCapHeight(ofTextSize: ConversationStatusLineFont.size * interfaceScale)
             if command.isApproved { ConversationAllowedMark() }
         } actions: {
+            if let background { background }
             if let stop { stop }
-            // The terminal gets the command exactly as it ran, wrapper and all, never the line's words.
             if let terminalCommand = ConversationRunInTerminalButton.offer(command.command, runInTerminal) {
                 ConversationRunInTerminalButton(action: terminalCommand)
             }
@@ -462,18 +409,26 @@ struct ConversationWorkLine: View, Equatable {
         }
     }
 
-    /// "Stop task" for a running shell task the task can stop: the provider's task with an ID, as
-    /// the subagent card offers it (B8, 13.14).
     private func stopTask(_ command: ConversationCommand) -> ConversationStopTaskButton? {
         guard item.phase == .running, let task = command.task, task.reference.taskID != nil,
               let controls = subtaskControls, let stop = controls.stop else { return nil }
         let activity = HarnessActivity(id: task.activityID, kind: "Bash", title: command.description ?? command.command,
                                        subtask: task.reference)
         return ConversationStopTaskButton(isStopping: controls.isStopping(task.activityID),
-                                          error: controls.error(task.activityID)) { stop(activity) }
+                                          isMoving: controls.isMovingToBackground(task.activityID)) { stop(activity) }
     }
 
-    // MARK: File change
+    private func backgroundTask(_ command: ConversationCommand) -> ConversationBackgroundTaskButton? {
+        guard item.phase == .running, !command.isBackground, let task = command.task, task.reference.taskID != nil,
+              task.reference.toolUseID?.isEmpty == false,
+              let controls = subtaskControls, let runInBackground = controls.runInBackground else { return nil }
+        let activity = HarnessActivity(id: task.activityID, kind: "Bash", title: command.description ?? command.command,
+                                       subtask: task.reference)
+        return ConversationBackgroundTaskButton(isMoving: controls.isMovingToBackground(task.activityID),
+                                                isStopping: controls.isStopping(task.activityID)) {
+            runInBackground(activity)
+        }
+    }
 
     private func fileChangeLine(_ change: ConversationFileChange) -> some View {
         let rows = change.placesRowsInWorkspace ? change.rows.map { $0.placed(in: workspaceURL) } : change.rows
@@ -516,8 +471,6 @@ struct ConversationWorkLine: View, Equatable {
         }
     }
 
-    // MARK: Other calls
-
     private func toolLine(_ tool: ConversationTool) -> some View {
         let texts = [tool.input, tool.output, tool.detail, tool.errorMessage].compactMap { $0 }.filter { !$0.isEmpty }
         let images = tool.previewImages
@@ -529,8 +482,6 @@ struct ConversationWorkLine: View, Equatable {
                 || !tool.images.isEmpty || tool.loadsDetailOnOpen || tool.drawsView,
             startsOpen: startsOpen,
             accessibilityLabel: ConversationLineWording.toolAccessibilityLabel(tool),
-            // A worded line holding a change's diff opens for a review render, as a file change's line does; a
-            // call's output stays folded there, as a local call's does.
             opensForReview: !tool.diffs.isEmpty, isHistoryMatch: item.isHistoryMatch,
             images: images, onToggle: record
         ) {
@@ -562,12 +513,9 @@ struct ConversationWorkLine: View, Equatable {
                 toolDetails(tool, images: images, isLoading: isLoading)
             }
         }
-        // A line drawn before its connector's tools were read (at launch, or before the connector was connected)
-        // starts again, open on its view, once the call turns out to have one: where a line starts is read once.
         .id(tool.drawsView)
     }
 
-    /// What an opened call's line holds: its input and output, images, result and changes.
     private func toolDetails(_ tool: ConversationTool, images: [ConversationToolImage], isLoading: Bool) -> some View {
             VStack(alignment: .leading, spacing: 10) {
                 if let input = tool.input, !input.isEmpty {
@@ -597,8 +545,6 @@ struct ConversationWorkLine: View, Equatable {
                         handoffs: []
                     )
                 }
-                // Each file's diff in its box, as a file change's line opens. The files are another Mac's: each is
-                // named as that Mac named it, and opens nothing here.
                 ForEach(Array(tool.diffs.enumerated()), id: \.offset) { _, diff in
                     let row = ConversationFileChangeProjection.row(for: diff, phase: item.phase, workspaceURL: nil)
                     if row.canExpand {
@@ -618,8 +564,6 @@ struct ConversationWorkLine: View, Equatable {
     }
 }
 
-/// Copy-details button for a streaming thought line, reading `ConversationStreamedText` so
-/// streamed Codex item details stay current without making non-streaming rows observe the stream.
 private struct StreamingCopyDetailsButton: View {
     let itemID: String
     let fallbackDetails: String?
@@ -631,8 +575,6 @@ private struct StreamingCopyDetailsButton: View {
     }
 }
 
-/// Streaming detail of an expanded `Thought process` line, reading `ConversationStreamedText` so
-/// incremental thought chunks update in place without redrawing the turn.
 private struct StreamingThoughtDetail: View {
     let itemID: String
     let fallbackTexts: [String]
@@ -660,12 +602,32 @@ private struct StreamingThoughtDetail: View {
     }
 }
 
-/// A line's "Stop task": stops the provider's task the line stands for, then reads "Stop requested"
-/// until the task ends. Why it could not be stopped shows under the line.
+struct ConversationBackgroundTaskButton: View {
+    @Environment(\.yardletInterfaceScale) private var interfaceScale
+    let isMoving: Bool
+    let isStopping: Bool
+    let action: () -> Void
+
+    var body: some View {
+        let title = L10n.string(isMoving ? "Moving to background" : "Run in background")
+        Button(action: action) {
+            Image(systemName: "arrow.down.right.circle")
+                .font(.system(size: 10 * interfaceScale, weight: .medium))
+                .foregroundStyle(.tertiary)
+                .frame(width: 22, height: 22)
+        }
+        .buttonStyle(.borderless)
+        .parityPointer()
+        .disabled(isMoving || isStopping)
+        .accessibilityLabel(title)
+        .help(title)
+    }
+}
+
 struct ConversationStopTaskButton: View {
     @Environment(\.yardletInterfaceScale) private var interfaceScale
     let isStopping: Bool
-    let error: String?
+    let isMoving: Bool
     let action: () -> Void
 
     var body: some View {
@@ -678,7 +640,7 @@ struct ConversationStopTaskButton: View {
         }
         .buttonStyle(.borderless)
         .parityPointer()
-        .disabled(isStopping)
+        .disabled(isStopping || isMoving)
         .accessibilityLabel(title)
         .help(title)
     }

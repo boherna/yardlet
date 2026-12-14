@@ -3,63 +3,95 @@ import WinSDK
 import WinUI
 import WinUIApplication
 
-/// The Windows app (docs/PLATFORM_PORTABILITY.md, "The Windows app"): the engine's model, made once
-/// WinUI has started, and its main window. `XamlApplication` runs Swift's main actor on the window's
-/// thread, so the engine's main-actor code runs as on the Mac.
 @main
 final class YardletApp: XamlApplication {
     private var mainWindow: MainWindow?
     private var updater: WindowsUpdater?
+    private var tray: WindowsTrayIcon?
+    private var closeToTray: WindowsCloseToTray?
+    private var links: WindowsLinkReceiver?
 
     required init() {
         super.init()
     }
 
-    /// The time zone Windows is set to, before anything reads a time (`WindowsTimeZone`); an installer's hook, or an
-    /// update downloaded earlier, before anything else (`VelopackStart`); then the Windows App Runtime's packages the
-    /// app carries, should any be missing, before the runtime starts.
     override class func willStart() {
         let timeZone = WindowsTimeZone.adopt()
         VelopackStart.run()
+        if let link = WindowsLinkProtocol.link(in: CommandLine.arguments), WindowsLinkForwarding.forward(link) {
+            ExitProcess(0)
+        }
         MainActor.assumeIsolated { QAEventLog.shared.write(timeZone) }
         let note = WindowsAppRuntimeDeployment.ensure(within: 180)
         MainActor.assumeIsolated { QAEventLog.shared.write(note) }
     }
 
-    /// An update downloaded meanwhile goes in once the process has ended. The window and the updater go now, while
-    /// XAML still runs, not when XAML lets go of the application as the process ends (`XamlApplication.shutDown`).
     override func shutDown(exitCode: Int32) {
-        let updater = updater
-        MainActor.assumeIsolated { updater?.applyOnExit() }
+        let (updater, tray) = (updater, tray)
+        MainActor.assumeIsolated {
+            tray?.remove()
+            updater?.applyOnExit()
+        }
+        let links = links
+        MainActor.assumeIsolated { links?.remove() }
+        self.links = nil
         self.updater = nil
+        self.tray = nil
+        closeToTray = nil
         mainWindow = nil
     }
 
     override func launched() {
         let console = WindowsConsole.makeHidden()
-        let (window, updater) = MainActor.assumeIsolated {
+        let (window, updater, tray, closeToTray, links) = MainActor.assumeIsolated {
             let attention = WindowsApplicationAttention()
             let model = AppModel.live(applicationAttention: attention)
-            // Off until the person turns it on in Settings › Remote, as on the Mac; while off it opens nothing.
             let remote = RemoteControlService.live(model: model)
             model.remoteControl = remote
             Task { await remote.start() }
-            let window = MainWindow(model: model, directory: RemoteHostDirectory.live())
+            let directory = RemoteHostDirectory.live()
+            let updater = WindowsUpdater.installed { QAEventLog.shared.write($0) }
+            let window = MainWindow(model: model, directory: directory, updater: updater)
             window.open()
-            attention.mainWindow = HWND(bitPattern: UInt(window.windowHandle))
-            // A click chooses its task after bringing the window forward, so the window shows it on its next turn.
-            attention.onBringForward = { [weak window] in
-                let shown = window
-                Task { @MainActor in shown?.showSelectedTask() }
+            let executable = Bundle.main.executableURL
+            QAEventLog.shared.write(WindowsLinkProtocol.register(
+                executable: executable, replacing: WindowsUpdater.feed(besides: executable) != nil))
+            let links = WindowsLinkReceiver { [weak window] link in window?.receive(link) }
+            if let link = WindowsLinkProtocol.link(in: CommandLine.arguments) { window.receive(link) }
+            directory.startAutoConnect()
+            let handle = HWND(bitPattern: UInt(window.windowHandle))
+            attention.mainWindow = handle
+            attention.onBringForward = { [weak window] in window?.cameForward() }
+            let tray = WindowsTrayIcon.live(model: model) { [weak window] in
+                window?.close()
+                PostQuitMessage(0)
             }
+            tray.update()
+            window.onTrayPreferenceChange = { [weak tray] in tray?.update() }
             QAEventLog.shared.write(console)
             QAEventLog.shared.write("language: \(L10n.windowsLanguageNote)")
             QAHarnessCheck.runIfAsked(model: model)
-            let updater = WindowsUpdater.installed { QAEventLog.shared.write($0) }
             updater?.start()
-            return (window, updater)
+            let closeToTray = handle.map { handle in
+                WindowsCloseToTray(
+                    window: handle,
+                    keepsRunning: { [weak tray] in tray.map { $0.isShown && !$0.isQuitting } ?? false },
+                    onHide: { [weak window] in window?.hiddenToTray() },
+                    onSessionEnd: { [weak window, weak tray, weak updater] in
+                        window?.saveWindowState()
+                        tray?.remove()
+                        updater?.applyOnExit()
+                    },
+                    onSleep: { asleep in
+                        if asleep { directory.pauseAutoConnect() } else { directory.wakeAutoConnect() }
+                    })
+            }
+            return (window, updater, tray, closeToTray, links)
         }
         mainWindow = window
         self.updater = updater
+        self.tray = tray
+        self.closeToTray = closeToTray
+        self.links = links
     }
 }

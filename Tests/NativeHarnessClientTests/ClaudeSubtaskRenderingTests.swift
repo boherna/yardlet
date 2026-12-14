@@ -3,8 +3,6 @@ import SwiftUI
 import XCTest
 @testable import NativeHarnessClient
 
-/// Claude subtasks: the subagent card's controls, and the child conversation's read-only panel.
-/// Renders go to `.build/claude-subtask-qa`.
 @MainActor
 final class ClaudeSubtaskRenderingTests: XCTestCase {
     func testActualTaskControlLabelsRenderOffscreenInBothAppearances() throws {
@@ -35,9 +33,6 @@ final class ClaudeSubtaskRenderingTests: XCTestCase {
         XCTAssertEqual(L10n.string("Open child task", languageCode: "ko"), "하위 작업 열기")
     }
 
-    /// The parent's subagent card offers to open and stop the child; the child's panel draws its
-    /// conversation read only, whatever that conversation holds: no message menu, no subtask
-    /// controls of its own, though a nested agent and a request still read as cards.
     func testTheParentCardOffersTheChildAndTheChildPanelOnlyReads() throws {
         let directory = try WindowlessRender.directory("claude-subtask-qa")
         let reference = HarnessSubtaskReference(taskID: "task-1", agentID: "agent-1", toolUseID: "toolu_agent",
@@ -45,14 +40,13 @@ final class ClaudeSubtaskRenderingTests: XCTestCase {
         let agent = HarnessActivity(id: "toolu_agent", kind: "Agent", title: "Explore the README",
                                     input: "Read README.md and report the title", subtask: reference)
         let controls = HarnessActivityActions(open: { _ in }, stop: { _ in }, isStopping: { _ in false },
-                                              error: { _ in nil })
+                                              error: { _ in nil }, runInBackground: { _ in })
         let rewind = ConversationRewindActions(
             beginCodexEdit: { _ in }, beginClaudeEdit: { _ in }, cancelEdit: {}, loadFilePoints: { [] },
             previewFiles: { _ in throw CancellationError() }, restoreFiles: { _ in throw CancellationError() }
         )
         var parentActions = ConversationActions(rewind: rewind)
         parentActions.subtaskControls = controls
-        // A failed card opens itself, showing the subtask's controls.
         let failedAgent = HarnessActivity(id: "toolu_failed", kind: "Agent", title: "Explore the license",
                                           subtask: HarnessSubtaskReference(agentID: "agent-3", taskType: "local_agent"))
         let parent = [
@@ -84,6 +78,18 @@ final class ClaudeSubtaskRenderingTests: XCTestCase {
                                           to: directory.appending(path: "parent-card-\(appearance.suffix).png"))
             let cardLabels = card.elements.flatMap { [$0.label, $0.value] }
             XCTAssertTrue(cardLabels.contains(L10n.string("Open child task")), "\(cardLabels)")
+            XCTAssertEqual(cardLabels.filter { $0 == L10n.string("Run in background") }.count, 1, "\(cardLabels)")
+            var moved = agent
+            moved.isBackground = true
+            let background = try ConversationDrawing.draw(
+                TaskConversationView(harness: .claudeCode, workspaceURL: session.workspaceURL,
+                                     entries: [parent[0], TranscriptEntry(content: .activity(moved, state: .running))],
+                                     sessionStatus: .running, actions: parentActions),
+                size: NSSize(width: 620, height: 360), appearance: appearance
+            )
+            let backgroundLabels = background.elements.flatMap { [$0.label, $0.value] }
+            XCTAssertTrue(backgroundLabels.contains(L10n.string("Stop task")), "\(backgroundLabels)")
+            XCTAssertFalse(backgroundLabels.contains(L10n.string("Run in background")), "\(backgroundLabels)")
 
             let panel = try ConversationDrawing.draw(
                 HarnessSubtaskPane(activity: agent, session: session, readingPosition: TranscriptReadingPosition(),
@@ -100,6 +106,7 @@ final class ClaudeSubtaskRenderingTests: XCTestCase {
             XCTAssertFalse(panel.elements.contains { $0.role == "AXMenuButton" }, "no message menu in the child")
             XCTAssertFalse(labels.contains(L10n.string("Open child task")), "no subtask controls in the child")
             XCTAssertFalse(labels.contains(L10n.string("Stop task")))
+            XCTAssertFalse(labels.contains(L10n.string("Run in background")))
         }
     }
 }

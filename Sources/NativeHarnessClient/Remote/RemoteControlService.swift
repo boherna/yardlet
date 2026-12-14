@@ -2,49 +2,26 @@ import Foundation
 import Observation
 import YardletRemote
 
-/// The phone remote on this computer (docs/REMOTE_PROTOCOL.md): off until the person turns it on in
-/// Settings › Remote. While on, it serves protocol v2 (§11–§17) on every path the platform has: a
-/// listener on every interface advertised with Bonjour (the same network and Tailscale; the Mac's and Windows'), and
-/// an outgoing socket to the Yardlet relay when one is configured and allowed. It keeps the paired
-/// devices (`devices.json` in the remote's folder: the phones' public keys and push registrations), the
-/// audit log (`audit.log` beside it, no message text) and the computer's keys in the platform's secure
-/// store. The server, listeners and relay run off the main actor; this object holds what Settings shows.
-/// What it takes from the platform is in `RemoteHostPlatform`.
 @MainActor
 @Observable
 final class RemoteControlService {
     static let enabledKey = "Yardlet.remote.enabled"
-    /// Outside connections through the relay; on unless the person turned it off.
     static let relayEnabledKey = "Yardlet.remote.relay"
-    /// A relay other than the built-in one (development, self-hosting).
     static let relayURLKey = "Yardlet.remote.relayURL"
-    /// Keeps this Mac from sleeping on its own while remote connections are allowed and it is on power,
-    /// so a device elsewhere can still reach it; off unless the person turned it on.
     static let keepAwakeKey = "Yardlet.remote.keepAwakeOnPower"
-    /// The signed-in relay account's id, provider and name, kept so Settings names it while remote
-    /// connections are off; removed on sign-out. The token stays in the Keychain.
     static let accountKey = "Yardlet.remote.account"
     static let relayURLEnvironmentKey = "YARDLET_REMOTE_RELAY_URL"
-    /// The Yardlet relay a build carries (`RemoteHostPlatform.builtInRelay`): `YardletRelayURL` in the Mac's
-    /// Info.plist, or a file of that name beside the Windows app's executable, written from Packaging/RelayURL,
-    /// which stays out of git (relay/README.md).
     nonisolated static let builtInRelayURLKey = "YardletRelayURL"
-    /// A second address of the same relay, which the Mac's room socket races against the first (§14.2): the
-    /// environment's beside the environment's relay, the default beside the default, and `YardletRelayAlternateURL`
-    /// (written from Packaging/RelayAlternateURL, as `YardletRelayURL` is) beside the built-in one.
     static let relayAlternateURLKey = "Yardlet.remote.relayAlternateURL"
     static let relayAlternateURLEnvironmentKey = "YARDLET_REMOTE_RELAY_ALTERNATE_URL"
     nonisolated static let builtInRelayAlternateURLKey = "YardletRelayAlternateURL"
 
     struct Pairing: Equatable {
         var expiresAt: Date
-        /// What the QR code holds.
         var url: URL?
     }
 
-    /// Which paths a phone can take now, for Settings.
     struct Reach: Equatable {
-        /// The v2 listener is up: the same network, and Tailscale when the Mac has a Tailscale address.
         var direct: Bool
         var tailscale: Bool
         var relay: RemoteRelayClient.State?
@@ -54,35 +31,29 @@ final class RemoteControlService {
     private(set) var isEnabled: Bool
     private(set) var isRelayEnabled: Bool
     private(set) var keepsAwakeOnPower: Bool
-    /// The v2 listener's state; a rendering test sets it where nothing listens.
     var secureState: RemoteDirectListenerState = .stopped
-    /// The relay client's state; a rendering test sets it where nothing connects.
     var relayState: RemoteRelayClient.State = .off
     private(set) var devices: [RemoteDevice] = []
     private(set) var connectedDeviceIDs: Set<String> = []
     private(set) var connectedPaths: [String: RemotePath] = [:]
     private(set) var linkRequest: RemoteLinkRequest?
     private(set) var pairing: Pairing?
-    /// The device the last pairing added, shown until the next pairing.
     private(set) var pairedDeviceName: String?
+    private(set) var pairedDeviceToConfirm: String?
+    @ObservationIgnored private var lastPairedDeviceID: String?
+    @ObservationIgnored private var pairingGeneration = 0
+    @ObservationIgnored private var pendingDeactivations = 0
+    @ObservationIgnored private var pendingStatus: RemoteServer.Status?
+    @ObservationIgnored private var statusTask: Task<Void, Never>?
     private(set) var magicDNSName: String?
     private(set) var interfaceAddresses: [RemoteInterfaceAddress] = []
-    /// The relay account this Mac is on, when signed in (§14.4).
     private(set) var account: RemoteAccountClient.Account?
-    /// The sign-in providers the relay offers; empty where it has none (a relay without OAuth
-    /// credentials has no accounts, and the phone remote still goes through it).
     private(set) var accountProviders: [String] = []
-    /// Whether the providers were read: nil until Settings › Yardlet Account or the remote first asks,
-    /// false when the relay could not be reached and none were read before.
     private(set) var accountProvidersRead: Bool?
     private(set) var isSigningIn = false
     private(set) var accountError: String?
-    /// What failed, for a problem report: the step and the error's code, never a token or a name.
     private(set) var accountErrorCode: String?
-    /// The sign-in address opened in the default browser while waiting for its `yardlet-remote://auth` return,
-    /// so Settings can offer Copy link if the browser stayed behind or another profile is wanted.
     private(set) var browserSignInURL: URL?
-    /// The sign-in goes on in the default browser, which returns to `yardlet-remote://auth`.
     var awaitsBrowserSignIn: Bool { browserSignInURL != nil }
 
     @ObservationIgnored private let defaults: UserDefaults
@@ -94,17 +65,14 @@ final class RemoteControlService {
     @ObservationIgnored private let deviceStore: RemoteDeviceStore
     @ObservationIgnored private let identityStore: RemoteIdentityLoader
     @ObservationIgnored private(set) var identity: RemoteIdentity?
-    /// False where nothing may listen (tests that drive the server directly, visual fixtures).
     @ObservationIgnored private let listens: Bool
     @ObservationIgnored private let platform: RemoteHostPlatform
-    /// The relay this build carries and a second address of it, read once.
     @ObservationIgnored private let builtInRelay: (url: String, alternate: String?)?
     @ObservationIgnored private var secureListener: (any RemoteDirectListening)?
     @ObservationIgnored private var relayClient: RemoteRelayClient?
     @ObservationIgnored private var accountGeneration = UUID()
     @ObservationIgnored private let accountToken: any RemoteSecretStoring
     @ObservationIgnored private let openInBrowser: @MainActor (URL) -> Bool
-    /// The sign-in the default browser finishes, matched by its state when the app gets the return address.
     @ObservationIgnored private var browserSignIn: BrowserSignIn?
     @ObservationIgnored private var stopWatchingNetwork: (() -> Void)?
     @ObservationIgnored private var started = false
@@ -112,9 +80,7 @@ final class RemoteControlService {
     @ObservationIgnored private var activation: Task<Void, Never>?
     @ObservationIgnored private var pairingRequestID: UUID?
     @ObservationIgnored private var nameLookup: Task<Void, Never>?
-    /// The Tailscale address last looked up, so an address without a MagicDNS name is asked once.
     @ObservationIgnored private var lookedUpAddress: String?
-    /// Whether the Mac runs on power now (no battery, or charging); read again every minute while it matters.
     @ObservationIgnored private let isOnPower: @MainActor () -> Bool
     @ObservationIgnored private var releaseAwake: (() -> Void)?
     @ObservationIgnored private var powerCheck: Timer?
@@ -161,14 +127,10 @@ final class RemoteControlService {
             bridge: bridge, devices: deviceStore, audit: audit)
     }
 
-    // MARK: - Account (§14.4)
-
     private var accountClient: RemoteAccountClient? {
         relayURL.map { RemoteAccountClient(baseURL: $0) }
     }
 
-    /// Reads the providers, and with a saved token puts this Mac on the account again (its name may
-    /// have changed) and takes link requests. A token the relay no longer knows is dropped.
     func refreshAccount() async {
         guard isEnabled, !isSigningIn, let client = accountClient else { return }
         let generation = accountGeneration
@@ -198,9 +160,6 @@ final class RemoteControlService {
         }
     }
 
-    /// Settings › Yardlet Account as it opens: with remote connections on, the account as
-    /// `refreshAccount` reads it; with them off, only the sign-in providers, so the person can sign in
-    /// before turning them on, and whether a token is still kept. Nothing reads them on a schedule.
     func refreshAccountPage() async {
         if let pending = browserSignIn, Date() >= pending.expires {
             setBrowserSignIn(nil)
@@ -233,7 +192,6 @@ final class RemoteControlService {
         return accepted == true && isEnabled && account?.id == accountID && identity?.room == room
     }
 
-    /// The outgoing client's account works even when this Mac does not accept incoming connections.
     func otherAccountMacs() async throws -> [RemoteAccountClient.Mac] {
         guard let client = accountClient, let expected = account?.id else { return [] }
         let generation = accountGeneration
@@ -255,8 +213,6 @@ final class RemoteControlService {
         return (current.macs ?? []).filter { $0.room != local.room }
     }
 
-    /// Hardened fork: no grant is asked for, so linking to another Mac always takes the number both screens show,
-    /// which also checks the Mac's key the account server handed over.
     static let requestsAccountGrants = false
 
     func accountGrant(for mac: RemoteAccountClient.Mac, key: Data, accountID: String) async throws -> String? {
@@ -268,7 +224,6 @@ final class RemoteControlService {
         return grant
     }
 
-    /// The account Settings names, kept for the next launch without its list of Macs.
     private func keep(account: RemoteAccountClient.Account?) {
         self.account = account
         if var kept = account {
@@ -279,9 +234,6 @@ final class RemoteControlService {
         }
     }
 
-    /// Opens a provider's sign-in address in the default browser and waits for its `yardlet-remote://auth`
-    /// return (`receiveSignInCallback`). It works with remote connections off; the account finds this Mac once
-    /// they are on. Signing in again replaces the pending sign-in and rejects the old one's return.
     func signIn(with provider: String) async {
         guard let client = accountClient, !isSigningIn else { return }
         let generation = UUID()
@@ -315,12 +267,8 @@ final class RemoteControlService {
         browserSignInURL = pending?.startURL
     }
 
-    /// How long a sign-in opened in the default browser waits for its return address.
     static let browserSignInLifetime: TimeInterval = 10 * 60
 
-    /// A `yardlet-remote://auth` link opened with the app: the default browser's return from the sign-in it
-    /// was given. Only the return for the sign-in in progress, with its state, is taken; the relay checks the
-    /// code against that sign-in's PKCE verifier.
     @discardableResult
     func receiveSignInCallback(_ callback: URL) -> Bool {
         guard RemoteAccountClient.isSignInCallback(callback), let pending = browserSignIn,
@@ -332,7 +280,6 @@ final class RemoteControlService {
         guard URLComponents(url: callback, resolvingAgainstBaseURL: false)?.queryItems?
             .first(where: { $0.name == "state" })?.value == pending.state else { return false }
         setBrowserSignIn(nil)
-        // A new generation, so an account refresh already under way can't undo this sign-in when it returns.
         accountGeneration = UUID()
         accountError = nil
         accountErrorCode = nil
@@ -375,8 +322,6 @@ final class RemoteControlService {
         accountErrorCode = Self.failureCode(error).map { "\(step)_\($0)" }
     }
 
-    /// An error's kind and code, as a problem report carries it: the relay's HTTP status and error name, or
-    /// the system's error domain (shortened) and number. Nothing the person typed or a token can be in it.
     nonisolated static func failureCode(_ error: any Error) -> String? {
         let code: String
         switch error {
@@ -400,7 +345,6 @@ final class RemoteControlService {
         code.range(of: #"^[A-Za-z0-9_.\-]{1,48}$"#, options: .regularExpression) != nil ? code : nil
     }
 
-    /// Takes this Mac off the account and forgets the token; link requests stop.
     func signOut() async {
         guard !isSigningIn else { return }
         isSigningIn = true
@@ -418,20 +362,15 @@ final class RemoteControlService {
         await server.setAcceptsLinks(false)
     }
 
-    /// Runs an account-token operation off the main actor: the keychain can wait on a system prompt.
     private func withAccountToken<T: Sendable>(_ operation: @escaping @Sendable (any RemoteSecretStoring) -> T) async -> T {
         let accountToken = accountToken
         return await Task.detached { operation(accountToken) }.value
     }
 
-    /// The relay this Mac uses: the developer's or self-hosted one, else the built-in one. The account and
-    /// every request but the room's socket go here.
     var relayURL: URL? {
         configuredRelay.flatMap { Self.relayAddress($0.url) }
     }
 
-    /// Another address of the same relay, raced against `relayURL` for the room's socket. It comes from where
-    /// `relayURL` came from, so a relay set by hand never gets the built-in one's.
     var relayAlternateURL: URL? {
         guard relayURL != nil else { return nil }
         return configuredRelay?.alternate.flatMap(Self.relayAddress)
@@ -448,7 +387,6 @@ final class RemoteControlService {
         return url
     }
 
-    /// Connects the server and, when the remote is on, starts serving.
     func start() async {
         guard !started else { return }
         started = true
@@ -458,7 +396,7 @@ final class RemoteControlService {
             await server.start()
             guard started, !Task.isCancelled else { return }
             await server.setStatusHandler { [weak self] status in
-                Task { @MainActor in await self?.apply(status) }
+                Task { @MainActor in self?.receive(status) }
             }
             guard started, !Task.isCancelled else { return }
             await reloadDevices()
@@ -491,9 +429,6 @@ final class RemoteControlService {
         refreshAwake()
     }
 
-    /// The Mac is kept from sleeping on its own now, as Codex's "Keep this Mac awake" does: the remote is
-    /// on, the setting is on and the Mac is on power. The display may still sleep, and the hold ends with
-    /// Yardlet.
     var isKeepingAwake: Bool { releaseAwake != nil }
 
     private func refreshAwake() {
@@ -505,7 +440,6 @@ final class RemoteControlService {
             releaseAwake()
             self.releaseAwake = nil
         }
-        // Plugged in or not is read again every minute while the setting wants it.
         if wanted, powerCheck == nil {
             powerCheck = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated { self?.refreshAwake() }
@@ -525,7 +459,6 @@ final class RemoteControlService {
         publishDirectory()
     }
 
-    /// The paths a phone can take now (§11.1).
     var reach: Reach {
         let direct: Bool
         var failure: String?
@@ -541,7 +474,6 @@ final class RemoteControlService {
                      relay: relay, directFailure: failure)
     }
 
-    /// Opens a pairing for five minutes and shows its QR code.
     func startPairing() async {
         let requestID = UUID()
         pairingRequestID = requestID
@@ -555,7 +487,7 @@ final class RemoteControlService {
         guard let identity = await ensureIdentity(), pairingRequestID == requestID, !Task.isCancelled else { return }
         let ticket = await server.openPairing()
         guard pairingRequestID == requestID, !Task.isCancelled else { return }
-        pairedDeviceName = nil
+        forgetPairedDevice()
         let relay = relayClient?.relayInfo
         pairing = Pairing(expiresAt: ticket.expiresAt, url: RemoteSecurePairingURL(
             macKey: identity.noise.publicKey, secret: ticket.secret, name: macName, hosts: directHosts,
@@ -600,6 +532,9 @@ final class RemoteControlService {
     }
 
     func setPermission(_ permission: RemoteDevicePermission, allowed: Bool, for device: RemoteDevice) async {
+        if pairedDeviceToConfirm == device.id { pairedDeviceToConfirm = nil }
+        accessEdits[device.id] = nil
+        pendingFullAccess[device.id] = nil
         let key = RemotePermissionKey(deviceID: device.id, permission: permission)
         let edit = UUID()
         permissionEdits[key] = edit
@@ -620,8 +555,62 @@ final class RemoteControlService {
         }
     }
 
+    private var accessEdits: [String: UUID] = [:]
+    private(set) var pendingFullAccess: [String: Bool] = [:]
+
+    func setFullAccess(_ allowed: Bool, for device: RemoteDevice) async {
+        if pairedDeviceToConfirm == device.id { pairedDeviceToConfirm = nil }
+        let keys = RemoteDevicePermission.allCases.map { RemotePermissionKey(deviceID: device.id, permission: $0) }
+        let edit = UUID()
+        accessEdits[device.id] = edit
+        pendingFullAccess[device.id] = allowed
+        for key in keys {
+            permissionEdits[key] = edit
+            pendingPermissionValues[key] = allowed
+        }
+        updatingDevicePermissions[device.id, default: []].formUnion(RemoteDevicePermission.allCases)
+        do {
+            try await server.setFullAccess(allowed, for: device.id)
+            if accessEdits[device.id] == edit { permissionSaveError = nil }
+        } catch {
+            if accessEdits[device.id] == edit { permissionSaveError = L10n.string("Could not save device permissions. Try again.") }
+        }
+        await reloadDevices()
+        if accessEdits[device.id] == edit {
+            accessEdits[device.id] = nil
+            pendingFullAccess[device.id] = nil
+        }
+        for key in keys where permissionEdits[key] == edit {
+            permissionEdits[key] = nil
+            pendingPermissionValues[key] = nil
+            updatingDevicePermissions[device.id]?.remove(key.permission)
+        }
+        if updatingDevicePermissions[device.id]?.isEmpty == true { updatingDevicePermissions[device.id] = nil }
+    }
+
+    func shownPermissions(for device: RemoteDevice) -> RemoteDevicePermissions {
+        var shown = device.permissions ?? RemoteDevicePermissions()
+        if let full = pendingFullAccess[device.id] { shown = full ? .full : RemoteDevicePermissions() }
+        for permission in RemoteDevicePermission.allCases {
+            if let value = pendingPermissionValues[RemotePermissionKey(deviceID: device.id, permission: permission)] {
+                shown[permission] = value
+            }
+        }
+        return shown
+    }
+
+    func confirmPairedAccess(full: Bool) async {
+        guard let id = pairedDeviceToConfirm else { return }
+        pairedDeviceToConfirm = nil
+        guard let device = devices.first(where: { $0.id == id }) else { return }
+        let tier = shownPermissions(for: device).tier
+        guard tier != (full ? .full : .basic) else { return }
+        await setFullAccess(full, for: device)
+    }
+
     func remove(_ device: RemoteDevice) async {
         guard removingDeviceIDs.insert(device.id).inserted else { return }
+        if pairedDeviceToConfirm == device.id { pairedDeviceToConfirm = nil }
         defer { removingDeviceIDs.remove(device.id) }
         do {
             try await server.revoke(device.id)
@@ -632,13 +621,11 @@ final class RemoteControlService {
         await reloadDevices()
     }
 
-    /// Approves or refuses a phone that asked to link through the account (§12.1).
     func answerLink(approve: Bool) async {
         guard let linkRequest else { return }
         await server.answerLink(linkRequest.id, approve: approve)
     }
 
-    /// Closes every phone connection: Yardlet is quitting.
     func shutdown() async {
         guard started else { return }
         started = false
@@ -647,6 +634,7 @@ final class RemoteControlService {
         activation?.cancel()
         activation = nil
         pairingRequestID = nil
+        forgetPairedDevice()
         refreshAwake()
         await previousActivation?.value
         await deactivation?.value
@@ -663,10 +651,6 @@ final class RemoteControlService {
         refreshAddresses()
     }
 
-    // MARK: - Serving
-
-    /// The Mac's keys, made the first time the remote is used. All callers share the loader,
-    /// whose actor serializes keychain reads and creation away from the main actor.
     private func ensureIdentity() async -> RemoteIdentity? {
         await loadIdentity(create: true)
     }
@@ -679,8 +663,6 @@ final class RemoteControlService {
         return loaded
     }
 
-    /// Reads this computer's keys again and serves, after a read that failed while the remote is on: a Linux host whose
-    /// keys are in a keyring not unlocked yet (docs/LINUX_HOST.md, "Keys").
     func retryIfKeysUnread() {
         guard started, isEnabled, identity == nil else { return }
         activate()
@@ -692,7 +674,6 @@ final class RemoteControlService {
         let previousShutdown = deactivation
         activation = Task {
             await activateWhenReady(after: previousShutdown)
-            // A failed keychain read can be retried by the next activation request.
             if !Task.isCancelled, identity == nil { activation = nil }
         }
     }
@@ -728,7 +709,16 @@ final class RemoteControlService {
         }
     }
 
+    private func forgetPairedDevice() {
+        pairingGeneration += 1
+        pairedDeviceName = nil
+        pairedDeviceToConfirm = nil
+        lastPairedDeviceID = nil
+    }
+
     private func deactivate(reason: String) {
+        forgetPairedDevice()
+        pendingDeactivations += 1
         let previousActivation = activation
         activation?.cancel()
         activation = nil
@@ -745,6 +735,8 @@ final class RemoteControlService {
             await previous?.value
             await previousActivation?.value
             await server.shutdown(reason: reason)
+            pendingDeactivations -= 1
+            pairingGeneration += 1
         }
     }
 
@@ -773,7 +765,6 @@ final class RemoteControlService {
         Task { await server.setPushSender(nil) }
     }
 
-    /// Reads the interfaces again: phones are told the addresses to try directly.
     func refreshAddresses() {
         guard isEnabled else { return }
         interfaceAddresses = interfaces()
@@ -781,8 +772,6 @@ final class RemoteControlService {
         if magicDNSName == nil { lookUpMagicDNSName() }
     }
 
-    /// The v2 addresses a phone tries directly, `host:port`, in order: the same network, then
-    /// Tailscale (its IPv4, the MagicDNS name, its IPv6).
     var directHosts: [String] {
         guard case let .ready(securePort) = secureState else { return [] }
         let local = interfaceAddresses.filter { $0.family == .ipv4 && RemoteAddressSelection.isPrivateLAN($0.address) }.map(\.address)
@@ -805,7 +794,6 @@ final class RemoteControlService {
         Task { await server.setDirectory(direct: direct, relay: relay) }
     }
 
-    /// The MagicDNS name, read once by a reverse lookup off the main thread; nothing is changed.
     private func lookUpMagicDNSName() {
         guard magicDNSName == nil, nameLookup == nil,
               let ipv4 = interfaceAddresses.first(where: { $0.family == .ipv4 && RemoteAddressSelection.isTailscale($0.address) })?.address,
@@ -822,20 +810,41 @@ final class RemoteControlService {
         }
     }
 
-    private func apply(_ status: RemoteServer.Status) async {
-        connectedDeviceIDs = status.connectedDeviceIDs
-        connectedPaths = status.connectedPaths
-        linkRequest = status.linkRequest
-        if status.pairing == nil, pairing != nil { pairing = nil }
+    private func receive(_ status: RemoteServer.Status) {
+        pendingStatus = status
+        guard statusTask == nil else { return }
+        statusTask = Task { @MainActor [weak self] in
+            while let service = self, service.pendingStatus != nil {
+                service.pendingStatus = nil
+                await service.applyLatestStatus()
+            }
+            self?.statusTask = nil
+        }
+    }
+
+    private func applyLatestStatus() async {
+        let generation = pairingGeneration
         await reloadDevices()
-        if let id = status.pairedDeviceID {
-            pairedDeviceName = devices.first { $0.id == id }?.name
+        let latest = await server.status
+        connectedDeviceIDs = latest.connectedDeviceIDs
+        connectedPaths = latest.connectedPaths
+        linkRequest = latest.linkRequest
+        guard started, isEnabled, pendingDeactivations == 0, generation == pairingGeneration else { return }
+        if latest.pairing == nil, pairing != nil { pairing = nil }
+        guard let id = latest.pairedDeviceID else {
+            pairedDeviceName = nil
+            pairedDeviceToConfirm = nil
+            lastPairedDeviceID = nil
+            return
+        }
+        pairedDeviceName = devices.first { $0.id == id }?.name
+        if id != lastPairedDeviceID {
+            lastPairedDeviceID = id
+            pairedDeviceToConfirm = id
         }
     }
 }
 
-/// A single off-main queue for the stored identity prevents concurrent first requests from
-/// generating different keys while the keychain is still answering.
 private actor RemoteIdentityLoader {
     let store: any RemoteIdentityStoring
     private var identity: RemoteIdentity?
@@ -855,34 +864,19 @@ private actor RemoteIdentityLoader {
     }
 }
 
-/// What the remote takes from the computer it runs on: the Mac's in Platform/macOS, Windows' in Platform/Windows, and
-/// elsewhere the relay alone (Platform/Portable).
 struct RemoteHostPlatform {
-    /// The listener for the direct paths (§11.1), or nil where the platform has none yet.
     var makeListener: (RemoteServer, RemoteIdentity) -> (any RemoteDirectListening)?
-    /// Calls back on each change of the computer's networks until the returned stop is called; nil where
-    /// changes are not watched.
     var watchNetwork: (@escaping @Sendable () -> Void) -> (() -> Void)?
     var interfaces: @Sendable () -> [RemoteInterfaceAddress]
     var resolveName: @Sendable (String) -> String?
-    /// Whether the computer runs on power now (no battery, or charging).
     var isOnPower: @MainActor () -> Bool
-    /// Keeps the computer from sleeping on its own, for the reason given, until the returned release is
-    /// called; nil where it cannot.
     var holdAwake: (String) -> (() -> Void)?
-    /// The name phones and other computers see, asked only when the remote is given none: the Mac's can wait on
-    /// a name lookup.
     var computerName: () -> String
-    /// The relay the build carries and a second address of it, nil in a build without one.
     var builtInRelay: () -> (url: String, alternate: String?)?
-    /// Whether its listener takes connections on public addresses too, which devices are then told after the private
-    /// and Tailscale ones: a Linux host the person chose that for. The Mac's and Windows' name only the latter.
     var advertisesPublicAddresses = false
 }
 
 extension RemoteHostPlatform {
-    /// The relay a build carries in files beside its executable, as the Windows app's packaging writes them
-    /// (Windows/scripts/place-relay.ps1): the first line of `YardletRelayURL` and of `YardletRelayAlternateURL`.
     static func relay(besides executable: URL?) -> (url: String, alternate: String?)? {
         guard let folder = executable?.deletingLastPathComponent() else { return nil }
         func firstLine(_ name: String) -> String? {
@@ -897,7 +891,6 @@ extension RemoteHostPlatform {
     }
 }
 
-/// A secret the remote keeps in the platform's secure store: the relay account's token (§14.4).
 protocol RemoteSecretStoring: Sendable {
     func load() -> String?
     func save(_ value: String)
@@ -917,12 +910,10 @@ final class RemoteMemorySecret: RemoteSecretStoring, @unchecked Sendable {
     func delete() { lock.withLock { value = nil } }
 }
 
-/// A sign-in opened in the default browser, waiting for its return address.
 private struct BrowserSignIn {
     var state: String
     var pkce: RemoteAccountClient.PKCE
     var identity: RemoteIdentity
-    /// The relay the sign-in started on, which the code is exchanged with.
     var client: RemoteAccountClient
     var startURL: URL
     var generation: UUID

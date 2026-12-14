@@ -5,7 +5,6 @@ import YardletRemote
 extension AppModelRemoteBridge {
     typealias HostUsageRows = [String: [String: [RemoteHostSettings.Usage.Row]]]
 
-    /// Settings that configure the client Mac itself or belong to sections not shown in the remote Settings sheet.
     private static let excludedRemoteSettingIDs: Set<String> = [
         YardletSetting.language.id,
         YardletSetting.launchAtLogin.id,
@@ -143,8 +142,6 @@ extension AppModelRemoteBridge {
         return .success(page)
     }
 
-    // MARK: - Projection
-
     func buildHostSettings(in model: AppModel) -> RemoteHostSettings {
         let context = model.settingsContext
         var values: [String: String] = [:]
@@ -260,8 +257,6 @@ extension AppModelRemoteBridge {
         )
     }
 
-    /// Every range grouped every way, which reads every counted session, while the page is built for any
-    /// change of a setting or the vault: the rows stand until what they read changes.
     private func usageRows(of overview: TokenUsageOverview, in model: AppModel) -> HostUsageRows {
         let inputs = model.tokenUsageRowsInputs()
         if let built = builtHostUsageRows, built.inputs == inputs { return built.rows }
@@ -306,8 +301,6 @@ extension AppModelRemoteBridge {
             kindCost: kindCost
         )
     }
-
-    // MARK: - Watching
 
     private func installHostSettingsNotificationObservers() {
         removeHostSettingsNotificationObservers()

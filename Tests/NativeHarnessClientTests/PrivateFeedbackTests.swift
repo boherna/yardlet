@@ -3,10 +3,6 @@ import SwiftUI
 import XCTest
 @testable import NativeHarnessClient
 
-/// Send Feedback's contract with the relay's `POST /v1/feedback` (relay/README.md): the fields sent and
-/// nothing else, one id for every retry of one note, and what the sheet lists before sending. Renders go to
-/// `.build/private-feedback-qa`, light and dark: `feedback-*` a note from the sidebar, `problem-*` a report
-/// from an error card with an email added, `failed-*` after a failed send, `sent-*` after one went.
 @MainActor
 final class PrivateFeedbackTests: XCTestCase {
     private let problem = PrivateFeedbackContext.problem(
@@ -25,7 +21,6 @@ final class PrivateFeedbackTests: XCTestCase {
         XCTAssertEqual(context["surface"] as? String, "localTask")
         XCTAssertEqual(context["error"] as? [String: String], ["kind": "actionFailed", "code": "overloaded_error"])
 
-        // A note from the sidebar: the app's version and the screen, no macOS version or agent.
         let note = PrivateFeedbackSubmission(id: UUID(), context: .feedback(surface: .home, app: "0.11.16 (38)"),
                                              message: "Hi", replyTo: "me@example.com")
         let noteObject = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(note)) as? [String: Any])
@@ -33,7 +28,6 @@ final class PrivateFeedbackTests: XCTestCase {
         XCTAssertEqual(noteObject["context"] as? [String: String], ["app": "0.11.16 (38)", "surface": "home"])
     }
 
-    /// Only a provider's code goes, never the message around it.
     func testAnErrorsCodeIsReadWithoutItsMessage() {
         XCTAssertEqual(PrivateFeedbackContext.errorCode(in: #"API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#),
                        "overloaded_error")
@@ -45,6 +39,77 @@ final class PrivateFeedbackTests: XCTestCase {
         XCTAssertNil(PrivateFeedbackContext.errorCode(in: nil))
     }
 
+    func testSummaryMasksSensitiveErrorTextBeforeShorteningIt() {
+        for secret in [
+            "/Users/local/Library/Application Support/private folder",
+            "/home/local/private", "/var/private/data", #"C:\Users\local\Private Files"#,
+            #"\\server\share\file"#, #""/tmp/work in progress.txt""#, "~/private",
+            "some.one+alias@example.test", "https://local:pass@example.test/path?key=hidden#fragment",
+            "bearer short.key==", "sk-fixture", "ghp_example", "gho_example", "xoxb-123-test",
+            "eyJtest.eyJtest.signature",
+        ] {
+            let summary = PrivateFeedbackErrorSummary.redact("Failed: \(secret)")
+            XCTAssertTrue(["Failed: <path>", "Failed: <url>", "Failed: <credential>", "Failed: <email>"].contains(summary))
+        }
+        XCTAssertEqual(PrivateFeedbackErrorSummary.redact("Fetch endpoint?key=value&session=hidden failed"),
+                       "Fetch endpoint<query> failed")
+        XCTAssertEqual(PrivateFeedbackErrorSummary.redact("  Error\u{0007}\r\n \t before  retry "), "Error before retry")
+        XCTAssertNil(PrivateFeedbackErrorSummary.redact(" \n\u{0001} "))
+        let prefix = String(repeating: "한", count: 296)
+        let summary = PrivateFeedbackErrorSummary.redact(prefix + " sk-secret-value")
+        XCTAssertEqual(summary?.count, 300)
+        XCTAssertEqual(summary, prefix + " <c…")
+        let structured = #"API Error: 503 {"message":"Could not open /tmp/private","request":"private metadata"}"#
+        XCTAssertEqual(PrivateFeedbackErrorSummary.redact(structured), "API Error: 503 Could not open <path>")
+        XCTAssertNil(PrivateFeedbackContext.errorCode(in: #"{"code":"sk-fixture"}"#))
+    }
+
+    func testSummaryConsentAndLengthApplyToTheMessageActuallyPosted() async throws {
+        let posted = Posted()
+        let client = PrivateFeedbackClient(endpoint: URL(string: "https://relay.example.test/v1/feedback")) { request in
+            let status = await posted.record(request)
+            return (Data(), HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
+        }
+        let context = PrivateFeedbackContext.problem(surface: .localTask, harness: .codex, failure: .init(kind: "actionFailed"),
+                                                    message: "Cannot read /tmp/private")
+        let form = PrivateFeedbackForm(context: context, client: client)
+        let summary = try XCTUnwrap(context.errorSummary)
+        XCTAssertEqual(summary, "Cannot read <path>")
+        XCTAssertTrue(form.includesErrorSummary)
+        XCTAssertFalse(form.canSend)
+        let suffix = "\n\nError summary:\n" + summary
+        let maximum = PrivateFeedbackSubmission.maximumMessageLength
+        let draft = String(repeating: "👩🏽‍💻", count: maximum - suffix.count)
+        form.message = draft + "a"
+        XCTAssertTrue(form.isTooLong)
+        await form.send()
+        form.message = draft
+        XCTAssertTrue(form.canSend)
+        await posted.answer(503)
+        await form.send()
+        form.includesErrorSummary = false
+        XCTAssertEqual(form.message, draft)
+        form.message = String(repeating: "한", count: maximum)
+        XCTAssertTrue(form.canSend)
+        form.message += "a"
+        XCTAssertFalse(form.canSend)
+        form.message = draft
+        await posted.answer(202)
+        await form.send()
+
+        let bodies = Self.objects(await posted.bodyData)
+        XCTAssertEqual(bodies.count, 2)
+        XCTAssertEqual(bodies.first?["message"] as? String, draft + suffix)
+        XCTAssertEqual(bodies.last?["message"] as? String, draft)
+        XCTAssertNotEqual(bodies.first?["id"] as? String, bodies.last?["id"] as? String)
+        for body in bodies {
+            XCTAssertEqual(Set(body.keys), ["id", "kind", "message", "context"])
+            let fields = try XCTUnwrap(body["context"] as? [String: Any])
+            XCTAssertEqual(Set(fields.keys), ["app", "surface", "harness", "macOS", "error"])
+            XCTAssertEqual(fields["error"] as? [String: String], ["kind": "actionFailed"])
+        }
+    }
+
     func testTheEndpointIsTheBuiltInRelays() {
         XCTAssertEqual(PrivateFeedbackClient.endpoint(forRelay: "wss://relay.example.test")?.absoluteString,
                        "https://relay.example.test/v1/feedback")
@@ -53,7 +118,6 @@ final class PrivateFeedbackTests: XCTestCase {
         XCTAssertNil(PrivateFeedbackClient.endpoint(forRelay: "relay.example.test"))
     }
 
-    /// A failed send keeps the note and sends it again under the same id; a changed note is a new one.
     func testSendingAgainReusesTheNotesId() async throws {
         let posted = Posted()
         let client = PrivateFeedbackClient(endpoint: URL(string: "https://relay.example.test/v1/feedback")) { request in
@@ -63,7 +127,8 @@ final class PrivateFeedbackTests: XCTestCase {
         let form = PrivateFeedbackForm(context: problem, client: client)
         XCTAssertFalse(form.canSend)
         form.message = "  The answer stopped  "
-        form.addsEmail = true
+        XCTAssertTrue(form.canSend)
+        XCTAssertEqual(form.email, "")
         form.email = "not an email"
         XCTAssertFalse(form.canSend, "An email that is not one")
         form.email = "me@example.com"
@@ -107,8 +172,6 @@ final class PrivateFeedbackTests: XCTestCase {
         bodies.compactMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
     }
 
-    /// Cancel, the close button and ⌘W all ask before losing a note and wait while it is going; a send
-    /// stopped by closing says nothing went wrong; a closed sheet lets go of its window and the note.
     func testClosingAsksFirstStopsTheSendAndLetsGoOfTheNote() async throws {
         let form = PrivateFeedbackForm(context: problem, client: .offline)
         XCTAssertTrue(form.mayClose(), "Nothing written")
@@ -129,14 +192,11 @@ final class PrivateFeedbackTests: XCTestCase {
         try await waitUntil { hanging.state == .editing }
         XCTAssertEqual(hanging.message, "Going")
 
-        // Control characters the endpoint refuses are left out; tabs and line breaks stay.
         hanging.message = "a\u{0007}b\tc\nd\u{0085}"
         XCTAssertEqual(hanging.trimmedMessage, "ab\tc\nd")
-        hanging.addsEmail = true
         hanging.email = "dä@example.com"
         XCTAssertFalse(hanging.emailIsValid, "Printable US-ASCII only, as the endpoint takes")
 
-        // A parent that is never shown, so nothing comes onto the screen.
         let parent = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 500), styleMask: [.titled],
                               backing: .buffered, defer: true)
         parent.alphaValue = 0
@@ -166,9 +226,11 @@ final class PrivateFeedbackTests: XCTestCase {
                        [L10n.string("App version"), L10n.string("Screen")])
 
         let feedback = PrivateFeedbackForm(context: .feedback(surface: .home, app: "0.11.16 (38)"), client: .offline)
-        let report = PrivateFeedbackForm(context: problem, client: .offline)
+        let context = PrivateFeedbackContext.problem(surface: .localTask, harness: .claudeCode,
+            failure: .init(kind: "actionFailed"), message: "API Error: 529 Overloaded before the response was complete. File: /home/local/private",
+            app: problem.app, macOS: try XCTUnwrap(problem.macOS))
+        let report = PrivateFeedbackForm(context: context, client: .offline)
         report.message = "The answer stopped halfway and Retry did nothing."
-        report.addsEmail = true
         report.email = "me@example.com"
         let failed = PrivateFeedbackForm(context: problem, client: .offline)
         failed.message = "The answer stopped halfway."
@@ -182,16 +244,32 @@ final class PrivateFeedbackTests: XCTestCase {
         }
         wait(for: [exp], timeout: testWaitLimitSeconds)
 
-        for (name, form, height) in [("feedback", feedback, 400.0), ("problem", report, 470.0),
-                                     ("failed", failed, 440.0), ("sent", sent, 200.0)] {
-            let size = NSSize(width: PrivateFeedbackSheet.width, height: height)
-            let captures = try WindowlessRender.hostedInBothAppearances(name, in: directory, size: size) { appearance in
-                PrivateFeedbackSheet(form: form, close: {})
-                    .frame(width: size.width, height: size.height, alignment: .top)
-                    .background(Color(nsColor: .windowBackgroundColor))
-                    .environment(\.colorScheme, appearance.colorScheme)
+        let language = try XCTUnwrap(L10n.shownLocalization)
+        for (name, form) in [("feedback", feedback), ("problem", report), ("failed", failed), ("sent", sent)] {
+            let sheet = PrivateFeedbackSheet(form: form, close: {})
+            let size = NSHostingView(rootView: sheet).fittingSize
+            XCTAssertEqual(size.width, PrivateFeedbackSheet.width)
+            for appearance in WindowlessRender.Appearance.allCases {
+                let host = WindowlessRender.Host(sheet.background(Color(nsColor: .windowBackgroundColor))
+                    .environment(\.colorScheme, appearance.colorScheme), size: size, appearance: appearance)
+                defer { host.close() }
+                host.settle()
+                let capture = try host.capture()
+                try WindowlessRender.writePNG(capture.bitmap, to: directory.appending(path: "\(name)-\(language)-\(appearance.suffix).png"))
+                XCTAssertTrue(WindowlessRender.drawsContent(capture.bitmap, step: 6), name)
+                let visible = host.accessibilityElements(visibleOnly: true)
+                XCTAssertEqual(visible.contains { $0.role == "AXTextField" }, form.state != .sent)
+                let label = L10n.string("Include error summary")
+                XCTAssertEqual(visible.contains { $0.label == label }, form.context.errorSummary != nil && form.state != .sent)
+                if let summary = form.context.errorSummary {
+                    XCTAssertTrue(visible.contains { $0.value == summary || $0.label == summary })
+                    XCTAssertTrue(host.hosting.pressAccessibilityElement(labelled: label))
+                    XCTAssertFalse(form.includesErrorSummary)
+                    host.settle()
+                    XCTAssertFalse(host.accessibilityElements().contains { $0.value == summary || $0.label == summary })
+                    form.includesErrorSummary = true
+                }
             }
-            XCTAssertTrue(captures.allSatisfy { WindowlessRender.drawsContent($0.bitmap, step: 6) }, name)
         }
     }
 }

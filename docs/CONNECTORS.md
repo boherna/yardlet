@@ -141,7 +141,7 @@ registration, the connection error shows the reason the service gave.
 
 | Sign-in | Services |
 |---|---|
-| Dynamic registration OAuth | Linear, Notion, Atlassian, Sentry, Asana, ClickUp, monday.com, Todoist, Airtable, Miro, Dropbox, Intercom, Zapier, Pipedream, Composio, Make, Granola, Fireflies, Gamma, Basecamp, Teamwork, Lucid, PandaDoc, Fathom, DeepL, Mobbin, Apollo.io (read-only), Attio, Customer.io, Klaviyo, MailerLite, Ahrefs, Semrush, Similarweb, Amplitude, Mixpanel, GitLab, Supabase, Neon, Prisma Postgres, Netlify, Cloudflare, PostHog, Semgrep, Postman, Jam, CircleCI, BrowserStack, BugSnag, Swagger, Zephyr, Grafana, Honeycomb, Axiom, Statsig, Port, Aiven, Upstash, Algolia, Contentful, Sanity, WorkOS, Apify, Mapbox, Stripe, PayPal, Square, Mercury (read-only), Webflow, Wix, Ramp (read-only), Brex (read-only), Paddle, Beancount.io, Hostinger, Tavily |
+| Dynamic registration OAuth | Linear, Notion, Atlassian, Sentry, Asana, ClickUp, monday.com, Todoist, Airtable, Miro, Dropbox, Intercom, Zapier, Pipedream, Composio, Make, Granola, Fireflies, Gamma, Basecamp, Teamwork, Lucid, PandaDoc, Fathom, DeepL, Mobbin, Apollo.io (read-only), Attio, Customer.io, Klaviyo, MailerLite, Ahrefs, Semrush, Similarweb, Amplitude, Mixpanel, GitLab, Supabase, Neon, Prisma Postgres, Netlify, Cloudflare, PostHog, Semgrep, Postman, Jam, CircleCI, BrowserStack, BugSnag, Swagger, Zephyr, Grafana, Honeycomb, Axiom, Statsig, Port, Aiven, Upstash, Algolia, Contentful, Sanity, WorkOS, Apify, Mapbox, Stripe, PayPal, Square, Mercury (read-only), Webflow, Wix, Ramp (read-only), Brex (read-only), Paddle, Beancount.io, Hostinger, Tavily, Perplexity Computer |
 | No authentication | Exa, Hugging Face, Context7, DeepWiki, OpenAI Docs, Microsoft Learn, AWS Knowledge, Cloudflare Docs, Twilio Docs, the Figma desktop app server (`http://127.0.0.1:3845/mcp`, turned on in Dev Mode). Exa, Hugging Face and Context7 allow more after a sign-in, but Yardlet does not ask for one |
 | Your own OAuth app | Slack (the "Slack" section), Zoom Meetings, Zoom Team Chat, Zoom Docs |
 | Google account | Gmail, Google Calendar, Google Drive, Google Analytics, Google Ads (the "Google" section) |
@@ -216,6 +216,16 @@ registration, the connection error shows the reason the service gave.
   - Amplitude (`mcp.eu.amplitude.com`), Mixpanel (EU and India) and Port (`mcp.us.port.io`) run a server per region. The
     directory has their default server; an account in another region adds that region's address under "Another MCP
     server". Yardlet has no region control.
+- Perplexity Computer (`https://www.perplexity.ai/rest/computer/mcp`, docs.perplexity.ai, "Computer MCP server") is
+  Perplexity's hosted Computer agent, so a task can hand it work, answer its questions and approvals, and read its
+  threads and files. It has no other official interface for this. Its server answers an unauthenticated `initialize`
+  with 401 naming the scope `asi:query`; its protected resource metadata names the server address itself as the
+  authorization server, whose path-inserted RFC 8414 metadata has a registration endpoint, public clients (`none`) and
+  PKCE `S256`, with the sign-in page on `www.perplexity.ai`. So it is an ordinary dynamic registration entry with the
+  loopback redirect, and nothing is added or signed in until the person presses Connect. Perplexity refuses its API
+  keys here and charges the signed-in account's Computer credits. Its tools go through the same naming, approval,
+  response limits and MCP Code Mode as any remote connector; Yardlet adds nothing for its asynchronous task
+  extension, and a long run is followed with its own thread-reading tool.
 - Twilio Docs (`https://mcp.twilio.com/docs`, twilio.com/docs/ai/mcp) searches and reads Twilio's public API
   documentation without a sign-in (`twilio__search`, `twilio__retrieve`). It has no account's messages or calls, which
   need Twilio's API keys and are not in the directory.
@@ -240,6 +250,9 @@ Not included:
 - App Store Connect MCP servers made by other companies: their code would hold the API key. Yardlet calls Apple's API
   directly (the "Apple" section).
 - Notes and Messages on the Mac: macOS has no public way for an app to read that data.
+- Aside: its terms forbid using its name or branding without written permission and limit building on it, so Yardlet
+  has no Aside entry and does not look for its program. A person can still add their own Aside server like any
+  other program or address.
 - Codex runtime plugins (documents, spreadsheets, presentations, pdf, browser and others), computer-use and node_repl:
   they are not connectors, so they stay in Codex as they are.
 
@@ -287,7 +300,8 @@ Registry (`https://registry.modelcontextprotocol.io/v0.1/servers`). Yardlet keep
 ### Programs on this Mac
 
 A connector can be a program Yardlet starts on this Mac and talks to over standard input and output (stdio): a
-registry package, or a server that another app or harness starts (the "Harnesses' own servers" section).
+registry package, a server that another app or harness starts (the "Harnesses' own servers" section), or an agent's
+own server found on this Mac (below).
 
 - **Nothing runs before the person confirms.** The program's page shows where it comes from (the registry name and its
   source repository, or the app whose settings had it), the exact command line, the values it needs (secret ones
@@ -312,6 +326,17 @@ registry package, or a server that another app or harness starts (the "Harnesses
   everything it started, such as the server that `npx` or `uvx` runs. Removing the connector deletes what npx and uv
   downloaded for it; Docker keeps the image, and the page says so. Nothing is written to harness or app settings.
 - Updates: none on its own. A newer version is added again from the registry.
+- Agents on this Mac: Hermes Agent (`hermes`) and OpenClaw (`openclaw`) each serve their messaging conversations
+  as a stdio MCP server, so a task can read and answer what reached the person's agent on Telegram, Slack, Discord or
+  WhatsApp and settle its open permission requests (`ConnectorLocalBridge`). Add connector lists them under "Agents on
+  this Mac" only when their program is in the folders Yardlet searches for programs (the "Starting" item above); the
+  check looks at files and runs nothing, and without the program the section does not appear. Choosing one opens the
+  same page as any program, and nothing runs until "Run on this Mac". The command is the one their docs give for MCP
+  clients: `openclaw mcp serve`, which uses the Gateway in OpenClaw's own settings, and `hermes mcp-serve` when Hermes'
+  `mcp-serve` plugin is installed (`~/.hermes/plugins/mcp-serve/plugin.yaml`), else `hermes mcp serve`, the command
+  built into Hermes before the plugin. A Hermes that has neither answers with its install line, which shows as the
+  connection error. Once added it is a program connector like the others, and the section stops listing it. Other
+  agents' local MCP servers are added through a harness's settings or a registry, not listed here.
 - Same server twice: a harness that starts the same package itself (`npx|@scope/name` from its settings, without the
   version) keeps its copy, and the program connector stays out of that harness's tasks (`.harnessHasIt`). A program
   without a package is not compared.
@@ -341,7 +366,8 @@ registry package, or a server that another app or harness starts (the "Harnesses
   part and an 8-character FNV-1a of the original name. Characters outside `[A-Za-z0-9_-]` become `_`.
 - Titles start with `Linear: …` and descriptions with `[Linear] …`; a tool its service's accounts share starts with the
   service alone (`Gmail: …`, `[Gmail] …`). `inputSchema`, `outputSchema` and `annotations` are exactly what the server
-  gave, with `account` added to a shared tool's input. A tool only a server's views may call (`_meta.ui.visibility`
+  gave, with `account` added to a shared tool's input and local file support on mail tools. A tool only a server's
+  views may call (`_meta.ui.visibility`
   without `"model"`, GitHub's `ui_get`) is left out, and the view a tool names (`_meta.ui`) is taken off the copy a
   harness gets, since Yardlet draws it (the "MCP Apps" section).
 - Results pass on the server's `content` items (text, images, audio, resource links and others), `structuredContent` and
@@ -353,9 +379,9 @@ registry package, or a server that another app or harness starts (the "Harnesses
   section 2).
 - One call has one time limit, 150 seconds (`AgentToolTimeLimits.connectorCall`), for everything it takes: renewing the
   sign-in, initializing the server, a new session when the server forgot the old one, and the call. `yardlet-mcp` waits
-  180 seconds for the app, so the app's answer comes first. Past the limit Yardlet cancels the request: a read
-  (`readOnlyHint: true`) answers that calling again is safe, and any other call that whether it took effect is unknown
-  (`outcome_unknown`). A read the server could not answer (connection lost, timed out, HTTP 502–504) goes once more within
+  longer for the app (31 minutes, since a call may wait on a card), so the app's answer comes first. Past the limit
+  Yardlet cancels the request: a read (`readOnlyHint: true`) answers that calling again is safe, and any other call
+  that whether it took effect is unknown (`outcome_unknown`). A read the server could not answer (connection lost, timed out, HTTP 502–504) goes once more within
   the limit; a call that changes something never goes twice, and its failure says whether it went out at all.
 - Injection: harnesses with an injection path always get the Yardlet MCP server. A task started with the browser tools
   off gets only the other tools, and a call to a browser tool returns an error that points to the setting.
@@ -555,10 +581,15 @@ removing it also remain on the host. The wire contract is in [Remote protocol §
 Antigravity CLI runs over ACP (`agy acp`, from 1.4.11) and gets connectors as the other ACP agents do, through
 `mcpServers` of `session/new` and `session/load`.
 
-One `agy acp` process serves several tasks, and it names their servers across the whole process: the first spec named
-`yardlet` keeps the name, and a spec that differs under the same name (each task's token and ID are in its environment)
-becomes `yardlet_` and the first 8 hex digits of the spec's SHA-256 (16, then all 64, when that is taken). Its tools are
-then `mcp_yardlet_<8 hex>_<tool>`, which is why connector tool names stop at 43 characters. The CLI keeps each server
+One `agy acp` process serves several tasks, and it names their servers across the whole process: the first spec under
+a name keeps it, and a spec that differs under the same name becomes that name, `_` and the first 8 hex digits of the
+spec's SHA-256 (16, then all 64, when that is taken). A session that kept an earlier spec under a name another task's
+server now holds could reach that server, so Yardlet gives each Antigravity task's server a name of its own:
+`yardlet_` and the first 8 hex digits of the SHA-256 of the task's ID and of what agy is sent (command, arguments and
+environment, token included), 16 when another task on the adapter holds those 8 (`ACPProtocol.sessionServerName`).
+A task resumed with the same token keeps its name, so agy does not start a second server for it, and a new token gives
+a new name; no two specs on a process then share a name. Its tools are
+`mcp_yardlet_<8 hex>_<tool>`, which is why connector tool names stop at 43 characters. The CLI keeps each server
 name's tool schemas in `~/.gemini/antigravity-cli/mcp/<name>/` and does not remove them.
 
 Because Antigravity CLI packs MCP tools smallest-first into an eager budget that the person's skills, workflows,
@@ -566,42 +597,46 @@ subagents and every MCP server share (`customization-token-budget`, 20,000 token
 out whole the items that do not fit, listing hundreds of connector tools or full verbose core schemas pushes Yardlet's
 largest tools (`create_task`, `update_scheduled_task`, `create_scheduled_task`, `spawn_task`, `run_agent`,
 `browser_snapshot`) out of the session.
-For Antigravity tasks, `AgentToolBroker` uses a compact tool surface: connected services are listed through two gateway
-tools (`list_connector_tools` and `call_connector_tool`, `ConnectorGatewayToolCatalog`), simulator actions through two
-gateway tools (`list_simulator_tools` and `call_simulator_tool`, `SimulatorGatewayToolCatalog`), and core tool prose is
-projected concisely (`AntigravityCompactTools`) without changing structural schemas or affecting Claude Code and Codex.
-Every gateway call still runs through `ConnectorCenter.callConnectorTool` or `SimulatorAgentTools` with the same
-per-task toggles, validation, approvals, sign-in checks and credential scrubbing. Antigravity's launch environment omits
+In Auto, Antigravity gets the shared search and call tools described below. Only its initial tool declarations use
+shortened descriptions (`AntigravityCompactTools`). An exact search returns the full description and schema.
+With MCP Code Mode set to Off, Antigravity keeps `list_connector_tools`, `call_connector_tool`,
+`list_simulator_tools` and `call_simulator_tool` so connected services and simulator actions still fit its shared
+budget. The other harnesses list their available tools directly in Off. Both paths use the same per-task checks
+and approvals. Antigravity's launch environment omits
 the mutable `YARDLET_TOOLS_SERVICES` variable so a task's `mcpServers` spec stays identical across resumes in the same
 Yardlet run, and any stale `yardlet-mcp` server restored by `agy` from a previous Yardlet run (`YARDLET_TOOLS_APP_PID`
 no longer running) or a released token omits duplicate instructions, returns an empty `tools/list`, and exits cleanly.
 
 ### MCP Code Mode
 
-Settings › General › Tasks › MCP Code Mode (`CodeModePreference`) is `Auto` (the default), `On` or `Off`. Where it is
-on for a task, `AgentToolBroker` lists two tools (`CodeModeToolCatalog`) in place of the task's connector tools and, for
-Antigravity, of its connector gateway: `search_yardlet_tools` and `run_yardlet_script`. Yardlet's own tools stay listed
-as before. Both carry `alwaysLoad`, so Claude Code loads them with the prompt rather than behind its tool search.
+Settings › General › Tasks › MCP Code Mode (`CodeModePreference`) is `Auto` (the default) or `Off`. Where it is on
+for a task, `AgentToolBroker` lists a five-gate structure (`CodeModeToolCatalog`) in place of the task's connector
+tools and gateway tools: `spawn_task` and `show_widget` stay as direct tools (they render in the conversation), and the
+rest, including `dismiss_task`, go behind three gates: `search_yardlet_tools`, `call_yardlet_tool` and `run_yardlet_script` (the last only on
+platforms with JavaScriptCore). All gate tools carry `alwaysLoad`, so Claude Code loads them with the prompt rather
+than behind its tool search. Antigravity CLI 1.5.26 and later would otherwise load an ACP client's servers lazily
+through `call_mcp_tool`; Yardlet asks it to load its own server eagerly in both settings (docs/AGENT_BROWSER_TOOLS.md,
+"Task suggestion tools").
 
 - `search_yardlet_tools` answers in JSON. With `query` or `category`, or neither, it returns
-  `{count, groups, tools}`: `groups` counts the matches by category (the part of the name before the first underscore),
+  `{count, groups, tools}`: `groups` counts the matches by Yardlet category or connector prefix,
   or every tool when none matched, and each entry of `tools` has `name`, `category` and `description`, with the whole
-  description and `inputSchema` when ten or fewer matched and the first line of the description otherwise. With `tool`,
+  description and `inputSchema` when ten or fewer matched. Larger sets show a summary of the first line. With `tool`,
   it returns that one tool as `[{name, description, inputSchema}]`.
+- `call_yardlet_tool` dispatches a single tool call by name and passes through images, long waits and credential
+  scrubbing without JavaScript limitations. It refuses `spawn_task`, `show_widget` and the gate tools themselves.
 - `run_yardlet_script` runs a JavaScript function body in JavaScriptCore, with no file system, network or timers, whose
   `callTool(name, arguments)` calls a connector or Yardlet tool, up to 20 calls in 30 seconds by default (60 at most).
   Each call is checked and, where the task asks, asked about as a direct call is, and the script's result has keys and
   tokens hidden. `spawn_task` and `show_widget` draw their chip and view from the harness's direct tool call, so the
   script's `callTool` refuses them and `search_yardlet_tools` leaves them out: the agent calls each by its own name so
-  the conversation renders them.
+  the conversation renders them. Not available on Windows or Linux, where JavaScriptCore is absent.
 
-`Auto` decides per task, from its harness and the number of connector tools it is offered: never in Codex or Pi, which
-run their own code mode (Pi reaches an MCP server's tools from its `codemode` scripts by default); in Claude Code from 30 connector tools (`CodeModePreference.claudeCodeConnectorToolThreshold`), since
-with fewer its tool search loads the few it needs in fewer turns; in Antigravity and the other harnesses from one. The
+`Auto` decides per task from its harness: never in Codex or Pi, which run their own code mode (Pi reaches an MCP
+server's tools from its `codemode` scripts by default); on for Claude Code, Antigravity and the other harnesses. The
 list changes when the setting or the connectors do (the "Tool lists of running tasks" section). The setting was a
-switch before it had three values and saved a value only once turned: a saved `true` stays `On` and a saved `false`
-stays `Off`, converted to the new values when the app starts. Windows and Linux have no JavaScriptCore and do not offer
-it.
+three-value picker (`Auto`/`On`/`Off`) before: a saved `true` or `"on"` reads as `Auto` and a saved `false` stays
+`Off`, converted to the new values when the app starts.
 
 ## 7. UI
 
@@ -624,7 +659,9 @@ it.
     and the Slack page do the same.
 - **Add connector sheet (`ConnectorAddSheet`):** a service search at the top (by name or ID, ignoring case; "Gmail",
   "Calendar" and "Drive" also find the Google line) → "Connect in one click" (dynamic registration and no-authentication
-  services, the three Mac services and Xcode; clicking adds and connects) → "Paste a key or token" (GitHub and
+  services, the three Mac services and Xcode; clicking adds and connects) → "Agents on this Mac" (only when Hermes
+  Agent or OpenClaw is installed; "Review…" opens the program's page, the "Programs on this Mac" section) → "Paste a
+  key or token" (GitHub and
   Browserbase have a field in the row with "Create a token on GitHub" or "Find your API key", and for App Store Connect
   "Set up…" opens its own page) → "Needs an OAuth app of your own" (folded by default) → "Another MCP server" (add by
   URL, with sign-in details in a folded optional field). When the search finds nothing, only a one-line hint and adding
@@ -709,7 +746,9 @@ What the person does (per service):
   update. QA bundles have a different bundle ID, so their items do not mix.
 - Keychain calls run off the main thread, so the UI does not freeze while the keychain waits for a system prompt.
 - `connectors.json` holds every tool list and can run to a megabyte, so it is read and written off the main thread: read
-  once at launch, then written after each change, in order, with changes made close together written once. Quitting
+  once at launch, then written after each change, in order, with changes made close together written once. The main
+  window and the browser panel reach the connectors only after the launch read ends; a browser tab shown before then
+  turns on password filling when it does. Quitting
   waits for the last write. A file that is there but cannot be read is left as it is, and Settings says that changes
   made there are lost when Yardlet quits. A write that fails is named at the bottom of the main window until a later
   one succeeds, and what it held is written with the next change.
@@ -735,6 +774,20 @@ Each Workspace endpoint uses `https://<service>mcp.googleapis.com/mcp/v1`. Yardl
 `tools/list`, so the Workspace counts can change with Google's catalog. It sends each call to the endpoint
 that lists the tool. Each authenticated POST carries the bearer token, `MCP-Protocol-Version`, `Mcp-Method` and
 `Accept-Language`. A tool call also carries `Mcp-Name`.
+
+### Reading mail attachments
+
+Call `gmail_get_message`, `outlook_get_message` or `mail_get_message` with the account and message ID to list its
+attachments. Repeat the call with the selected `attachmentId` to save the file. The result includes its absolute
+`path`, safe `filename`, decoded byte `size` and `mimeType`. A task can open that path with its local file or PDF
+reader. Each download uses a fresh task-specific directory in the host's temporary folder. The connector chooses
+the destination, discards directory components in the file name, and limits each file to 25 MiB. Downloading uses
+the same approval as reading the message.
+
+Gmail first reads the message through Google's Workspace MCP server. For attachments Google lists, Yardlet looks
+up sizes and retrieves the selected MIME part through the Gmail REST API with the same account's agent grant.
+The native Mailbox screen uses its own sign-in. On Outlook, a cloud reference attachment remains a link.
+For a large IMAP message, the server lists the transfer-encoded size and the download reports the decoded size.
 
 ### Google app
 
@@ -790,7 +843,11 @@ The first read of each connector service asks once per task. A direct call that 
 about counts as that approval. For sensitive actions such as sending mail, editing a file or moving it to
 trash, Google decides when to ask. Yardlet shows Google's Form Elicitation card in the conversation and
 returns your choice. Depending on the action, Google may offer Allow once, Deny, or a 90-day permission
-for a recipient, file, owner or tool.
+for a recipient, file, owner or tool. A task that runs without asking (Bypass permissions, Full access,
+Antigravity bypass) answers Allow once automatically and never selects a 90-day permission. When Google
+does not offer Allow once, an interactive bypass task falls back to the card so the person can decide;
+a scheduled run or subagent in bypass mode cancels the call. In a task that asks the person the card is
+shown as before; its scheduled runs and subagents have no interactive card, so the call is cancelled.
 
 #### Prompt injection and external content
 
@@ -1127,6 +1184,7 @@ registered OAuth app can offer a sign-in button. Yardlet signs in with the devic
 | `Sources/NativeHarnessClient/Connectors/ConnectorDirectory.swift` | The directory (`ConnectorPreset`), import suggestions, task state (`ConnectorTaskState`, `ConnectorTaskScope`), tool row labels | engine |
 | `Sources/NativeHarnessClient/Connectors/NativeMCPConfigs.swift` | Reading harnesses' own settings (Claude `.claude.json` and `.mcp.json`, Codex `config.toml`, Antigravity `mcp_config.json`) and other apps' (`NativeMCPApp`: the Claude app, Cursor, VS Code), the servers a task loads on its own, one program's launch (`NativeMCPLaunch`) | engine |
 | `Sources/NativeHarnessClient/Connectors/MCPRegistry.swift`, `MCPRegistryDirectory.swift` | Reading and checking registry answers (`MCPRegistryFormat`, `MCPRegistryCheck`), what connecting asks (`Reach`), order and merging, the registry client, what Add connector shows | engine |
+| `Sources/NativeHarnessClient/Connectors/ConnectorLocalBridge.swift` | Agents on this Mac (Hermes Agent, OpenClaw): finding their program and the command their page shows | engine |
 | `Sources/NativeHarnessClient/Connectors/ConnectorProgram.swift` | Program connectors: the record's `ConnectorProgram`, the Keychain `ConnectorProgramSpec`, registry packages as commands, finding the program, its environment, the page's draft (`ConnectorProgramDraft`) | engine |
 | `Sources/NativeHarnessClient/Connectors/MCPHTTPClient.swift` | Streamable HTTP client, `WWW-Authenticate` parsing, event stream, key in the address | engine |
 | `Sources/NativeHarnessClient/Connectors/ConnectorOAuth.swift` | Discovery, dynamic registration, your own client, authorization URL, token exchange and refresh, PKCE | engine |
@@ -1175,7 +1233,7 @@ Tests:
 | `Tests/NativeHarnessClientTests/MicrosoftConnectorTests.swift` | With a fake identity platform and Graph (`FakeMicrosoft`): the public-client sign-in, a tenant of the person's app, rotated refresh tokens, the requests of mail, calendar, OneDrive and Teams tools, and a request card |
 | `Tests/NativeHarnessClientTests/AppleConnectorTests.swift` | The whole flow with a fake App Store Connect (checking the token signature on every request), a fake Mac store and a fake `mcpbridge`: team key and individual key tokens, the key only in Keychain, the request and reply for each tool, refused keys, asking only for writes and the card text, Mac permissions and calendars, reminders and contacts, finding, connecting, restarting and removing Xcode, stdio with a real shell process |
 | `Tests/NativeHarnessClientTests/GitHubDeviceSignInTests.swift` | Device code request, waiting, refusal and expiry, sending it to MCP as a bearer token |
-| `Tests/NativeHarnessClientTests/MCPRegistryTests.swift` | Recorded registry answers (`Fixtures/mcp-registry-*.json`), checks on someone else's data, order, the client's requests, commands from packages, program connectors with a fake stdio server (keys only in Keychain, a harness's own copy, removal), a key in a named header, other apps' settings and one program's launch |
+| `Tests/NativeHarnessClientTests/MCPRegistryTests.swift` | Recorded registry answers (`Fixtures/mcp-registry-*.json`), checks on someone else's data, order, the client's requests, commands from packages, program connectors with a fake stdio server (keys only in Keychain, a harness's own copy, removal), a key in a named header, other apps' settings and one program's launch, agents on this Mac found with fake programs |
 | `Tests/NativeHarnessClientTests/ConnectorRegistryRenderingTests.swift` | Draws the registry list, a search, a program's page and programs offered from other apps under `.build/connector-registry-qa/`, light and dark |
 | `Tests/NativeHarnessClientTests/ConnectorSetupAssistantTests.swift` | The Slack manifest and link encoding, Google and Slack step state, field checks, suggestions read by name only |
 | `Tests/NativeHarnessClientTests/MCPAppConnectorTests.swift`, `MCPAppViewRenderingTests.swift` | MCP Apps with a fake server (`FakeAppServer`): view-only tools, reading and checking a view, kept results per harness's row, a view's calls and the question before a write, the policy's sources, the bridge's order; a view drawn by the real web view in its row (isolation probes, height, both appearances, `.build/mcp-apps-qa/`), and a long conversation |
@@ -1275,7 +1333,7 @@ Outlook Mail (`OutlookMailToolCatalog`, `OutlookMailToolRunner`):
 | Tool | Graph | Notes |
 |---|---|---|
 | `search_messages` | `GET me/messages` or `me/mailFolders/{id}/messages` | `query` as `$search` (KQL; Graph sorts by date and takes no `$orderby` with it), otherwise newest first; `folderId` (an ID or `inbox`, `archive`…), `unreadOnly`, 1–50 per page. No body |
-| `get_message` | `GET me/messages/{id}` with attachments' names | `format` text (default, `Prefer: outlook.body-content-type="text"`) or html, 40,000 characters |
+| `get_message` | `GET me/messages/{id}` with attachment metadata, or `GET …/attachments/{id}/$value` for a selected attachment | `format` text (default, `Prefer: outlook.body-content-type="text"`) or html, 40,000 characters |
 | `list_folders` | `GET me/mailFolders` or `…/childFolders` | |
 | `create_draft` | `POST me/messages`, or `createReply`/`createReplyAll`; then each file by `POST …/attachments`, or from 3 MB through `POST …/attachments/createUploadSession` | to, cc, bcc, subject, body or htmlBody, `replyToMessageId`, `replyAll`, `attachments` |
 | `send_draft` | `POST me/messages/{id}/send` | |
@@ -1381,7 +1439,7 @@ Microsoft Entra. The Microsoft page opens the steps in order (`ConnectorSetupAss
 
 ### Not included
 
-- Mail: reading attachments' content, sending a file over 3 MB, deleting, rules, shared mailboxes.
+- Mail: deleting, rules, shared mailboxes, downloading cloud reference attachments.
 - Calendar: recurrence rules on create, shared calendars of other people, rooms.
 - OneDrive: replacing or deleting files, sharing, SharePoint sites, reading Word, Excel, PowerPoint and PDF as text.
 - Teams: reading channel messages (administrator consent), creating chats or teams, meeting transcripts.
@@ -1405,7 +1463,7 @@ what belongs to connectors.
   that folder; with no folder, the inbox's newest messages or a search of the inbox, the archive and sent mail),
   `get_message`, `list_folders`, `create_draft` (a new message, or a reply with the original's subject and quote, with
   `attachments` by Gmail's rules, `GmailAttachmentFiles`) and `send_draft`. Names and arguments follow Outlook Mail's.
-  There is no delete. A message read through them is not marked read.
+  `get_message` also saves a selected attachment (see [Reading mail attachments](#reading-mail-attachments)). Reading preserves its flags.
 - **When the harness asks.** `send_draft` asks the person before every call, with the account named and the draft read
   back from the server: its recipients, subject, files and body, or its ID when it could not be read.
 - **Connecting** signs in to the IMAP server; a refused password marks the connector as needing the account again,

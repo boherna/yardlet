@@ -5,6 +5,9 @@ document and tests to read first. The rules for contributing are in [CONTRIBUTIN
 the rules for coding agents are in [AGENTS.md](../AGENTS.md). Each document below owns the details of its
 area; this page only points to them.
 
+For what Yardlet does, by product area, start with [FEATURES](FEATURES.md): a one-page tree that links each
+capability to the section that owns it.
+
 ## Targets and layers
 
 All Swift targets are declared in [Package.swift](../Package.swift). Which of them a build includes depends on
@@ -26,7 +29,8 @@ targets, and `YARDLET_WINDOWS_TESTS=1` for the Windows tests.
 | `YardletBrowserHost`, `YardletCEFBridge`, `YardletCEFHelper` | The Chromium (CEF) browser host process and its helper | Built only when `YARDLET_CEF_DIR` names a CEF distribution (`scripts/build-app.sh` sets it); Yardlet itself never loads CEF ([BROWSER_HOST](BROWSER_HOST.md)) |
 | `YardletSurfacePort`, `YardletCEFAccessibility` | IOSurface hand-off between the browser host and the app; CEF accessibility output in the host contract's shape | Mac only; `YardletCEFAccessibility` is Foundation only so tests run without CEF |
 | `YardletSimulatorHost`, `YardletSimulatorHostProtocol` | The helper that shows and drives iOS simulators, and the typed protocol Yardlet speaks to it | Mac only ([SIMULATOR](SIMULATOR.md)) |
-| `YardletAgentHost` | Yardlet Agents, the helper that starts agents so macOS asks for their privacy permissions in their own name (`Platform/macOS/AgentLaunch.swift` decides how) | Mac only ([README › Permissions](../README.md#permissions)) |
+| `YardletAgentHost` | Yardlet Agents, the helper that starts agents so macOS asks for their privacy permissions as Yardlet Agents rather than as Yardlet (`Platform/macOS/AgentLaunch.swift` decides how) | Mac only ([README › Permissions](../README.md#permissions)) |
+| `YardletComputerUse` | Yardlet Computer Use, the helper that reads other apps' windows for agents and holds the macOS permissions that needs | Mac only ([COMPUTER_USE](COMPUTER_USE.md)) |
 | `YardletLidSleep`, `YardletLidHelper` | The lid helper's state, its XPC interface and the privileged helper | Mac only ([SLEEP_PREVENTION](SLEEP_PREVENTION.md)) |
 | `CSQLite` | SQLite: the system library on macOS and Linux, `winsqlite3` on Windows (`Sources/CSQLiteWindows`) | |
 | `Apps/iOS/` | The iPhone remote, a SwiftUI app built with Xcode on `YardletRemote` | [Apps/iOS/README.md](../Apps/iOS/README.md) |
@@ -48,9 +52,13 @@ transport. `HarnessRegistry` (`Runtime/HarnessRegistry.swift`) chooses the adapt
 | `codexAppServer` | `Adapters/Codex/` | Codex |
 | `claudeStreamJSON` | `Adapters/Claude/` | Claude Code |
 | `acp` (Agent Client Protocol) | `Adapters/ACP/` | OpenCode, Antigravity CLI, Kimi Code, Grok Build, Hermes Agent, Kiro CLI |
-| `cursorStreamJSON` | `Adapters/Headless/` | Cursor Agent |
+| `cursorStreamJSON` | `Adapters/Headless/` | Cursor Agent (legacy since the Cursor CLI became Grok Build; [NATIVE_SESSION_STORAGE](NATIVE_SESSION_STORAGE.md#runtime-paths)) |
 | `msp` | `Adapters/Muse/` | Muse Code |
 | `piRPC` | `Adapters/PiRPC/` | Pi |
+
+A descriptor's `role` says whether the harness starts new coding tasks. Hermes Agent is a resident personal agent
+first, so its role is `personalAgent`: it is left out of the new-task choices (`RuntimeSelectionStore.newTaskDescriptors`)
+while its saved tasks, accounts and settings work as before ([NATIVE_SESSION_STORAGE](NATIVE_SESSION_STORAGE.md#runtime-paths)).
 
 The adapters speak to the app through the Yardlet Harness Protocol ([YARDLET_HARNESS_PROTOCOL_V1](YARDLET_HARNESS_PROTOCOL_V1.md)).
 Each harness keeps its own sign-in and history; [NATIVE_SESSION_STORAGE](NATIVE_SESSION_STORAGE.md) says what
@@ -86,14 +94,34 @@ Yardlet reads and stores beside it.
 - The adapter is in `Adapters/<Harness>/`; process launch and environment are in `Runtime/`; Yardlet's own
   index is in `Store/`.
 - Keep a session ID with the storage it was saved in, and never rewrite provider-owned history.
+- A child process pipe stays readable after its writer closes. `FileHandle.readChunks` removes its
+  readability handler before delivering the end callback so an exited child cannot keep a CPU busy.
+- Codex can deliver a terminal event before the reply to `turn/start`. Retry and resume keep that
+  terminal state when the reply arrives. Turn-scoped cleanup must be registered before sending the request.
 - Tests to extend: the adapter's and protocol's own tests (`CodexAdapterTests`, `CodexProtocolTests`,
   `ClaudeAdapterTests`, `ClaudeProtocolTests`, `ACPAdapterTests` and the like), with the shared transcripts in
   `Tests/NativeHarnessClientTests/Support/ConversationFixtures.swift` and `TranscriptProjectionFixtures.swift`.
 
+### Personal agent provider
+
+- Read [PERSONAL_AGENTS](PERSONAL_AGENTS.md#providers) first.
+- A provider is a `PersonalAgentClient` registered as a `PersonalAgentProvider` with its own
+  `PersonalAgentProviderID`; `PersonalAgentRouter` (`Domain/PersonalAgentRouter.swift`) lists every provider's
+  agents and sends each call to the provider named in the agent's identity. Dots (`Adapters/Dots/`) and Hermes
+  Agent (`Adapters/Hermes/`) are registered in `AppModel.personalAgentProviders`; Hermes only when the selected
+  Hermes CLI offers `hermes gateway attach`.
+- Say what the provider supports with `PersonalAgentProviderCapabilities` on each agent; screens and the router
+  read those flags rather than the provider's name. Memory files (`memoryFiles`, `saveMemoryFile`) and stopping a
+  turn (`cancelTurn`) are provider-neutral methods behind the `memoryFiles` and `stopTurn` flags, so another
+  provider reuses the details panel's **Memory** card and the composer's Stop button by implementing them.
+- Tests to extend: `PersonalAgentTests` (a second fixture provider beside Dots), `DotsServiceTests`,
+  `HermesPersonalAgentTests` (a fake `hermes-gateway-v1` socket in `Support/FakeHermesGateway.swift`).
+
 ### MCP tool or connector
 
 - Read [AGENT_BROWSER_TOOLS](AGENT_BROWSER_TOOLS.md) (tools, injection per harness, code locations, security)
-  and [CONNECTORS](CONNECTORS.md).
+  and [CONNECTORS](CONNECTORS.md). Agents outside Yardlet reach a fixed five-tool subset through
+  [EXTERNAL_AGENT_BRIDGE](EXTERNAL_AGENT_BRIDGE.md), whose allowlist does not grow with the task tools.
 - Tool definitions are catalogs in `Sources/YardletAgentTools/`; their answers are in
   `Sources/NativeHarnessClient/AgentTools/` and `AppModel+*Tool*.swift`; connectors are in
   `Sources/NativeHarnessClient/Connectors/`.
@@ -111,6 +139,9 @@ Yardlet reads and stores beside it.
 - Change the protocol document in the same pull request, and keep older clients working or say why not.
 - For Windows, read [PLATFORM_PORTABILITY](PLATFORM_PORTABILITY.md), "The Windows app", and
   [Windows/README.md](../Windows/README.md).
+- Remote account and Mac agent-tool observers receive preference changes on the posting thread and
+  schedule model updates on the main actor. Synchronously waiting for the main thread here can deadlock
+  a background preference writer against a main-thread flush.
 - Tests to extend: `RemoteProtocolTests`, `RemoteServerTests`, and `relay/test/` for the relay.
 
 ### Performance or main-thread work
@@ -140,11 +171,14 @@ Some rules are kept by tests that read the source, so a change that breaks one f
 
 | Test | Rule |
 | --- | --- |
+| `SourceCommentLintTests` | Swift, C, Objective-C and header files in `Sources/`, `Apps/` and `Tests/` contain only tool directives and license headers in comments. |
 | `EnginePortabilityTests` | Engine code uses no macOS-only frameworks or APIs. |
 | `HarnessBranchLintTests` | The Mac views, the Windows app and the remote bridge compare no harnesses; what differs is decided in a projection (a file named `…Projection.swift`). |
 | `AppModelStateLintTests` | `AppModel` gains no stored properties and no dictionaries keyed by an ID; a feature's state gets an owner of its own. |
 | `TaskRuntimeLintTests` | Only `AppModel+TaskRuntime.swift` decides which CLI a task runs. |
-| `ViewSourceLintTests` | Every prominent button takes the accent. |
+| `ViewSourceLintTests` | Every prominent button takes the accent, and no view makes the agent tool service while it is made or in a modifier, before the launch read of its settings ends; the browser panel's views reach the vault only through `preparedVault`. |
+| `SignalHandlerLintTests` | No `main.swift` passes a closure to `signal()`: top-level code runs on the main actor, and such a closure traps when the signal arrives on another thread. |
+| `SystemNoticeLintTests` | Words Yardlet sends a task on the person's behalf come from `YardletSystemNotice`, and no source passes literal words to `HarnessUserInput(text:)` except a slash command. |
 | `SurfaceParityLintTests` | Another computer's window draws the platform's own screens through an adapter, and the engine's desktop projections reach both the Mac's views and the Windows app (see "Desktop cross-surface parity"). |
 
 Where a rule has existing exceptions, the test lists them with a count or a limit that may only fall. A change
@@ -171,6 +205,71 @@ screen from the host's facts. `SurfaceParityLintTests` lists the existing parall
 the Windows app does not read yet; both lists and the ceiling only fall, and a change that folds a remote screen into
 the local one removes it from the list, the registry and the ceiling together.
 
+### Several computers in one sidebar
+
+`MultiHostSidebarProjection` (`Presentation/Surfaces/`) is the engine model for a desktop sidebar that lists this
+computer's tasks and those of each paired computer. A task is named across computers by `DesktopTaskKey`: a
+`DesktopHostID` (`.local`, or `.remote` with the paired host's ID) and the session ID. With no paired computer the
+layout holds only this computer's section and turns off the host sections and the "connect another computer" row, so
+the single-machine sidebar stays as it is. With one or more, this computer comes first, then each paired computer in
+the directory's order. Each section has its own disclosure key, a connection state (connected, reconnecting,
+offline), unread and attention counts from connected hosts only (counted as the attention states count them, so a
+child task its parent has already shown is not unread), and its own `SidebarProjection.Layout`. New task and
+Host Settings are offered only when the host is connected and its `DesktopHostCapabilities` allow them; an offline
+section starts collapsed. The layout also gives Pinned rows (pinned subtasks nested under a pinned parent included)
+and search rows with a host badge for remote tasks, and the
+hosts a new task can start on, with the reason a host is unavailable.
+
+A paired computer that is not connected still shows its last list. `RemoteSidebarCache` reads the `list.json` that
+`RemoteHostCache` already keeps in each host's cache folder (projects, tasks and the time the list last changed), drops
+live state such as pending requests, answer lines and running marks, and keeps at most the 1,000 most recent tasks.
+`RemoteHostDirectory` loads these lists at startup, refreshes a host's list from memory when its window closes, and
+deletes the folder when the host is forgotten. A host that was connected and drops shows the same trimmed list made
+from what it last sent, dated by when that list last changed, never its live state. Nothing here changes the remote protocol: the cache holds sidebar
+metadata only, never conversations or keys.
+
+`RemoteHostDirectory` also runs automatic connections. `startAutoConnect()` opens every paired host whose
+`autoConnect` is on (the default; `setAutoConnect(_:for:)` stores it with the paired host). A host that cannot be
+reached is retried after 5, 15, 30, 60 and 180 seconds, then every 5 minutes (`RemoteHostConnection.Timing.desktop`);
+a refused snapshot on an open connection is asked again on the shorter 1 to 30 second schedule.
+`pauseAutoConnect()` stops retries and connection attempts found through Bonjour while the computer sleeps or the app
+is in the background, and `wakeAutoConnect()` checks each automatic host once and then continues the schedule where it
+stopped. A host with `autoConnect` off never connects on its own: it is skipped at startup and on wake, makes one
+attempt when opened or when `reconnectNow(hostID:)` asks, and is not retried after that attempt fails or a connection
+drops. Each `RemoteHostModel` passes start, stop, pause, resume and reconnect to its connection in the order they were
+called.
+
+The macOS main window draws this model in its sidebar (`Views/AppShell/MultiHostSidebar.swift`). The app calls
+`startAutoConnect()` at launch, and its delegate pauses and wakes it with the system's sleep and wake, whichever windows
+are open. With no paired computer
+`TaskSidebar` draws exactly what it drew before. With one or more it keeps Home, search, personal agents and Pinned (a
+remote row names its computer and is dimmed while that computer is offline), then a "This Mac" section, a section per
+paired computer with its connection dot, counts, New Task and a menu (Host Settings, archived tasks, a window of its
+own, Reconnect, automatic connection, and Remove Computer, which closes the computer's tabs, panes and window first),
+and a row to connect another computer. A search also lists the matches of collapsed and offline sections and filters
+remote Pinned rows, and each computer keeps its own Chats "Show more". Pin and Archive are dimmed on an offline
+computer's rows. Each remote section reads only `RemoteHostDirectory.sidebarHost(_:)` for its own host, and the main
+window reads remote tab titles through `RemoteTabTitles`, which changes only when a shown title, harness, status or
+unread mark does, so a task streaming on one computer redraws only that computer's section.
+
+A remote task opens in the main window as a tab, in a split pane, or in place of the shown task, as a local task does.
+`WindowItem.remoteTask` and `SplitPane.remote` hold a `RemoteTaskRef` (the paired host's ID and the task's ID), saved in
+`splits.json` as `{"kind": "remoteTask", "remote": {"hostID": ..., "taskID": ...}}` and as a pane's `remote`. An
+earlier Yardlet reads such a tab as Home and such a pane as an empty pane. `RemoteInlineTaskView` draws the remote
+window's task view with a host badge in its header, keeps the tab and its draft while the computer is away, and says
+so when the computer or the task is gone. An inline view never changes `RemoteHostModel.selection`, which belongs to
+the computer's own window: each view registers the task it shows with `showTask(_:in:)`, which opens its
+conversation and follows its rail; a conversation shown anywhere is not dropped from the kept subscriptions, a rail
+stops being followed only when no view shows it, and presence counts every view, so two panes and the host's window
+on the same computer do not undo each other. A link to another task, a suggestion's Open task and a Codex subagent
+open in the main window's tab. Rename, Delete and the other confirmations a sidebar row asks for are shown by the key
+main window when the computer's own window is not open. However a computer is removed, from the sidebar, a banner or
+its window, each main window closes its tabs and panes, its window and the settings sheet, and resets the new-task
+computer. The new-task screen picks the computer to start on from `MultiHostSidebarProjection.Layout.newTaskHosts`;
+a task started there opens in the main window from the ID the host returns, every local way into a new task goes back
+to this Mac, and a computer that is connecting or cannot start tasks keeps the picker and says why. The command
+palette lists remote tasks with their computer's name.
+
 ## Documents
 
 Documents in `docs/` describe how Yardlet works now. `docs/design/` holds design records, which are not kept
@@ -178,20 +277,23 @@ current.
 
 | Document | What it covers |
 | --- | --- |
+| [FEATURES](FEATURES.md) | Index of current capabilities by product area, each linked to its owning section |
 | [ACCOUNT_SELECTION_UX](ACCOUNT_SELECTION_UX.md) | How the person sees signed-in accounts and picks one for a task |
 | [AGENT_BROWSER_TOOLS](AGENT_BROWSER_TOOLS.md) | The Yardlet MCP server, its tools, injection per harness, IPC, code locations and security |
 | [BROWSER_HOST](BROWSER_HOST.md) | The in-window browser on macOS: the CEF host process, the panel, input, accessibility, build and signing |
-| [BROWSER_SESSION_ISOLATION](BROWSER_SESSION_ISOLATION.md) | Browser profiles per task, cookie copying and import from other browsers |
+| [BROWSER_SESSION_ISOLATION](BROWSER_SESSION_ISOLATION.md) | Browser profiles (shared, named, per task and temporary), cookie copying and import from other browsers |
 | [BROWSER_VAULT_DESIGN](BROWSER_VAULT_DESIGN.md) | The vault (Passwords): sign-ins, codes, passkeys and cards, filled without showing values to the model |
 | [CALENDAR](CALENDAR.md) | The calendar view over connected Google, Outlook and Apple calendars |
 | [CONNECTORS](CONNECTORS.md) | The connector contract: connection types, directory, what harnesses see, storage and each service |
 | [CONVERSATION_MEDIA](CONVERSATION_MEDIA.md) | Pictures, video, sound, Mermaid diagrams and widgets shown in a conversation |
 | [DESIGN_SYSTEM](DESIGN_SYSTEM.md) | Tokens, semantic colors, component contracts, reference measurements and Mac shortcuts |
+| [EXTERNAL_AGENT_BRIDGE](EXTERNAL_AGENT_BRIDGE.md) | `yardlet-mcp --external-client`: local agents outside Yardlet reading tasks and delegating with approval |
+| [HARDENED_FORK](HARDENED_FORK.md) | How the hardened fork differs from upstream: security defaults, no updates, Claude app sessions and runs |
 | [LINUX_HOST](LINUX_HOST.md) | The headless Linux host, `yardlet host` |
 | [MAILBOX](MAILBOX.md) | The mailbox over connected Gmail, Outlook and IMAP accounts |
 | [NATIVE_SESSION_STORAGE](NATIVE_SESSION_STORAGE.md) | Task identity, storage scope, what Yardlet reads from each harness and what it stores |
 | [PERFORMANCE_BENCH](PERFORMANCE_BENCH.md) | The performance bench: scenes, numbers, budgets and in-process benchmarks |
-| [PERSONAL_AGENTS](PERSONAL_AGENTS.md) | The Personal agents list of existing cloud agents in the sidebar |
+| [PERSONAL_AGENTS](PERSONAL_AGENTS.md) | Existing cloud agents in the sidebar, opened as window tabs and split panes |
 | [PLATFORM_PORTABILITY](PLATFORM_PORTABILITY.md) | Engine and platform layers, the engine-only build, the Windows app and the portability check |
 | [PROVIDER_CONNECTIONS](PROVIDER_CONNECTIONS.md) | Harness, model provider and account connections, and usage per account |
 | [REMOTE_PROTOCOL](REMOTE_PROTOCOL.md) | The remote protocol between hosts, the phone and Windows clients, and the relay |

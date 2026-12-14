@@ -18,7 +18,6 @@ struct PiConnectionProviderPicker: View {
     }
 }
 
-/// A task's account sheet: the accounts the task may continue under, in the shared account list.
 struct TaskAccountSelectionView: View {
     @Environment(\.dismiss) private var dismiss
     let session: SessionRecord
@@ -28,14 +27,12 @@ struct TaskAccountSelectionView: View {
 
     var body: some View {
         AccountList(mode: .switchTask(session), store: store, runtimeSelections: runtimeSelections,
-            onChoose: { choice in if let connection = choice.connection { onSelect(connection) } },
+            onChoose: { choice in if let connection = choice.switchTarget { onSelect(connection) } },
             onDone: { dismiss() }, maxListHeight: 360)
             .padding(20).frame(width: 660)
     }
 }
 
-/// The new-task account chip: the account the next task starts on, or Automatic, and the shared
-/// account list to choose another, add one or manage them.
 struct ProviderConnectionPicker: View {
     @Bindable var store: ProviderConnectionStore
     let harness: HarnessKind
@@ -63,21 +60,18 @@ struct ProviderConnectionPicker: View {
                 maxListHeight: 330)
                 .padding(16).frame(width: 610)
         }
-        // Again when the runtime changes: one only the login shell's `PATH` finds comes after launch.
         .task(id: [harness.rawValue, runtimeSelections.knownURL(for: harness)?.path(percentEncoded: false) ?? ""]) {
             await store.checkNewTaskAccounts(for: harness, runtimeSelections: runtimeSelections)
         }
     }
 }
 
-/// The account chip shared by local and remote composers; its menu supplies only the actions available there.
 struct ProviderConnectionControl: View {
     let title: String
     let accessibilityTitle: String
     let action: () -> Void
 
     var body: some View {
-        // The composer's own control, so it matches the controls beside it.
         Button(action: action) {
             ParityComposerControl(title: title, systemName: "person.crop.circle", showsChevron: true)
         }
@@ -89,7 +83,44 @@ struct ProviderConnectionControl: View {
     }
 }
 
-/// A single step inside the connection window. Storage paths and aliases are optional advanced choices.
+struct AccountHarnessButton<Selection: Equatable>: View {
+    let title: String
+    let harnessIcon: HarnessKind?
+    var showsHarnessName = true
+    let option: Selection
+    @Binding var selection: Selection
+    @State private var isHovering = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: ParityRadius.control)
+        let isSelected = option == selection
+        let showsTitle = harnessIcon == nil || showsHarnessName
+        Button { selection = option } label: {
+            HStack(spacing: ParitySpace.s4) {
+                if let harnessIcon { HarnessIdentityIcon(harness: harnessIcon) }
+                if showsTitle { Text(title).font(.callout) }
+            }
+            .padding(.horizontal, showsTitle ? ParitySpace.s8 : ParitySpace.s4)
+            .frame(minWidth: 28, minHeight: 28)
+            .background(isSelected ? ParityTheme.selectedFill : (isHovering ? ParityTheme.hoverFill : ParityTheme.subtleFill),
+                        in: shape)
+            .overlay {
+                if isSelected {
+                    shape.strokeBorder(ParityTheme.strongSeparator, lineWidth: 1).allowsHitTesting(false)
+                }
+            }
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+        .parityPointer()
+        .help(title)
+        .accessibilityLabel(title)
+        .accessibilityValue(isSelected ? L10n.string("Selected") : "")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
 struct AddProviderConnectionView: View {
     let store: ProviderConnectionStore
     let runtimeSelections: RuntimeSelectionStore
@@ -104,6 +135,7 @@ struct AddProviderConnectionView: View {
     @State private var provider = ""
     @State private var home: URL?
     @State private var error: String?
+    @State private var isAdding = false
 
     init(store: ProviderConnectionStore, runtimeSelections: RuntimeSelectionStore, initialHarness: HarnessKind?,
          existingChoice: AccountChoice? = nil, showsAdvanced: Binding<Bool>, closesOnCancel: Bool,
@@ -124,10 +156,7 @@ struct AddProviderConnectionView: View {
             Text(L10n.string(existingChoice == nil ? "Add another account" : "Connect account"))
                 .font(.system(size: 20, weight: .semibold))
             if initialHarness == nil && existingChoice == nil {
-                Picker(L10n.string("Harness"), selection: $harness) {
-                    ForEach(HarnessCatalog.builtIns.filter { HarnessConnectionCapabilities.capabilities(for: $0.id).supportsSeparateHome
-                        && runtimeSelections.knownURL(for: $0.id) != nil }) { Text($0.displayName).tag($0.id) }
-                }
+                harnessChoices
             } else { HarnessIdentityLabel(harness: harness) }
             if harness == .pi { PiConnectionProviderPicker(selection: $provider) }
             if existingChoice == nil {
@@ -151,7 +180,7 @@ struct AddProviderConnectionView: View {
                 Spacer()
                 Button(L10n.string(home == nil ? "Continue to sign in" : "Use this account")) { add() }
                     .parityProminentButton()
-                    .disabled(runtimeSelections.knownURL(for: harness) == nil || (harness == .pi && provider.isEmpty && home == nil))
+                    .disabled(isAdding || runtimeSelections.knownURL(for: harness) == nil || (harness == .pi && provider.isEmpty && home == nil))
                     .keyboardShortcut(MacShortcut.confirmDialog.binding)
             }
             Spacer(minLength: 0)
@@ -159,7 +188,23 @@ struct AddProviderConnectionView: View {
             .onChange(of: harness) { _, _ in home = nil; provider = "" }
     }
 
+    private var harnessChoices: some View {
+        let available = HarnessCatalog.builtIns.filter {
+            HarnessConnectionCapabilities.capabilities(for: $0.id).supportsSeparateHome
+                && runtimeSelections.knownURL(for: $0.id) != nil
+        }
+        return ControlRowLayout(spacing: ParitySpace.s4, rowSpacing: ParitySpace.s8) {
+            ForEach(available) { option in
+                AccountHarnessButton(title: option.displayName, harnessIcon: option.id,
+                                     option: option.id, selection: $harness)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(L10n.string("Harness"))
+    }
+
     private func add() {
+        guard !isAdding else { return }
         do {
             if let existingChoice {
                 let connection = harness == .pi ? ProviderConnection(id: existingChoice.connection?.id ?? "pi-configured",
@@ -174,10 +219,17 @@ struct AddProviderConnectionView: View {
             let connection = try store.add(name: label.isEmpty ? harness.displayName : label,
                 harness: harness, home: root, providerID: harness == .pi && !provider.isEmpty ? provider : nil)
             if isNew { onLogin(harness, connection) } else {
-                store.selection[harness] = connection.id
-                Task { await store.check(defaultsOf: [], savedOf: [harness], connectionIDs: [connection.id],
-                    runtimeSelections: runtimeSelections) }
-                onCancel()
+                isAdding = true
+                let harness = connection.harness
+                Task {
+                    defer { isAdding = false }
+                    await store.inspectRegistrations(for: harness, runtimeSelections: runtimeSelections)
+                    guard store.connections.contains(connection) else { return }
+                    store.selection[harness] = store.startConnection(connection)?.id
+                    onCancel()
+                    await store.check(defaultsOf: [], savedOf: [harness], connectionIDs: [connection.id],
+                                      runtimeSelections: runtimeSelections)
+                }
             }
         } catch { self.error = error.localizedDescription }
     }

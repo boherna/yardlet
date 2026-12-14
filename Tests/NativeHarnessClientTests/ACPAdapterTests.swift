@@ -4,10 +4,6 @@ import XCTest
 @testable import NativeHarnessClient
 
 final class ACPAdapterTests: XCTestCase {
-    /// An ACP agent may document image prompts and subagents, but the ACP route implements
-    /// neither as a family default: image input is the agent's own `initialize` answer, and no
-    /// projection carries subagent activity. The probe claims only what the route carries, so the
-    /// adapter and the YHP route the app ships report the same thing.
     func testACPProbeClaimsOnlyWhatTheACPRouteCarries() async throws {
         let root = FileManager.default.temporaryDirectory
             .appending(path: "nhc-acp-runtime-\(UUID().uuidString)", directoryHint: .isDirectory)
@@ -38,7 +34,6 @@ final class ACPAdapterTests: XCTestCase {
         ).probeRuntime()
         XCTAssertEqual(routed.capabilities, runtime.capabilities)
 
-        // Once the agent answers, its own advertisement is what the probe reports.
         let advertising = ACPAdapter(
             kind: .hermes,
             executableURL: executable,
@@ -57,8 +52,30 @@ final class ACPAdapterTests: XCTestCase {
         await advertising.close(handle)
     }
 
-    /// A copy `agy` wrote stays while its process runs, goes once the process has ended, and is gone
-    /// before the next process starts; `mcp/yardlet/` stays.
+    func testMediaTheAgentRefusesEndsTheTurnWithItsReason() async throws {
+        let transport = FakeACPTransport(advertisesMediaPrompts: true)
+        let adapter = ACPAdapter(kind: .antigravityCLI, executableURL: URL(filePath: "/tmp/agy"),
+                                 transportFactory: { transport })
+        let handle = try await adapter.createSession(CreateHarnessSessionRequest(
+            localSessionID: UUID(), workspaceURL: URL(filePath: "/tmp/acp-workspace"), initialPrompt: nil))
+        let recorder = ACPPayloadRecorder()
+        let collector = Task {
+            for await event in await adapter.events(for: handle) { await recorder.append(event.payload) }
+        }
+        try await adapter.send("listen", to: handle)
+        try await waitUntil { await transport.pendingPromptCount == 1 }
+        let listening = await adapter.acceptsAudioInput(for: handle.localSessionID)
+        XCTAssertEqual(listening, true)
+        let reason = "Invalid prompt: prompt[1]: audio: media exceeds 20MB limit"
+        await transport.failPrompt(HarnessAdapterError.invalidProviderEvent(reason))
+        try await waitUntil { await recorder.payloads.last == .sessionStatusChanged(.failed) }
+        let payloads = await recorder.payloads
+        XCTAssertTrue(payloads.contains(.error(message: HarnessAdapterError.invalidProviderEvent(reason).localizedDescription,
+                                               recoverable: true)))
+        collector.cancel()
+        await adapter.close(handle)
+    }
+
     func testAnEndedProcessTakesItsSchemaCopiesBeforeTheNextOneStarts() async throws {
         let mcp = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: mcp) }
@@ -94,10 +111,6 @@ final class ACPAdapterTests: XCTestCase {
         XCTAssertTrue(exists(first))
     }
 
-    /// A failed `initialize` stops its process and leaves the adapter able to try again: the
-    /// registry keeps the adapter, so the next attempt starts a process of its own. A process that
-    /// ends on its own, killed mid-turn, ends every session it served, the turn with an error, and
-    /// the next session or prompt starts a new process at once.
     func testAFailedOrEndedProcessIsReplacedByTheNextSessionsOwn() async throws {
         let transport = FakeACPTransport(protocolVersion: 2)
         let next = FakeACPTransport()
@@ -174,7 +187,6 @@ final class ACPAdapterTests: XCTestCase {
             XCTAssertEqual(error, .invalidProviderEvent(L10n.string("ACP session is not attached")))
         }
 
-        // A new task starts a new process at once, and closing the ended sessions leaves it alone.
         let fresh = try await adapter.createSession(
             CreateHarnessSessionRequest(
                 localSessionID: UUID(),
@@ -187,7 +199,6 @@ final class ACPAdapterTests: XCTestCase {
         let thirdStops = await third.stopCount
         XCTAssertEqual(nextStops, 1)
         XCTAssertEqual(thirdStops, 0)
-        // The waiting task's next prompt loads its conversation on the new process.
         let resumed = try await adapter.resumeSession(
             providerSessionID: idle.providerSessionID,
             localSessionID: idle.localSessionID,
@@ -204,14 +215,6 @@ final class ACPAdapterTests: XCTestCase {
         XCTAssertEqual(thirdStopsAfterClose, 1)
     }
 
-    /// Every task of an agent shares its process, so a task that closes leaves the others on it. The
-    /// process hears that the task's session closed (`session/close`) when it advertised that, before
-    /// anything sent after, without anyone waiting for its answer (the fake never gives one); an agent
-    /// that did not advertise it hears nothing. The last task to close ends the process instead.
-    /// OpenCode gives a session's MCP servers, the Yardlet server with its task's token among them, to
-    /// every session in the folder for as long as its process runs (`ACPProtocol.sharesMCPServersInFolder`):
-    /// only tasks in other folders share the process, and another task in the closed task's folder opens on a
-    /// process of its own, while the closed task reopens on the one it left.
     func testClosingOneOfAProcesssSessionsClosesItThereWhenTheAgentAdvertisedClose() async throws {
         for advertisesClose in [true, false] {
             let transport = FakeACPTransport(advertisesClose: advertisesClose)
@@ -253,11 +256,6 @@ final class ACPAdapterTests: XCTestCase {
         }
     }
 
-    /// OpenCode's folder holds the MCP servers its sessions bring (`ACPProtocol.sharesMCPServersInFolder`),
-    /// so another task in the folder opens on a process of its own even while the first task's session
-    /// is still opening, and under any spelling of the folder: a link to it, or another case on a volume
-    /// that ignores case, since OpenCode registers a loaded session's servers under the spelling it saved
-    /// the session with. A task in another folder still shares the first process.
     func testAnotherOpenCodeTaskInAFolderOpensOnItsOwnProcessWhileOpeningAndUnderAnySpelling() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "acp-folder-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -301,10 +299,6 @@ final class ACPAdapterTests: XCTestCase {
         XCTAssertEqual(byCaseWritten, spellings.count > 1 ? ["initialize", "session/load"] : [])
     }
 
-    /// A task being opened on a process uses it before the agent has answered: when another task on
-    /// that process closes meanwhile, as a scheduled run's new task can meet a finished one being
-    /// archived, the process goes on and the new task opens on it. A process whose only task was
-    /// still opening was ended under it, and the run failed with the transport stopped.
     func testClosingTheLastOpenTaskLeavesAProcessATaskIsStillOpeningOn() async throws {
         let transport = FakeACPTransport()
         let adapter = ACPAdapter(kind: .openCode, executableURL: URL(filePath: "/tmp/fake-opencode"),
@@ -330,8 +324,6 @@ final class ACPAdapterTests: XCTestCase {
         XCTAssertEqual(stops, 1)
     }
 
-    /// Signed out, `kiro-cli acp` answers `initialize` with no session loading and refuses the rest, so
-    /// a resume asks for the sign-in. Nothing of that process is kept: the next resume starts a new one.
     func testAKiroProcessStartedSignedOutAsksToSignInAndTheNextOneLoads() async throws {
         let signedOut = FakeACPTransport(canLoadSession: false)
         let signedIn = FakeACPTransport()
@@ -359,8 +351,6 @@ final class ACPAdapterTests: XCTestCase {
         await adapter.close(handle)
     }
 
-    /// The options `kiro-cli acp` 3.5.0 gives a session: its mode, Autopilot and, once signed in, the
-    /// model and `effortLevel` its ACP guide names, where the composer puts each.
     func testKiroSessionOptionsReachTheComposersControls() {
         func option(_ id: String, _ category: String?, _ values: [String]) -> JSONValue {
             var fields: [String: JSONValue] = [
@@ -378,6 +368,56 @@ final class ACPAdapterTests: XCTestCase {
         XCTAssertEqual(ConversationSessionStatusProjection.inlineSelectors(from: state).map(\.id),
                        ["model", "effortLevel", "mode", "autopilot"])
         XCTAssertEqual(RoutingModelReading.effort(in: state.selectors), "high")
+    }
+
+    func testSessionForkFollowsTheAgentsAdvertisementOnBothRoutes() async throws {
+        for routed in [false, true] {
+            for advertisesFork in [true, false] {
+                let transport = FakeACPTransport(exposesAntigravity: true, advertisesFork: advertisesFork)
+                let direct = ACPAdapter(kind: .antigravityCLI, executableURL: URL(filePath: "/tmp/fake-agy"),
+                                        transportFactory: transportSequence(transport))
+                let adapter: any HarnessAdapter = routed
+                    ? YHPProviderCompatibilityAdapter(adapter: direct, manifest: HarnessProtocolCompatibilityManifest.acp(.antigravityCLI))
+                    : direct
+                let branching = try XCTUnwrap(adapter as? any HarnessSessionBranching)
+                XCTAssertNil(branching.sessionBranchMethod, "Nothing is known before the agent answers")
+                let workspace = URL(filePath: "/tmp/acp-workspace")
+                let source = try await adapter.resumeSession(
+                    providerSessionID: "saved-session", localSessionID: UUID(), workspaceURL: workspace)
+                XCTAssertEqual(branching.sessionBranchMethod, advertisesFork ? .agentSession : nil)
+
+                let childID = UUID()
+                let configurable = try XCTUnwrap(adapter as? any HarnessSessionForkOnStartConfiguring)
+                try await configurable.setForkedProviderSessionID("saved-session", for: childID)
+                let request = CreateHarnessSessionRequest(localSessionID: childID, workspaceURL: workspace, initialPrompt: nil)
+                guard advertisesFork else {
+                    do {
+                        _ = try await adapter.createSession(request)
+                        XCTFail("A fork the agent does not advertise must not start")
+                    } catch {
+                        XCTAssertTrue(error.localizedDescription.contains(L10n.format(
+                            "%@ does not advertise ACP session forking", HarnessKind.antigravityCLI.displayName)), "\(error)")
+                    }
+                    let written = await transport.writtenMethods
+                    XCTAssertFalse(written.contains("session/fork"))
+                    await adapter.close(source)
+                    continue
+                }
+                let child = try await adapter.createSession(request)
+                XCTAssertEqual(child.providerSessionID, "acp-fork-1")
+                let fork = await transport.requestValues.last { $0["method"]?.stringValue == "session/fork" }
+                XCTAssertEqual(fork?["params"]?["sessionId"]?.stringValue, "saved-session")
+                XCTAssertEqual(fork?["params"]?["cwd"]?.stringValue, ACPProtocol.cwd(workspace))
+                XCTAssertNotNil(fork?["params"]?["mcpServers"]?.arrayValue)
+
+                await adapter.close(child)
+                _ = try await adapter.createSession(request)
+                let written = await transport.writtenMethods
+                XCTAssertEqual(written.filter { $0 == "session/fork" }.count, 1)
+                XCTAssertEqual(written.last, "session/new")
+                await adapter.close(source)
+            }
+        }
     }
 
     func testResumeFailsClosedWhenRuntimeDoesNotAdvertiseSessionLoading() async throws {
@@ -408,8 +448,6 @@ final class ACPAdapterTests: XCTestCase {
         XCTAssertEqual(stopCount, 1)
     }
 
-    /// A turn Yardlet's quit cut off continues with the Claude app's words as the next prompt, on the
-    /// session as it is (`RestartResumePolicy`): once, not while a prompt runs, and again after it ends.
     func testAContinuationAfterARestartIsAPromptOfTheClaudeAppsWordsWhileNoPromptRuns() async throws {
         let transport = FakeACPTransport()
         let adapter = ACPAdapter(kind: .openCode, executableURL: URL(filePath: "/tmp/fake-opencode"),
@@ -524,7 +562,6 @@ final class ACPAdapterTests: XCTestCase {
         XCTAssertTrue(sent.contains { message in
             message["result"]?["outcome"]?["optionId"]?.stringValue == "allow-once"
         })
-        // A request for a session no task holds is answered too, so the agent does not wait on it.
         await transport.emit(.object([
             "jsonrpc": .string("2.0"),
             "id": .string("permission-rpc-orphan"),
@@ -543,8 +580,6 @@ final class ACPAdapterTests: XCTestCase {
         let orphanAnswer = await transport.sentMessages.first { $0["id"]?.stringValue == "permission-rpc-orphan" }
         XCTAssertEqual(orphanAnswer?["result"]?["outcome"]?["outcome"]?.stringValue, "cancelled")
 
-        // A request whose title names an MCP tool (Antigravity's "Run <tool name>") reads as the tool's label,
-        // with the account a shared connector's call acts in; any other title stays as the agent wrote it.
         ConnectorToolLabels.shared.update([ConnectorRecord(
             name: "Gmail", slug: "gmail", serverURL: URL(string: "https://gmail.googleapis.com/gmail/v1/")!,
             status: .connected, tools: [.object(["name": .string("send_message")])], presetID: "gmail", localService: .gmail, account: "person@example.test")])
@@ -579,6 +614,35 @@ final class ACPAdapterTests: XCTestCase {
         XCTAssertEqual(requestedTitles, ["Run command", "yardlet: list tasks",
                                          "Gmail · work@example.test: send message", "Run mcp_server"])
 
+        await transport.emit(.object([
+            "jsonrpc": .string("2.0"), "id": .string("permission-rpc-edit"),
+            "method": .string("session/request_permission"),
+            "params": .object([
+                "sessionId": .string(handle.providerSessionID),
+                "toolCall": .object([
+                    "toolCallId": .string("tool-edit"), "title": .string("Edit a.swift"), "kind": .string("edit"),
+                    "content": .array([
+                        .object(["type": .string("diff"), "path": .string("a.swift"),
+                                 "oldText": .string("one()"), "newText": .string("uno()")]),
+                        .object(["type": .string("diff"), "path": .string("a.swift"),
+                                 "oldText": .string("two()"), "newText": .string("dos()")])
+                    ])
+                ]),
+                "options": .array([
+                    .object(["optionId": .string("allow-once"), "name": .string("Allow once"), "kind": .string("allow_once")])
+                ])
+            ])
+        ]))
+        try await waitUntil { await requestTitles().count == 5 }
+        let editRequest = await recorder.payloads.compactMap {
+            if case let .permissionRequested(request) = $0, request.title == "Edit a.swift" { request } else { nil }
+        }.first
+        func text(_ value: String) -> PermissionPreviewText { PermissionPreviewText(text: value, omittedLineCount: 0) }
+        XCTAssertEqual(editRequest?.preview, .edits(path: "a.swift", edits: [
+            PermissionEditPreview(oldText: text("one()"), newText: text("uno()"), replacesAll: false),
+            PermissionEditPreview(oldText: text("two()"), newText: text("dos()"), replacesAll: false)
+        ], omittedEditCount: 0))
+
         await transport.completePrompt()
         try await waitUntil { await recorder.payloads.contains(.turnCompleted) }
         let payloads = await recorder.payloads
@@ -597,8 +661,6 @@ final class ACPAdapterTests: XCTestCase {
         let stopCount = await transport.stopCount
         XCTAssertEqual(stopCount, 1)
 
-        // Closing the last session ended its process, and the registry keeps the adapter: the next
-        // session starts a new process and reads that one's updates.
         let resumed = try await adapter.resumeSession(
             providerSessionID: "existing-session",
             localSessionID: UUID(),
@@ -695,7 +757,6 @@ final class ACPAdapterTests: XCTestCase {
         let afterConfig = try await adapter.providerCapabilities(for: handle)
         XCTAssertEqual(afterConfig.selectors.first(where: { $0.id == "mode" })?.currentValue, "code")
 
-        // A duplicate update that changes nothing does not emit a spurious notification.
         await transport.emit(updatedConfig)
         await transport.emit(acpUpdate(
             providerSessionID: handle.providerSessionID,
@@ -734,7 +795,6 @@ final class ACPAdapterTests: XCTestCase {
         }
         defer { collector.cancel() }
 
-        // Turn 1: one completed tool and one still-running tool, then finishPrompt.
         try await adapter.send("turn 1", to: handle)
         try await waitUntil { await transport.pendingPromptCount == 1 }
         await transport.emit(acpUpdate(
@@ -776,8 +836,6 @@ final class ACPAdapterTests: XCTestCase {
         await transport.completePrompt()
         try await waitUntil { await recorder.payloads.contains(.turnCompleted) }
 
-        // Late tool_call_update with omitted status after finishPrompt must keep the completed
-        // tool completed (never reopen it) and preserve its title and kind.
         await transport.emit(acpUpdate(
             providerSessionID: handle.providerSessionID,
             update: .object([
@@ -810,7 +868,6 @@ final class ACPAdapterTests: XCTestCase {
         XCTAssertEqual(patchedCompleted.title, "Run tests")
         XCTAssertEqual(patchedCompleted.kind, "execute")
 
-        // Turn 2: emit 135 completed tools so total terminal count exceeds the 128 cap, then failPrompt.
         try await adapter.send("turn 2", to: handle)
         try await waitUntil { await transport.pendingPromptCount == 1 }
         for index in 0..<135 {
@@ -834,8 +891,6 @@ final class ACPAdapterTests: XCTestCase {
         await transport.failPrompt(HarnessAdapterError.invalidProviderEvent("provider failure"))
         try await waitUntil { await recorder.payloads.contains(.sessionStatusChanged(.failed)) }
 
-        // Oldest terminal entry ("batch-0") was evicted beyond the 128 cap, while the newest
-        // terminal entry ("batch-134") and the non-terminal entry ("still-running") remain retained.
         try await adapter.send("turn 3", to: handle)
         try await waitUntil { await transport.pendingPromptCount == 1 }
         await transport.emit(acpUpdate(
@@ -901,12 +956,6 @@ final class ACPAdapterTests: XCTestCase {
         await adapter.close(handle)
     }
 
-    /// Antigravity over ACP keeps the option names its print mode saved, and its permission mode is the
-    /// one menu for approvals: the CLI's own session modes (Default, Accept edits, Auto), set in the
-    /// session as they are chosen, and Plan, where Yardlet answers no. Bypass permissions runs the
-    /// session on `agy acp --dangerously-skip-permissions`, which approves for itself even in the turns
-    /// the agent starts between prompts: the conversation is loaded there with the task's model and
-    /// effort, between prompts, and the process it leaves ends once no task uses it.
     func testAntigravityKeepsItsOptionNamesAndAnswersApprovalsByItsPermissionMode() async throws {
         let transport = FakeACPTransport(exposesAntigravity: true)
         let bypassing = FakeACPTransport(exposesAntigravity: true)
@@ -917,7 +966,6 @@ final class ACPAdapterTests: XCTestCase {
                                  transportFactory: transportSequence(transport, bypassing, restarted, savedInBypass,
                                                                      savedAccepting))
         let localID = UUID()
-        // A print-mode task that never ran a turn kept its local ID; it starts a conversation.
         let handle = try await adapter.resumeSession(providerSessionID: localID.uuidString.lowercased(),
                                                      localSessionID: localID, workspaceURL: URL(filePath: "/tmp/project"))
         XCTAssertEqual(handle.providerSessionID, "acp-session-1")
@@ -927,20 +975,16 @@ final class ACPAdapterTests: XCTestCase {
         let initial = try await adapter.providerCapabilities(for: handle)
         XCTAssertEqual(initial.selectors.map(\.id), ["model", StructuredHeadlessOptionID.reasoningEffort,
                                                      AntigravityPermissionMode.optionID])
-        // The CLI's own `plan` is a way of working, not of approving, and is not offered.
         XCTAssertEqual(initial.selectors.last?.choices.map(\.value),
                        ["default", "accept-edits", "auto", AntigravityPermissionMode.bypass])
         let models = await adapter.advertisedModels(for: localID)
         XCTAssertEqual(models?.map(\.value), ["gemini-3.8-flash"])
         XCTAssertEqual(models?.first?.effortLevels, ["low", "medium", "high"])
 
-        // A variant saved in print mode is its model with that effort.
         let chosen = try await adapter.setProviderOption(id: "model", value: "gemini-3.8-flash-low", in: handle)
         let sentOptions = await transport.requestValues.filter { $0["method"]?.stringValue == "session/set_config_option" }
         XCTAssertEqual(sentOptions.compactMap { $0["params"]?["configId"]?.stringValue }, ["model", "thought_level"])
         XCTAssertEqual(chosen.selectors.first { $0.id == StructuredHeadlessOptionID.reasoningEffort }?.currentValue, "low")
-        // Print mode's own choices, a default and the CLI's own session mode, kept by a task that chose it
-        // before the permission menu was the only one, change nothing; a model it does not offer is said.
         for (id, value) in [(StructuredHeadlessOptionID.reasoningEffort, "default"), (StructuredHeadlessOptionID.agent, "x"),
                             ("mode", "plan")] {
             _ = try await adapter.setProviderOption(id: id, value: value, in: handle)
@@ -977,15 +1021,12 @@ final class ACPAdapterTests: XCTestCase {
             }
         }
 
-        // Accept edits is the session's own mode, set at once on the process it is on.
         let accepting = try await adapter.setProviderOption(id: AntigravityPermissionMode.optionID,
                                                             value: AntigravityPermissionMode.acceptEdits, in: handle)
         XCTAssertEqual(accepting.selectors.last?.currentValue, AntigravityPermissionMode.acceptEdits)
         let acceptSent = await configSent(transport)
         XCTAssertEqual(acceptSent.last, "mode=accept-edits")
 
-        // Bypass permissions moves the idle session to a process that approves for itself, on the
-        // default mode.
         let bypass = try await adapter.setProviderOption(id: AntigravityPermissionMode.optionID,
                                                          value: AntigravityPermissionMode.bypass, in: handle)
         XCTAssertEqual(bypass.selectors.first { $0.id == StructuredHeadlessOptionID.reasoningEffort }?.currentValue, "low")
@@ -1002,7 +1043,6 @@ final class ACPAdapterTests: XCTestCase {
         let bypassAnswer = await answer("bypass-1", on: bypassing)
         XCTAssertEqual(bypassAnswer, "allow-once")
 
-        // A mode chosen while a prompt runs moves the session once the prompt ends, before its turn does.
         try await adapter.send("Go on", to: handle)
         try await waitUntil { await bypassing.pendingPromptCount == 1 }
         _ = try await adapter.setProviderOption(id: AntigravityPermissionMode.optionID, value: AntigravityPermissionMode.plan, in: handle)
@@ -1021,7 +1061,6 @@ final class ACPAdapterTests: XCTestCase {
         let planAnswer = await answer("plan-1", on: restarted)
         XCTAssertEqual(planAnswer, "reject-once")
 
-        // Plan and Default share a process.
         _ = try await adapter.setProviderOption(id: AntigravityPermissionMode.optionID, value: AntigravityPermissionMode.standard, in: handle)
         let afterDefault = await restarted.requestMethods
         XCTAssertEqual(afterDefault, planMethods)
@@ -1033,8 +1072,6 @@ final class ACPAdapterTests: XCTestCase {
         XCTAssertEqual(payloads.filter { if case .permissionRequested = $0 { return true }; return false }.count, 1)
         let askAnswer = await answer("ask-1", on: restarted)
         XCTAssertNil(askAnswer)
-        // A call Yardlet weighs itself is answered at once, so the call has one card, Yardlet's; one it does not weigh
-        // shows Antigravity's card, with no allow for good for a browser tool that acts in a page.
         func askTool(_ rpcID: String, _ title: String, _ input: JSONValue) async {
             await restarted.emit(.object([
                 "jsonrpc": .string("2.0"), "id": .string(rpcID), "method": .string("session/request_permission"),
@@ -1054,6 +1091,9 @@ final class ACPAdapterTests: XCTestCase {
         try await waitUntil { await answer("archive-1", on: restarted) != nil }
         let archiveAnswer = await answer("archive-1", on: restarted)
         XCTAssertEqual(archiveAnswer, "allow-once")
+        await askTool("simulator-1", "Run mcp_yardlet_f31bd028_call_simulator_tool",
+                      .object(["tool": .string("simulator_tap"), "arguments": .object(["ref": .string("@e3")])]))
+        try await waitUntil { await answer("simulator-1", on: restarted) == "allow-once" }
         await askTool("evaluate-1", "Run mcp_yardlet_f31bd028_browser_evaluate", .object(["function": .string("() => 1")]))
         func cards() async -> [PermissionRequest] {
             await recorder.payloads.compactMap { if case let .permissionRequested(request) = $0 { request } else { nil } }
@@ -1061,15 +1101,12 @@ final class ACPAdapterTests: XCTestCase {
         try await waitUntil { await cards().count == 2 }
         let evaluateCard = await cards().last
         XCTAssertEqual(evaluateCard?.actions.map(\.kind), ["allow_once", "reject_once"])
-        // An input with more than the tool takes keeps the card, still with no allow for good: the title says which
-        // tool it is. So does a tool of a connector whose tools Yardlet has not read yet.
         await askTool("evaluate-2", "Run mcp_yardlet_f31bd028_browser_evaluate",
                       .object(["function": .string("() => 1"), "reason": .string("read")]))
         await askTool("post-1", "Run mcp_yardlet_f31bd028_examplechat_post_message", .object(["text": .string("hi")]))
         try await waitUntil { await cards().count == 4 }
         let laterCards = await cards().suffix(2).map { $0.actions.map(\.kind) }
         XCTAssertEqual(laterCards, [["allow_once", "reject_once"], ["allow_once", "reject_once"]])
-        // Auto is set in the session on the same process; what the CLI still asks is shown as before.
         let auto = try await adapter.setProviderOption(id: AntigravityPermissionMode.optionID,
                                                        value: AntigravityPermissionMode.auto, in: handle)
         XCTAssertEqual(auto.selectors.last?.currentValue, AntigravityPermissionMode.auto)
@@ -1078,7 +1115,6 @@ final class ACPAdapterTests: XCTestCase {
         collector.cancel()
         await adapter.close(handle)
 
-        // A task saved in Bypass permissions starts there.
         let saved = UUID()
         await adapter.setLaunchOptions([AntigravityPermissionMode.optionID: AntigravityPermissionMode.bypass], for: saved)
         let savedHandle = try await adapter.resumeSession(providerSessionID: "saved-conversation", localSessionID: saved,
@@ -1087,8 +1123,6 @@ final class ACPAdapterTests: XCTestCase {
         XCTAssertEqual(savedArguments, ["acp", "--dangerously-skip-permissions"])
         await adapter.close(savedHandle)
 
-        // A task that kept Accept edits sets it in the session as it attaches, and only while the
-        // session is on another mode.
         let keptAccepting = UUID()
         await adapter.setLaunchOptions([AntigravityPermissionMode.optionID: AntigravityPermissionMode.acceptEdits],
                                        for: keptAccepting)
@@ -1253,8 +1287,6 @@ final class ACPAdapterTests: XCTestCase {
         collector.cancel()
     }
 
-    /// ACP's `usage_update` (OpenCode, Kimi Code, Hermes) fills the composer's context
-    /// ring: `used` of `size`, and the session's cost in USD.
     func testUsageUpdateReportsTheContextWindow() async throws {
         let transport = FakeACPTransport()
         let adapter = ACPAdapter(kind: .openCode, executableURL: URL(filePath: "/tmp/fake-opencode"),
@@ -1293,8 +1325,6 @@ final class ACPAdapterTests: XCTestCase {
         collector.cancel()
     }
 
-    /// `session/load` replays the conversation, and what of it reaches the adapter after the load's
-    /// answer is history the task already shows: no turn of the task until it sends the next prompt.
     func testReplayedHistoryAfterALoadIsNotATurn() async throws {
         let transport = FakeACPTransport()
         let adapter = ACPAdapter(kind: .kimiCode, executableURL: URL(filePath: "/tmp/fake-kimi"),
@@ -1316,7 +1346,6 @@ final class ACPAdapterTests: XCTestCase {
         await transport.emit(answer("Earlier answer"))
         await transport.emit(update(["sessionUpdate": .string("tool_call"), "toolCallId": .string("earlier-tool"),
                                      "title": .string("Earlier tool"), "status": .string("completed")]))
-        // The session's state still arrives: frames are taken in order, so the replay came before it.
         await transport.emit(update(["sessionUpdate": .string("usage_update"), "used": .integer(1), "size": .integer(10)]))
         try await waitUntil { await recorder.payloads.contains { if case .usageUpdated = $0 { true } else { false } } }
 
@@ -1515,17 +1544,11 @@ final class ACPAdapterTests: XCTestCase {
         ])
     }
 
-    /// Gives the adapter `transports` in order, one for each process it starts, then fresh ones.
     private func transportSequence(_ transports: FakeACPTransport...) -> @Sendable () -> any ACPTransport {
         let queue = OSAllocatedUnfairLock(initialState: transports)
         return { queue.withLock { $0.isEmpty ? FakeACPTransport() : $0.removeFirst() } }
     }
 
-    /// `agy acp` streams a conversation only while a prompt runs. When a subagent finished after the
-    /// prompt's answer, the CLI woke the agent with a system message and it answered with no client
-    /// hearing of it, and sent that answer ahead of the next prompt's own steps. Those are the real
-    /// session's records and order, with other words. On the route the app ships, the agent's turn
-    /// runs, answers and ends from the log with nothing sent, and the repeat shows nothing twice.
     func testAntigravityTurnTheAgentStartsBetweenPromptsIsShownFromItsLogAndNotAgainOnTheNextPrompt() async throws {
         let log = try AntigravityLogFixture()
         defer { log.remove() }
@@ -1549,7 +1572,6 @@ final class ACPAdapterTests: XCTestCase {
         await transport.completePrompt()
         try await waitUntil { await ready() == 2 }
 
-        // Nothing is the agent's own until it wakes, and a late line of the turn that ended is not.
         try log.append(.tool(161))
         try await Task.sleep(for: .milliseconds(100))
         let beforeWake = await recorder.payloads
@@ -1576,8 +1598,6 @@ final class ACPAdapterTests: XCTestCase {
         XCTAssertFalse(payloads.contains(.assistantDelta("The image is ready.")))
         XCTAssertEqual(payloads.filter { $0 == .assistantMessageCompleted("The image is ready.") }.count, 1)
 
-        // The CLI's own notice of its plan limit ends the turn on a limit card after what the turn said;
-        // a retry the CLI makes on its own stays its words (`AntigravityPlanLimit`).
         let before = await recorder.payloads.count
         try await adapter.send("Go on", to: handle)
         try await waitUntil { await transport.pendingPromptCount == 1 }
@@ -1602,8 +1622,6 @@ final class ACPAdapterTests: XCTestCase {
                                    .assistantDelta(retry), .assistantMessageCompleted("Half of it is done." + retry),
                                    .usageLimitReached(limit), .turnCompleted, .sessionStatusChanged(.ready)])
 
-        // Its other notices wait for what follows. One the agent goes on after shows as it came, where it
-        // came; the model's own warning sign is its answer. A turn that ends on one failed with its words.
         let invalid = "\n⚠ Model produced invalid output.\n"
         let warning = "\n⚠️ Back up first.\n"
         let goesOn = await recorder.payloads.count
@@ -1635,9 +1653,6 @@ final class ACPAdapterTests: XCTestCase {
         await adapter.close(handle)
     }
 
-    /// A prompt that arrives while the agent's own turn runs takes the conversation over: no ready in
-    /// between, its stream repeats what the log showed, tool calls under IDs the log does not have,
-    /// and goes on with what the log had not shown, which the log does not show as well.
     func testAPromptDuringAnAgentsOwnTurnTakesOverFromTheLog() async throws {
         let log = try AntigravityLogFixture()
         defer { log.remove() }
@@ -1678,10 +1693,6 @@ final class ACPAdapterTests: XCTestCase {
         await adapter.close(handle)
     }
 
-    /// Stopping the agent's own turn cancels it as any turn, with no prompt to answer for it, and a
-    /// turn that adds nothing to the log for too long leaves the task ready, not stuck behind a step
-    /// no client can answer between prompts. One stopped on a tool call with no result ends, with a
-    /// row saying a step may wait for approval and no failure, unless its process approves for itself.
     func testAnAgentsOwnTurnEndsWhenStoppedOrWhenItsLogGoesQuiet() async throws {
         let log = try AntigravityLogFixture()
         defer { log.remove() }
@@ -1717,8 +1728,6 @@ final class ACPAdapterTests: XCTestCase {
             .turnCompleted, .sessionStatusChanged(.ready)
         ])
         XCTAssertEqual(follower.read(at: start + .seconds(120)), [])
-        // The step ran after all: the turn goes on, and a quiet one whose calls all have results only
-        // leaves the task ready.
         try log.append(.tool(22), .response(23, tools: ["read_file"]), .tool(24))
         XCTAssertEqual(follower.read(at: start + .seconds(130)).first, .sessionStatusChanged(.running))
         XCTAssertEqual(follower.read(at: start + .seconds(190)), [.sessionStatusChanged(.ready)])
@@ -1730,10 +1739,76 @@ final class ACPAdapterTests: XCTestCase {
         XCTAssertEqual(approving.read(at: start + .seconds(60)), [.sessionStatusChanged(.ready)])
     }
 
-    /// Newer `agy acp` streams autonomous turns live over `session/update` between prompts. The log
-    /// follower then only detects when that turn rests instead of emitting a second copy, and the live
-    /// assistant stream is completed before `.turnCompleted` (and cleared on the next prompt if a
-    /// prompt arrives mid-stream) so the previous answer never leaks into the next turn.
+    func testAntigravityCompactionIsShownOnceFromItsLogDuringAndBetweenPromptsAndWhenReadBack() async throws {
+        let log = try AntigravityLogFixture()
+        defer { log.remove() }
+        let transport = FakeACPTransport(exposesAntigravity: true)
+        let adapter = log.adapter(transport: transport)
+        let handle = try await adapter.createSession(log.sessionRequest)
+        let recorder = ACPPayloadRecorder()
+        let collector = Task { for await event in await adapter.events(for: handle) { await recorder.append(event.payload) } }
+        defer { collector.cancel() }
+        let compacted = HarnessEventPayload.contextCompaction(HarnessContextCompaction(phase: .completed, tokensBefore: 12559))
+        func compactions() async -> Int { await recorder.payloads.filter { $0 == compacted }.count }
+
+        try await adapter.send("/compact", to: handle)
+        try await waitUntil { await transport.pendingPromptCount == 1 }
+        try log.append(.checkpoint(3))
+        try await waitUntil { await compactions() == 1 }
+        await transport.completePrompt()
+        try await waitUntil { await recorder.payloads.last == .sessionStatusChanged(.ready) }
+
+        try await adapter.send("Go on", to: handle)
+        try await waitUntil { await transport.pendingPromptCount == 1 }
+        try log.append(.checkpoint(5))
+        await transport.completePrompt()
+        try await waitUntil { await recorder.payloads.last == .sessionStatusChanged(.ready) }
+        let ended = await recorder.payloads
+        XCTAssertEqual(ended.filter { $0 == compacted }.count, 2)
+        XCTAssertLessThan(try XCTUnwrap(ended.lastIndex(of: compacted)), try XCTUnwrap(ended.lastIndex(of: .turnCompleted)))
+
+        try log.append(.systemMessage(10), .checkpoint(11), .response(12, answer: "Still here."))
+        try await waitUntil {
+            let count = await compactions()
+            let last = await recorder.payloads.last
+            return count == 3 && last == .sessionStatusChanged(.ready)
+        }
+        let between = Array(await recorder.payloads.dropFirst(ended.count))
+        XCTAssertEqual(between, [.sessionStatusChanged(.running), compacted, .assistantMessageCompleted("Still here."),
+                                 .turnCompleted, .sessionStatusChanged(.ready)])
+        try await Task.sleep(for: .milliseconds(50))
+        let settled = await compactions()
+        XCTAssertEqual(settled, 3)
+
+        let read = try log.store.readTranscript(conversationID: log.conversationID)
+        let markers = read.entries.filter { if case .compaction = $0.content { true } else { false } }
+        XCTAssertEqual(markers.map(\.content), Array(repeating: .compaction(HarnessContextCompaction(
+            phase: .completed, tokensBefore: 12559)), count: 3))
+        await adapter.close(handle)
+
+        var follower = AntigravityAgentTurnFollower(store: log.store, conversationID: log.conversationID)
+        try log.append(.systemMessage(20), .response(21, answer: "Done."))
+        XCTAssertEqual(follower.read(), [.sessionStatusChanged(.running), .assistantMessageCompleted("Done."),
+                                         .turnCompleted, .sessionStatusChanged(.ready)])
+        try log.append(.checkpoint(22))
+        XCTAssertEqual(follower.read(), [compacted])
+        try log.append(.checkpoint(23, status: "RUNNING"), .checkpoint(24, status: "ERROR"),
+                       .checkpoint(25, input: -5, cached: .max))
+        XCTAssertEqual(follower.read(), [
+            .contextCompaction(HarnessContextCompaction(phase: .failed, tokensBefore: 12559)),
+            .contextCompaction(HarnessContextCompaction(phase: .completed, tokensBefore: UInt64(Int64.max)))])
+        XCTAssertEqual(follower.noteLiveStream(), [.sessionStatusChanged(.running)])
+        try log.append(.systemMessage(30))
+        XCTAssertEqual(follower.read(), [])
+        try log.append(.checkpoint(31))
+        XCTAssertEqual(follower.read(), [compacted])
+        _ = follower.stop()
+        try log.truncate()
+        XCTAssertEqual(follower.read(), [])
+        try log.append(.checkpoint(1))
+        XCTAssertEqual(follower.read(), [compacted])
+    }
+
     func testAntigravityLiveStreamedAutonomousTurnIsNotDuplicatedOrLeakedIntoNextPrompt() async throws {
         let log = try AntigravityLogFixture()
         defer { log.remove() }
@@ -1751,13 +1826,11 @@ final class ACPAdapterTests: XCTestCase {
         try await waitUntil { await recorder.payloads.contains(.turnCompleted) }
 
         let beforeAutonomous = await recorder.payloads.count
-        // Autonomous turn streams live over ACP before the log flush arrives.
         await transport.emit(log.update(["sessionUpdate": .string("agent_thought_chunk"),
                                          "content": .object(["type": .string("text"), "text": .string("Checking job.\n\n")])]))
         await transport.emit(log.answer("\n\nFinal report from background job."))
         try await waitUntil { await recorder.payloads.contains(.assistantDelta("\n\nFinal report from background job.")) }
 
-        // The log records the same autonomous turn and reaches rest.
         try log.append(.systemMessage(10),
                        .response(11, thinking: "Checking job.", answer: "Final report from background job."))
         try await waitUntil {
@@ -1773,7 +1846,6 @@ final class ACPAdapterTests: XCTestCase {
             .sessionStatusChanged(.ready)
         ])
 
-        // Next user prompt starts with a thought chunk: previous autonomous answer must NOT be re-emitted.
         let beforeNext = await recorder.payloads.count
         try await adapter.send("Next question", to: handle)
         try await waitUntil { await transport.pendingPromptCount == 1 }
@@ -1794,8 +1866,6 @@ final class ACPAdapterTests: XCTestCase {
             .sessionStatusChanged(.ready)
         ])
 
-        // Even if the user sends a prompt mid-stream before the autonomous turn rests, stale buffered
-        // assistant text is discarded on sendPrompt and never flushed into the new turn.
         await transport.emit(log.answer("\n\nUnfinished autonomous text."))
         try await waitUntil { await recorder.payloads.contains(.assistantDelta("\n\nUnfinished autonomous text.")) }
         let beforeMidStream = await recorder.payloads.count
@@ -1818,7 +1888,6 @@ final class ACPAdapterTests: XCTestCase {
             .sessionStatusChanged(.ready)
         ])
 
-        // Multi-chunk redelivery with leading and internal newlines stays matched across chunks.
         var redelivery = AntigravityRedelivery()
         redelivery.expect(answer: "Para 1\n\nPara 2")
         XCTAssertTrue(redelivery.absorbs(.object([
@@ -1846,12 +1915,12 @@ final class ACPAdapterTests: XCTestCase {
     }
 }
 
-/// A conversation's log in a folder of its own, written as `agy` writes it, line by line.
 private struct AntigravityLogFixture {
     enum Record {
         case response(Int, thinking: String? = nil, tools: [String] = [], answer: String? = nil)
         case tool(Int)
         case systemMessage(Int)
+        case checkpoint(Int, status: String = "DONE", input: Int64 = 3098, cached: Int64 = 9461)
 
         var json: JSONValue {
             switch self {
@@ -1868,6 +1937,14 @@ private struct AntigravityLogFixture {
             case let .systemMessage(step):
                 var record = Self.record(step, source: "SYSTEM", type: "SYSTEM_MESSAGE")
                 record["content"] = .string("<SYSTEM_MESSAGE>\n[Message] content=Done.\n</SYSTEM_MESSAGE>")
+                return .object(record)
+            case let .checkpoint(step, status, input, cached):
+                var record = Self.record(step, source: "SYSTEM", type: "CHECKPOINT")
+                record["status"] = .string(status)
+                record["input_tokens"] = .integer(input)
+                record["cache_read_tokens"] = .integer(cached)
+                record["output_tokens"] = .integer(766)
+                record["content"] = .string("# Resuming from a compaction")
                 return .object(record)
             }
         }
@@ -1920,6 +1997,8 @@ private struct AntigravityLogFixture {
                 "content": .object(["type": .string("text"), "text": .string(text)])])
     }
 
+    func truncate() throws { try Data().write(to: logURL) }
+
     func remove() { try? FileManager.default.removeItem(at: root) }
 }
 
@@ -1939,7 +2018,6 @@ actor FakeACPTransport: ACPTransport {
     private let stream: AsyncStream<ACPRawFrame>
     private let continuation: AsyncStream<ACPRawFrame>.Continuation
     private var promptContinuations: [CheckedContinuation<JSONValue, Error>] = []
-    /// `session/new` and `session/load` wait for `answerSessionOpens()` while this is set.
     var holdsSessionOpens = false
     private var openContinuations: [(CheckedContinuation<JSONValue, Error>, JSONValue)] = []
     private let protocolVersion: Int64
@@ -1947,14 +2025,13 @@ actor FakeACPTransport: ACPTransport {
     private let exposesGrokModels: Bool
     private let canLoadSession: Bool
     private let advertisesImagePrompts: Bool
-    /// Answers as `agy acp` 1.5.5 does: a model, thinking level and session mode in
-    /// `configOptions`, the model variants in `models.availableModels` and the modes in `modes`. A
-    /// session it loads starts on the default mode.
+    private let advertisesMediaPrompts: Bool
     private let exposesAntigravity: Bool
-    /// Advertises `sessionCapabilities.close`, as `agy acp` does.
     private let advertisesClose: Bool
-    /// Runs while the transport stops, as a process's end changes what the process table shows.
+    private let advertisesFork: Bool
+    private let refusesFork: Bool
     private let onStop: (@Sendable () -> Void)?
+    private var forkCount = 0
     private var antigravityModel = "gemini-3.8-flash"
     private var antigravityEffort = "high"
     private var antigravityMode = "default"
@@ -1963,7 +2040,6 @@ actor FakeACPTransport: ACPTransport {
     private(set) var requestValues: [JSONValue] = []
     private(set) var requestMethodsWithoutTimeout: [String] = []
     private(set) var sentMessages: [JSONValue] = []
-    /// The methods of the requests and messages sent, in the order they were written.
     private(set) var writtenMethods: [String] = []
     private(set) var stopCount = 0
     private var exited = false
@@ -1974,8 +2050,11 @@ actor FakeACPTransport: ACPTransport {
         exposesGrokModels: Bool = false,
         canLoadSession: Bool = true,
         advertisesImagePrompts: Bool = false,
+        advertisesMediaPrompts: Bool = false,
         exposesAntigravity: Bool = false,
         advertisesClose: Bool = false,
+        advertisesFork: Bool = false,
+        refusesFork: Bool = false,
         onStop: (@Sendable () -> Void)? = nil
     ) {
         let pair = AsyncStream<ACPRawFrame>.makeStream()
@@ -1986,15 +2065,17 @@ actor FakeACPTransport: ACPTransport {
         self.exposesGrokModels = exposesGrokModels
         self.canLoadSession = canLoadSession
         self.advertisesImagePrompts = advertisesImagePrompts
+        self.advertisesMediaPrompts = advertisesMediaPrompts
         self.exposesAntigravity = exposesAntigravity
         self.advertisesClose = advertisesClose || exposesAntigravity
+        self.advertisesFork = advertisesFork
+        self.refusesFork = refusesFork
         self.onStop = onStop
     }
 
     var pendingPromptCount: Int { promptContinuations.count }
 
     func start(_ configuration: ACPLaunchConfiguration) async throws {
-        // Single-use, as `ACPProcessTransport` is.
         guard stopCount == 0 else {
             throw HarnessAdapterError.processExited(code: -1, message: "ACP transport cannot restart after being stopped")
         }
@@ -2011,9 +2092,14 @@ actor FakeACPTransport: ACPTransport {
         case "initialize":
             var capabilities: [String: JSONValue] = [
                 "loadSession": .bool(canLoadSession),
-                "promptCapabilities": .object(["image": .bool(advertisesImagePrompts)])
+                "promptCapabilities": .object(["image": .bool(advertisesImagePrompts),
+                                               "audio": .bool(advertisesMediaPrompts),
+                                               "embeddedContext": .bool(advertisesMediaPrompts)])
             ]
-            if advertisesClose { capabilities["sessionCapabilities"] = .object(["close": .object([:])]) }
+            var sessionCapabilities: [String: JSONValue] = [:]
+            if advertisesClose { sessionCapabilities["close"] = .object([:]) }
+            if advertisesFork { sessionCapabilities["fork"] = .object([:]) }
+            if !sessionCapabilities.isEmpty { capabilities["sessionCapabilities"] = .object(sessionCapabilities) }
             return .object([
                 "protocolVersion": .integer(protocolVersion),
                 "agentCapabilities": .object(capabilities)
@@ -2042,6 +2128,14 @@ actor FakeACPTransport: ACPTransport {
             )])])
         case "session/load":
             return exposesAntigravity ? .object(antigravitySession()) : .object([:])
+        case "session/fork" where refusesFork:
+            throw HarnessAdapterError.invalidProviderEvent(
+                "Session not found: \(value["params"]?["sessionId"]?.stringValue ?? "")")
+        case "session/fork":
+            forkCount += 1
+            var result: [String: JSONValue] = ["sessionId": .string("acp-fork-\(forkCount)")]
+            if exposesAntigravity { result.merge(antigravitySession()) { _, new in new } }
+            return .object(result)
         case "session/prompt":
             return try await withCheckedThrowingContinuation { continuation in
                 promptContinuations.append(continuation)
@@ -2138,7 +2232,6 @@ actor FakeACPTransport: ACPTransport {
     func stop() async {
         stopCount += 1
         onStop?()
-        // As `ACPProcessTransport` does, the requests still waiting fail.
         let opens = openContinuations
         openContinuations.removeAll()
         for (open, _) in opens {
@@ -2151,7 +2244,6 @@ actor FakeACPTransport: ACPTransport {
 
     var pendingSessionOpenCount: Int { openContinuations.count }
 
-    /// Answers the held `session/new` and `session/load` requests.
     func answerSessionOpens() {
         holdsSessionOpens = false
         let opens = openContinuations
@@ -2162,8 +2254,6 @@ actor FakeACPTransport: ACPTransport {
         }
     }
 
-    /// Ends as `ACPProcessTransport` does when its process is killed: the requests waiting on it
-    /// fail, its messages end, and later requests find it not running.
     func exit() {
         exited = true
         let prompts = promptContinuations

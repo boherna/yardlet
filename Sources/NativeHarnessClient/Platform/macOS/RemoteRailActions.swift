@@ -2,9 +2,7 @@ import AppKit
 import Foundation
 import YardletRemote
 
-/// Desktop dialogs and opening actions for a host task; its facts remain portable.
 extension RemoteHostModel {
-    /// Uses the host's existing compact command and its availability (`compactOffer`), in both context surfaces.
     func railCompact(_ taskID: String) -> ComposerContextUsageDetails.Compact? {
         guard let offer = compactOffer(taskID) else { return nil }
         return ComposerContextUsageDetails.Compact(isAvailable: offer.isAvailable, unavailableReason: offer.unavailableReason,
@@ -21,12 +19,19 @@ extension RemoteHostModel {
         return alert.runModal() == .alertFirstButtonReturn
     }
 
-    func railActions(_ taskID: String, openChanges: @escaping () -> Void, draftFix: @escaping (String) -> Void) -> SessionRailActions {
+    func railActions(_ taskID: String, harness: HarnessKind, openChanges: @escaping () -> Void, draftFix: @escaping (String) -> Void) -> SessionRailActions {
         var actions = SessionRailActions()
         actions.prepareModels = { [weak self] hasChoices in
             await self?.readTaskSettings(taskID, prepare: !hasChoices, modelsOnly: true)
         }
+        if taskActions, isConnected, TaskAccountSwitch.supports(harness) {
+            actions.accountMenu = .remote(taskID: taskID, harness: harness, model: self)
+        }
         actions.openChanges = openChanges
+        actions.connectors = ComposerConnectorEnvironment(setOn: { [weak self] id, isOn in
+            Task { _ = await self?.actOnComposer(taskID, action: "connector", itemID: id.uuidString, value: isOn ? "on" : "off") }
+        })
+        actions.refreshConnectors = { [weak self] in _ = await self?.readComposerState(taskID) }
         actions.compact = railCompact(taskID)
         actions.openURL = { [weak self] url in
             guard let self, !url.isFileURL else { return }

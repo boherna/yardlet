@@ -27,18 +27,22 @@ The screen flow is in [ACCOUNT_SELECTION_UX.md](ACCOUNT_SELECTION_UX.md).
   setting is kept.
 - Resuming, forking and side chats of a task use the saved account environment together with the native session ID.
   Changing the default account for new tasks does not change the account of existing tasks.
-- Claude Code can switch, from **Choose account** in the task menu, only to an account that uses the same conversation
-  history folder. It is allowed only when the `projects` of the two account folders point, through links,
-  to the same real folder, so the session ID and history location stay the same and no file is moved or copied. Session
-  Switch account folders have this structure (`projects` and the like link to `~/.claude`, and only the sign-in is kept
+- In a Claude Code task, **Settings › Account** in the session rail lists the current account and the accounts it can
+  switch to, with their last reported limits. When there are no alternatives, **Manage accounts** opens Settings ›
+  Harness Accounts. **Choose account** in the task menu opens the account sheet. Both switch only to an account
+  whose `projects` folder resolves to the same conversation history folder. The session ID and history location stay
+  the same and no file is moved or copied. Session Switch account folders have this structure (`projects` and the like link to `~/.claude`, and only the sign-in is kept
   per account). If the CLI of the target account does not confirm the sign-in in `auth status`, the switch does not
   happen. After the switch it reconnects with the same session ID.
+- A saved native Codex task offers the same controls for other signed-in homes. See "Switching a Codex
+  thread" below. Only a person's explicit choice can transfer the thread. Automatic task moves and moving
+  all tasks before removing a login remain limited to Claude Code.
 - An account chosen while the task is in a turn or waiting for approval takes effect when that turn ends
   (`AppModel.chooseAccount`), since switching closes the task's CLI. Until then the task keeps working where it is, a
-  line above the composer says "Moving to <account> after this turn" with **Cancel**, and the send key queues what the
-  person sends (the key that sends the other way, ⌘Return by default, still delivers it at Claude's next step). Once the
-  turn has ended (finished, stopped or failed), the switch waits for what moving an account's tasks waits for
-  ("Removing an account" below), except that the messages and shell output Yardlet holds go after the switch instead,
+  line above the composer says "Moving to <account> after this turn" with **Cancel**, the rail menu offers **Cancel
+  account change**, and the send key queues what the person sends (the key that sends the other way, ⌘Return by
+  default, still delivers it at Claude's next step). Once the turn has ended (finished, stopped or failed), the switch
+  waits for what moving an account's tasks waits for ("Removing an account" below), except that the messages and shell output Yardlet holds go after the switch instead,
   on the new account. An account chosen for a task in no
   turn takes effect at once only when nothing of that holds the task; otherwise it waits the same way. While something
   keeps it waiting, the line names it (`AccountMoveBlocker`): "Moving to <account> when its background work ends", or
@@ -66,13 +70,13 @@ The screen flow is in [ACCOUNT_SELECTION_UX.md](ACCOUNT_SELECTION_UX.md).
 
 | Harness | Model supply path | Extra account environment | Remaining limits | Changing the account of an existing task |
 |---|---|---|---|---|
-| Codex | The default OpenAI service or a provider set in the CLI | CODEX_HOME | primary/secondary of the account the App Server publishes | Choose the environment in a new task |
+| Codex | The default OpenAI service or a provider set in the CLI | CODEX_HOME | primary/secondary of the account the App Server publishes | Copy the rollout and resume the same thread in the chosen home |
 | Claude Code | The default Anthropic service or a provider set in the CLI | CLAUDE_CONFIG_DIR | 5-hour, weekly and per-model weekly limits from the CLI `get_usage` control request | Choose among accounts that share the same history folder |
 | Pi | A separate model provider | PI_CODING_AGENT_DIR, provider choice | Not shown when the CLI does not publish it | Choose the environment in a new task |
 | OpenCode | A separate model provider | Per-account XDG data/config/state/cache | The existing CLI lookup boundary | Choose the environment in a new task |
 | Hermes Agent | A separate model provider | HERMES_HOME | No safe structured lookup | Choose the environment in a new task |
 | Kimi Code | Its own service or a provider set in the CLI | KIMI_CODE_HOME | Not shown; the CLI publishes none | Choose the environment in a new task |
-| Grok Build | Its own service | GROK_HOME | Not shown; the CLI publishes none | Choose the environment in a new task |
+| Grok Build | Its own service | GROK_HOME | Monthly credits and on-demand spending from `grok usage --json`, read only while Grok's background service already runs | Choose the environment in a new task |
 | Kiro CLI | Its own service | None | Not shown; `whoami` publishes none | Sign out and sign in with the CLI |
 | Other harnesses | The default or external provider settings that the CLI owns | Keep the existing connection | Only public lookups verified before | No extra paths are made up |
 
@@ -83,7 +87,10 @@ Gemini CLI, Gajae Code, Oh My Pi and Deep Agents Code are no longer built in (`H
 tasks still load under their identifiers, and Yardlet's own settings for them are dropped. Choosing a Google model
 provider in another harness such as Pi is separate from the removed Gemini CLI entry.
 
-For OpenCode, Yardlet opens the terminal for both the provider picker in `auth login` and the saved credential picker in `auth logout`. For Pi, it
+For OpenCode, Yardlet opens the terminal for both the provider picker in `auth login` and the saved credential picker in `auth logout`.
+In a separate account folder, `auth login`, `auth list` and `auth logout` get `--standalone` when the CLI's `auth --help`
+lists it (OpenCode 2.4): without it they reach the background service of the default folder, which listens on a fixed
+local port, and stop after about 15 seconds. The default folder keeps that service, and `opencode acp` takes no such flag. For Pi, it
 looks up the provider that the user specifies or that is set in Pi's own settings.json. Without a setting, it does not
 assume ChatGPT as the default provider. The default Pi connection and adding a new Pi account choose the provider
 first. Pi's authentication method choice screen is also recognized as waiting for input.
@@ -106,7 +113,7 @@ overwrites the original file. A new account folder is 0700.
 
 `account-snapshots.json` in the same folder holds the latest lookup results, so the account list shows
 them as soon as it opens. For each connection ID (`native:<harness>` for the default sign-in) it keeps only whether the
-account is signed in (`signedIn`/`signedOut`), the account name, organization and plan line that the CLI reported, the
+account is signed in or needs subscription payment (`signedIn`/`signedOut`/`paymentRequired`), the account name, organization and plan line that the CLI reported, the
 limit rows (name, used ratio, display text, reset time and kind of evidence) and the lookup time. It keeps no tokens,
 credentials, account folder paths, CLI output or per-task token usage. It uses atomic write and 0600, encoded and
 written off the main thread with Yardlet's other small state files (`StateFileWriter`); a Claude session's limit
@@ -166,6 +173,55 @@ under Runtime and connection details checks the accounts again with `restart`.
 Switching accounts rechecks the binding and task state, closes that handle and resumes with the same provider session
 ID. Other tasks' handles and drafts stay. A closed ACP transport is not reused.
 
+## Installing a harness CLI
+
+A harness that is not installed shows **Install…** on its row under Settings › Harnesses and in Runtime under its
+Runtime and connection details. The button is left out for a remote host's harnesses (that Mac installs its own), when
+account management is off, and for legacy harnesses such as Cursor Agent, which Yardlet does not recommend for new
+setups.
+
+**Install…** opens a sheet that shows the exact command before anything runs. When Homebrew is on this Mac and the vendor
+documents a Homebrew package, the sheet offers Homebrew first and the official installer next; without Homebrew it offers
+the official installer. **Installation guide** opens the harness's own page. Nothing runs until **Install**. The command
+then runs in the sign-in console's terminal (`AccountLoginController`, operation `.install`), shown open, so the person
+sees its output, answers its prompts (a password for a Homebrew cask, say) and can **Cancel** it, which ends the whole
+process tree.
+
+While the console runs, Settings keeps its section: the sidebar, search and section keys wait, as Done does, since
+leaving the section would end the installer. When the section changes after the console has ended, the console closes.
+
+When the command exits with 0, Yardlet looks for runtimes again (`RuntimeSelectionStore.findNewest()`) and counts the
+install only if it then finds the harness's executable. A runtime chosen earlier with Choose… whose file is gone goes back
+to automatic first, so the new install can be picked. It then checks the harness's default account with `restart`,
+the row and Runtime read Installed and Runtime ready, and the console offers the harness's sign-in action, which starts
+the usual sign-in in the same console (a harness that connects a model provider returns to its page to choose one). A
+non-zero exit, or an install whose executable is not found, reads "Installation could not be completed" with the
+terminal output and **Installation guide**.
+
+The commands are static constants in `CLIInstallCatalog`, taken from each vendor's install page; nothing the person types
+or a CLI prints is put into them. A Homebrew package runs `brew install` directly; an installer script runs as
+`/bin/bash -c "set -o pipefail; curl -fsSL <url> | <shell>"`, so a failed download fails the install. The npm packages
+some vendors also publish are not offered: each harness here has an official installer that needs only `curl`, and
+the update path already follows npm installs made elsewhere ("CLI automatic updates" in Settings).
+
+| Harness | Official installer | Homebrew |
+|---|---|---|
+| Codex | `curl -fsSL https://chatgpt.com/codex/install.sh \| sh` | `brew install --cask codex` |
+| Claude Code | `curl -fsSL https://claude.ai/install.sh \| bash` | `brew install --cask claude-code` |
+| Muse Code | `curl -fsSL https://dev.meta.ai/install.sh \| bash` | |
+| OpenCode | `curl -fsSL https://opencode.ai/v2/install \| bash` | `brew install anomalyco/tap/opencode-v2` |
+| Antigravity CLI | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` | |
+| Kimi Code | `curl -fsSL https://code.kimi.ai/kimi-code/install.sh \| bash` | |
+| Grok Build | `curl -fsSL https://x.ai/cli/unified/install.sh \| bash` | |
+| Hermes Agent | `curl -fsSL https://hermes-agent.nousresearch.com/install.sh \| bash` | |
+| Kiro CLI | `curl -fsSL https://cli.kiro.dev/install \| bash` | `brew install --cask kiro-cli` |
+| Pi | `curl -fsSL https://pi.dev/install.sh \| sh` | |
+
+Sources: the Codex README, Claude Code's setup page, Muse Code's docs on dev.meta.ai, the OpenCode README, Antigravity's
+CLI getting-started page, Kimi Code's getting-started guide, Grok Build's overview, the Hermes Agent README, Kiro's CLI
+docs and pi.dev. Homebrew formulas that exist for other harnesses but that their vendors do not document are left out.
+When a vendor changes its command, change the catalog and this table together.
+
 ## Which CLIs can keep a second account
 
 A harness takes an extra account environment (`HarnessConnectionCapabilities.supportsSeparateHome`) only when its CLI
@@ -193,6 +249,46 @@ history in its account's folder (`ProviderSessionTitlePaths.forAccount`). Import
 too: the import list's `session/list` and the replay's `session/load` run in that account's environment, and the task
 imported keeps that account ([NATIVE_SESSION_STORAGE.md](NATIVE_SESSION_STORAGE.md), "Importing conversations from
 other apps").
+
+## Duplicate sign-ins
+
+When a harness has saved connections, the host compares their effective registrations with the default login before
+requesting account usage. Within one harness the default slot has priority, followed by saved connections in
+registration order. A saved destination of an already confirmed task move takes precedence over other saved slots,
+including after relaunch. Saving a new name keeps the registration order. A second registration of the same principal stays visible in
+**Settings › Harness Accounts** as **Duplicate sign-in**. New tasks use the first slot. Automatic assignment, usage
+polling and model discovery skip the duplicate. The Personal agents reader checks the saved slot before obtaining
+its Codex credential, including when its notification watch renews it. Signing in to another account in the same folder or removing a
+registration causes Yardlet to compare the slots again. Removing the primary registration immediately promotes
+one remaining slot and reads it. Other copies remain excluded throughout the check. A group of slots sharing a login
+offers removal from the list, so signing out or deleting a shared folder cannot disturb the remaining registration. **Remove from List** keeps the folder, the sign-in, and all
+existing task bindings. The existing task-move flow still requires compatible conversation storage and confirmation.
+
+The comparison is host-local. The remote account row can carry the owning slot's Yardlet ID. Older peers can omit this field.
+Two slots of the same harness with matching display names stay separate until the host establishes a match. Existing tasks keep their provider session ID and storage
+scope, including when the user explicitly resumes a task under a duplicate binding. An independently running vendor
+CLI can still use the sign-in in its own folder.
+
+| Harness | Default and saved sign-in, history | What the host can compare before polling |
+|---|---|---|
+| Codex | The CLI owns file or OS credential storage under the effective `CODEX_HOME`. Rollouts and session state follow the home. | App Server `accountSession/list` with `refreshWorkspaceMetadata: false`. Only the active session's **user ID and selected workspace account ID together** identify a principal. An inactive membership, email or plan supplies no match. `account/read` and quota reads follow the comparison because they can renew a login. |
+| Claude Code | The CLI owns OAuth in the config-specific macOS Keychain item or the CLI's credential file. History follows `CLAUDE_CONFIG_DIR/projects`, which can be shared. | `auth status --json` must report a current `claude.ai` login, an email and an **organization ID**. Personal and team organizations stay separate even with identical display names. A configured API key and an old name in `.claude.json` supply no OAuth identity. Only the eligible slot runs the usage control request. |
+| Antigravity CLI | A single OS keyring login (`gemini` / `antigravity`) and CLI-owned history. | Every valid local binding runs against the same native slot. A legacy alias adds no quota reader. The CLI's account-check action and `usage` run on the default login. |
+| Cursor Agent | Native sign-in uses fixed Keychain items on macOS. `CURSOR_CONFIG_DIR` can move chats without isolating sign-in. | One native slot. `status --format json` can name an email (`userInfo.email` in 2026.11) but supplies no second supported workspace binding. |
+| Muse Code | Native sign-in uses the CLI's credential store and a config pointer on macOS. History follows its data directory. | One supported native slot. A saved alias never starts a second `usage --json` reader. |
+| Kiro CLI | The CLI owns its sign-in database and session files. See the `KIRO_HOME` limitation above. | One supported native slot. `whoami` names the login (`Logged in with …`, or `Authenticated with API key`) and publishes no quota. |
+| Pi | The selected provider's keys or OAuth record and sessions live under `PI_CODING_AGENT_DIR` (default `~/.pi/agent`). | The same effective directory **and provider selector** identify the same slot. `auth check --provider … --json --no-refresh` reports readiness. It supplies no comparable workspace principal across different directories. |
+| OpenCode | Provider credentials are stored in its XDG data area. Connections isolate the XDG config, data, state and cache directories, including session storage. | Compare the effective directory set. `auth list` enumerates providers and credential types: OpenCode 1.x ends with `N credentials` and `N environment variables`; 2.4 prints one row per integration ending in `stored` or `environment`, or `No authenticated integrations`. Only stored rows count as signed in and allow sign-out. It cannot establish that two separately configured directories use the same person and workspace. |
+| Hermes Agent | Provider credentials and history follow `HERMES_HOME` (default `~/.hermes`), with the provider fallback described above. | Compare the effective home. The account broker runs no provider refresh or usage probe. A pooled credential's provider name cannot identify its owner. |
+| Kimi Code | Config, named credentials and sessions follow `KIMI_CODE_HOME` (default `~/.kimi-code`). | Compare the effective home. `provider list` reports configured providers and models, without an account/workspace identity or quota. |
+| Grok Build | OAuth uses `GROK_HOME/auth.json` and sessions use the same home (default `~/.grok`). The default runtime can also receive an API key. | Compare the effective home. The broker checks file metadata or key presence; an `auth.json` holding only `{}`, which `grok logout` leaves behind, is signed out. While signed in and while its background service runs, Yardlet reads plan limits with `usage --json` (below). |
+
+For directory-based comparisons, Yardlet resolves symbolic links and keeps a default environment with separate
+credential or routing overrides out of the match. Different directories stay separate when the harness exposes no
+account-and-workspace identity. Yardlet never compares credential values to identify a user. If a Codex or Claude
+runtime cannot identify registrations safely, a saved slot that could overlap an unchecked login skips renewal-capable
+background reads. Claude can still report local sign-in status. A subsequent successful comparison restores the normal
+checks. The default login remains available.
 
 ## Signing in when a login is missing
 
@@ -222,6 +318,13 @@ schedule lists, the scratch folders' path, and the bundled CLI it can run.
   **Continue with** that account, which moves the task as the task menu does. Its details keep the CLI's words, the
   sidebar's help and the notification say the same as the card, and the account is read again. A key the CLI rejects
   ("Fix external API key") stays a plain error: a sign-in does not fix it.
+- **A Claude subscription needs payment.** When a turn reports that Claude Code cannot use the subscription or that a
+  payment is past due, Settings › Harness Accounts shows **Subscription payment required** beside the account's name
+  and organization. New tasks and automatic assignment skip that account, even if its usage reads 0%. Yardlet remembers
+  the refusal across launches and background sign-in checks. Refreshing the account list or signing in again lets a
+  confirmed login try again. A successful turn on that account also clears the refusal. The error card keeps the CLI's
+  billing link. When another signed-in account shares the conversation history, **Continue with another account**
+  switches the task and asks Claude to continue the same conversation.
 - **After a sign-in.** The first reading of a login as signed in after any other (`ProviderConnectionStore.onSignedIn`)
   makes it usable at once. A saved account replaces a default login that is signed out, or a Claude one that could not
   be confirmed, as the account new tasks start on; a choice the person made stands. A CLI that found no login keeps
@@ -270,11 +373,15 @@ Yardlet reads Antigravity CLI's sign-in with `AGY_CLI_CDE_AUTH_ACTION=check agy`
 opening a browser, prints `Already authenticated as <email>.` (or `Already authenticated.`) and exits 0; Yardlet takes
 only the address from that line. Any other answer (signed out, offline, no answer in time, an `agy` without the action)
 leaves the sign-in to whether the `gemini`/`antigravity` keychain item exists, which Yardlet checks without reading its
-value. While signed in, Yardlet then runs `agy --print /usage --output-format json` (`AntigravityUsage`). The CLI
-answers this command without a model turn and keeps no conversation for it (`num_turns` 0, an empty
-`conversation_id`); like any `agy` run it writes its own log. Both runs set `AGY_CLI_DISABLE_AUTO_UPDATE`, so a reading
-never starts `agy`'s own updater. The models share limits by group ("Gemini Models", "Claude and GPT models"), and
-each group lists buckets with the share left (`remaining_fraction`) and when it refills (`reset_time`). Each bucket is
+value. While signed in, Yardlet then reads `agy --version` and runs `agy usage --json` on 1.5.22 and later, or
+`agy --print /usage --output-format json` on an earlier or unread version (`AntigravityUsage`); both print the same
+answer. Choosing by version keeps a lookup to one run: a failed one (offline, signed out) is not tried again in the
+other form. The CLI answers either command without a model turn and keeps no conversation for it (`num_turns` 0, an
+empty `conversation_id`); like any `agy` run it writes its own log. Every run sets `AGY_CLI_DISABLE_AUTO_UPDATE`, so a
+reading never starts `agy`'s own updater. The models share limits by group ("Gemini Models", "Claude and GPT models"), and
+each group lists buckets with the share left (`remaining_fraction`) and when it refills (`reset_time`). A bucket marked
+`"disabled": true` is not in force and gets no row: once a group's weekly limit is spent, the CLI sends its 5-hour
+bucket that way with `remaining_fraction` 1 ("the 5-hour limit does not currently apply"). Each other bucket is
 one row, named by its group without the word "models" and by its window's length ("Gemini · 7 day limit", "Gemini · 5
 hour limit"), as Claude's and Codex's windows are named. The length comes
 from the bucket's `window` (`weekly`, `daily`, or a count and a unit such as `5h`) or, when that is not one, from the
@@ -285,6 +392,42 @@ several), and choosing an account counts a group's limits only for the models in
 `claude-opus-5-5` has room while only the Gemini group is spent, and the reverse. A model is in a group when its name
 holds the group's name or one of its families ("Claude", "GPT"). A task whose model is not known, or is in no group of the
 reading, could be in any, so every group's limits count for it.
+Where an account's limits are summed up on one line (the menu bar's Usage lines, Settings › Harness Accounts, a task's
+Usage card), each of these peer groups gives the one of its five-hour and weekly windows with the least left, named after
+the group ("Gemini Weekly 64% left · Claude and GPT Weekly 0% left"), so a spent group is never left out; every row is
+listed where all limits are (the account's limits popover, Settings › Usage). An account whose limits are not in groups
+keeps "5h 72% left · Weekly 41% left", and so does a Codex account whose general limit sits beside a limit for one model
+("GPT-5.3-Codex-Spark"): the general limit's windows sum it up, as in the Codex app.
+
+Grok Build prints the plan's usage with `grok usage --json` (`GrokUsage`), which answers from Grok's background service
+(the leader at `GROK_HOME/leader.sock`) and starts no model turn. Yardlet runs it only for a signed-in account and only
+while that socket exists, so a reading never starts the service; Grok Build's own window or an earlier task starts it.
+The answer comes only on what Grok calls its daemon route. On its shell route, which Grok 1.0.106 took here even with
+a leader running, the CLI prints that it cannot show the plan's usage and exits 1; signed out it says so and exits 1; a team that meters its own turns gets `Usage limits are managed by your team.` and exit 0. None of
+these, nor an answer that is not JSON, gives a row: the account keeps "not exposed" rather than 0. From the answer, the
+object holding `creditUsagePercent` gives a "Monthly limit" row, refilled one month after `billingPeriodStart`, and
+`onDemandUsed` over `onDemandCap` gives an "On-demand spending" row when the cap is above 0. Amounts are not shown,
+since the CLI does not name their unit. The shell-route answer is the only one seen so far; the field names come
+from the CLI's billing settings. Whether a Windows install offers that socket is not confirmed; without it, no rows.
+
+## Before sending at a plan limit
+
+Yardlet checks the latest account reading for the selected model before starting a turn or steering one.
+An exact quota with no room left stops delivery (`AccountRouting.Headroom.isUsedUp`). A window stops counting
+at its reset, including the instant of the reset. With several exhausted windows the last reset controls.
+If a reset is missing the composer says so and a new reading can clear the limit. Estimates and missing
+readings do not establish exhaustion. A provider can still reach a limit during a turn or between readings.
+
+The Codex App Server can include `credits` in `account/rateLimits/read`. A positive balance, `hasCredits` or
+`unlimited` changes the wording of the warning only. No balance is stored. The same check applies without
+credit information, including to accounts with extra usage enabled. Banked resets have a separate confirmation.
+
+Automatic assignment prefers eligible accounts with room. A schedule continuing a task can also move it
+off an exhausted account while its cache lives, subject to the same history and move constraints.
+When no eligible route remains, schedules, child tasks, subagents and automatic continuations report the
+limit and its reset. A blocked follow-up stays in the queue with a failure reason for retry. A remote
+send returns a refusal from the host. No automatic start, queue drain or remote command can authorize spending.
+See [Account selection UX](ACCOUNT_SELECTION_UX.md) for the local composer's single-send confirmation.
 
 ## Continuing after a usage limit
 
@@ -306,7 +449,9 @@ the task's own account, and only while the task still stands at that card.
 - A card read back from Claude's saved conversation takes its limit and reset from the CLI's words ("You've hit your
   session limit · resets 3:50am (Asia/Seoul)"): the saved records keep no limit report.
 
-A Codex limit card names no reset and the Codex app offers no continue on it, so it has neither.
+A Codex limit card names no reset time. On the latest card, **Continue with another account** switches
+the task and asks Codex to continue only after the same thread has resumed on the chosen account.
+There is no automatic continuation at reset for Codex.
 
 An Antigravity CLI turn its plan limit stopped ends on a limit card too, with the CLI's words and the reset they name
 (docs/NATIVE_SESSION_STORAGE.md, "Antigravity CLI conversations"). Yardlet never continues or moves an Antigravity task
@@ -389,7 +534,7 @@ turn ends, at the tasks on nearly spent accounts when the set of Claude Code acc
 and once at the moment the next of those tasks' caches expires or a nearly spent limit resets; there is no periodic
 scan.
 
-While the setting is on, a schedule's run that continues a task whose cache lives leaves it on its account (see
+While the setting is on, a schedule's run that continues a task whose cache lives stays on its account unless exhausted (see
 [NATIVE_SESSION_STORAGE.md](NATIVE_SESSION_STORAGE.md), "Schedules and nearly spent accounts"). On or off, a run moves
 its task first only when a move here would go at once (`AppModel.canMoveAutomatically` and `settlesForAccountMove`):
 a task with background work, hosted runs or a message on its way stays, and the run goes on its account; a task already
@@ -587,14 +732,18 @@ account's folder.
   scope. The confirmation is short: "The login and its folder stay. The N tasks on this account go on in that folder as
   before." N counts archived tasks too, since they keep the binding as well. This is the only removal for a Session
   Switch folder.
-- **Moving the tasks first:** when a Claude account with tasks has another saved folder signed in to the
-  same account, Remove from List opens a sheet (`Views/AccountRemovalSheet.swift`) instead of the confirmation, as account
-  tools offer to hand a removed account's work to another account. It chooses between moving the tasks to that folder
-  (the default, with a picker when there are several) and leaving them in this one (Remove from List as above). A folder
-  qualifies when its last reading is signed in with the same address and organization as the account's (the same key the
-  list groups accounts by; another organization has its own limits) and its `projects` resolve to the same folder
-  (`ProviderConnectionStore.taskMoveTargets`). **Move and Remove** (`AppModel.moveTasks(from:to:)`) first asks the
-  target folder's own CLI `auth status` and goes on only when it reports signed in to that address and organization.
+- **Moving the tasks first:** When another saved, signed-in Claude account shares the source's `projects` directory,
+  **Remove from List** offers to move all tasks there or leave them in the current folder. For a saved Codex account
+  the destinations are the signed-in default login (`TaskAccountSwitch.defaultCodex`, shown by its address) and other
+  saved, signed-in Codex accounts with a different home; each task's conversation is copied there
+  ([NATIVE_SESSION_STORAGE.md](NATIVE_SESSION_STORAGE.md), "Codex account switch"). Folders signed in to the
+  same address and organization appear first, followed by other eligible accounts in list order. A signed-out
+  account, one awaiting subscription payment, an account whose own tasks are moving, and a folder with separate
+  history are ineligible.
+  **Move and Remove** checks the destination's own CLI: Claude Code with `auth status`, whose address and organization
+  must match the selected destination, and Codex with a fresh account reading (`account/read`), which must be signed
+  in and current. A changed login stops the move. A continue armed for the source's quota reset follows
+  the task only between folders of the same account.
   Then each task changes as **Choose account** changes one: the binding alone changes, and the provider session ID,
   scope and history stay. Archived tasks move too and stay archived. A listed task that had a runtime gets it back under
   the target's login with the same session ID; one without starts there at its next turn. A task waits while the memory
@@ -610,9 +759,11 @@ account's folder.
   (`ProviderConnectionStore.startConnection`). Only when every task has moved does the account leave the list. A task
   that cannot move stays on the account, and the account then stays on the list with the reason on its row and takes
   new tasks again; choosing Remove from List again moves the rest. A confirmed move is kept in Yardlet's preferences
-  (`Yardlet.accountTaskMoves`, account → target) until it ends, so after a quit the next launch goes on with it
-  (`AppModel.continueAccountTaskMoves`) and asks the target's CLI again. Nothing in either folder is copied, moved or
-  deleted.
+  (`Yardlet.accountTaskMoves`, account → target, `native:codex` for the Codex default login) until it ends, so after
+  a quit the next launch goes on with it (`AppModel.continueAccountTaskMoves`) and asks the target's CLI again. A move
+  to the Codex default login stores a null binding on each task, points the schedules at `native:codex` and sets the
+  new-task account back to the default. For Claude Code nothing in either folder is copied, moved or deleted; for Codex
+  only each task's rollout is copied, and the source home keeps its copy.
 - **Sign Out and Delete…:** offered only for a Claude, Codex or Grok Build folder Yardlet made
   (`<connections>/<UUID>/<harness>`, `signOutAndDelete`), the CLIs that sign out from the command line without asking.
   Yardlet runs that CLI's `auth logout` (Codex and Grok Build: `logout`) in the folder's environment; only when it
@@ -655,31 +806,32 @@ keychain item presence, the row says "Unknown account". Yardlet never reads the 
   the chosen account folder's `projects` (`ClaudeConversationCatalog.recentConversations`), so
   conversations held in that folder through a terminal or another tool appear too. Each conversation's folder is the `cwd` its transcript records.
 
-### Codex: not given the same shape
+### Switching a Codex thread
 
-Codex 0.163.0 accepts a shared-link layout too: two temporary homes with `sessions` and the like linked, and App Servers
-started without a sign-in, both read the same thread with `thread/list` and `thread/read`, and the links stayed (source
-`openai/codex` `rust-v0.163.0`). New Codex accounts still keep their own folder.
+Yardlet checks the destination through its Codex App Server (`account/read`). A signed-out, unverified,
+duplicate or payment-blocked login cannot take the task. Once idle, the task releases its writer and
+detaches. Yardlet transfers only the saved rollout, changes the binding and asks the destination App Server
+to `thread/resume` by ID with the usual working directory, additional roots, permissions and paged history.
+If the server rejects the paging fields, the retry keeps the same workspace and permissions.
+The original thread ID and Yardlet task stay the same. The default login is a
+destination too. [Native session storage](NATIVE_SESSION_STORAGE.md) describes the files and return trip.
 
-- Codex resends stored encrypted reasoning (`reasoning.encrypted_content`) and compaction results unchanged in the next
-  request (`core/src/client.rs`), and OpenAI's servers reject that ciphertext from any organization other than the one
-  that made it with "Encrypted content organization_id did not match the target organization" (a case of switching from a
-  ChatGPT sign-in to an API key:
-  [community](https://community.openai.com/t/codex-app-cannot-resume-session-after-api-key-switch-encrypted-content-organization-id-mismatch/1374803),
-  [LiteLLM incident report](https://docs.litellm.ai/blog/responses-api-encrypted-content-incident)). Codex has no
-  recovery that resends without it (no such string in the 0.163 executable;
-  [#53713](https://github.com/openai/codex/issues/53713) is open). Continuing from ChatGPT account A to B is supported only
-  by user reports ([#50859](https://github.com/openai/codex/issues/50859)). A thread continued under another account
-  could become unusable.
-- Sharing would also need SQLite moved with `sqlite_home` (`CODEX_SQLITE_HOME`; with file links, corruption recovery moves
-  the link and that account alone diverges), `thread-writer-locks`, `rollout-migrations` and `.tmp` shared together with
-  `sessions`, and would break a file link to `session_index.jsonl` (rewritten by rename) and the macOS sandbox's writes
-  for memory consolidation if `memories` were linked.
-- Per account regardless: `auth.json`, `secrets/`, `app-server-daemon/` and `app-server-control/`, `models_cache.json`.
-- Confirming it needs two paid turns (one reasoning turn on account A, then the same thread on account B), which the
-  user has to approve. Session Switch's Codex support keeps one home and swaps authentication headers per request through
-  a proxy, so it carries the same risk, and its help says compatibility of thinking and server threads across accounts is
-  not guaranteed. Yardlet adds no proxy (see the first section).
+A shared task App Server runs with `thread_unload_delay_secs=0`. The default grace period can leave a
+writer alive for a minute after `thread/unsubscribe`. Yardlet checks the writer lock before copying,
+without stopping a server that still has other tasks.
+
+The two homes keep separate databases, writer locks, configuration and sign-ins. Yardlet uses no proxy,
+credential transfer, direct database updates, history injection or unstable path override. The rollout
+includes the conversation, tool results and any encrypted items. A switch makes this history available
+to the chosen account. Switching back replaces its earlier copy with the active account's version.
+The copies are independent between switches. Continuing the inactive copy outside Yardlet can create
+changes that the next switch back will overwrite.
+
+With Codex 0.177.1 a reasoning turn and a follow-up under another ChatGPT login succeeded with the original
+encrypted reasoning intact. This checks one pair of accounts. OpenAI has rejected encrypted content across
+organizations with `invalid_encrypted_content` ([Codex issue 13724](https://github.com/openai/codex/issues/13724)).
+A successful local resume cannot guarantee acceptance of the next model request. Yardlet leaves the
+encrypted content intact and shows provider errors.
 
 ### Verification
 
@@ -712,7 +864,12 @@ on it go to the target), `ClaudeAccountFolderTests.testAMoveAQuitCutOffGoesOnAtT
 mid-wait is kept, the relaunched store keeps the account out of new tasks, the move finishes and leaves no preference
 behind) and
 `AccountListRenderingTests.testRemovingAnAccountOffersToMoveItsTasks` (the sheet and the waiting row, light and dark,
-`.build/account-list-qa/move-sheet-*` and `move-waiting-*`). With the Claude Code 2.1.308 CLI and two empty account
+`.build/account-list-qa/move-sheet-*` and `move-waiting-*`). For Codex, `CodexAccountSwitchTests.testRemovingASavedLoginMovesEveryTaskToTheDefaultLoginWithItsConversation`
+(idle, working, provider-archived and threadless tasks move to the default login with their rollouts, the schedule
+names `native:codex`), `testAFailedCopyKeepsTheAccountAndAnotherSavedLoginTakesTheTasksOnceItCan` (a signed-out
+destination is not offered, a missing rollout keeps that task and the account, the retry finishes on another saved
+login), `testAMoveToTheDefaultLoginCutOffByAQuitGoesOnAtTheNextLaunch` and
+`testCodexRemovalSheetNamesTheDefaultLoginAndCopiesConversations` (`.build/codex-account-qa/removal-*`). With the Claude Code 2.1.308 CLI and two empty account
 folders linking `projects` to one folder, starting the CLI as Yardlet resumes a task (`--resume=<id>`, stream JSON, only
 the `initialize` request) found the saved conversation through either folder and answered; an unknown ID ended with "No
 conversation found". No sign-in or model turn was involved.

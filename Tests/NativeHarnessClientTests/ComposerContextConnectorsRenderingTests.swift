@@ -4,8 +4,6 @@ import XCTest
 @testable import NativeHarnessClient
 @testable import YardletAgentTools
 
-/// Renders the composer's context window and connector list offscreen into
-/// `.build/composer-context-qa`, light and dark.
 @MainActor
 final class ComposerContextConnectorsRenderingTests: XCTestCase {
     private typealias Fixtures = ComposerContextAndConnectorsTests
@@ -79,19 +77,18 @@ final class ComposerContextConnectorsRenderingTests: XCTestCase {
                         height: 420, expected: ["64k / 256k (25%)", L10n.string("Last turn"), L10n.string("Cumulative")])
     }
 
-    /// The limit is a menu, so Default fits with the limit it names in the rail's card too. The menu is
-    /// not opened; its items are the projection's (`ComposerContextAndConnectorsTests`).
     func testTheContextLimitNamesTheLimitItsDefaultStandsFor() throws {
         let directory = try WindowlessRender.directory("composer-context-qa")
         let usage = try XCTUnwrap(ClaudeProtocol.contextUsage(from: Fixtures.claudeContextUsage))
         let summary = try XCTUnwrap(ComposerContextSummary.make(usage: usage, reportsContextWindow: true))
         let cases: [(name: String, width: CGFloat, isInline: Bool, setting: UInt64?)] = [
-            ("context-limit", 340, false, 600_000), ("context-limit-rail", 232, true, 600_000),
+            ("context-limit", 340, false, 600_000), ("context-limit-rail", 232, true, 1_000_000),
             ("context-limit-rail-claude", 232, true, nil)
         ]
         for (name, width, isInline, setting) in cases {
             let slot = ComposerContextLimitSlot.claude(saved: nil, defaultLimit: setting, appliesLater: false)
-            let defaultName = setting == nil ? L10n.string("Default (Claude Code)") : L10n.format("Default (%@)", "600k")
+            let defaultName = setting.map { L10n.format("Default (%@)", $0 == 600_000 ? "600k" : "1M") }
+                ?? L10n.string("Default (Claude Code)")
             let size = NSSize(width: width, height: 340)
             func details() -> some View {
                 ComposerContextUsageDetails(summary: summary, usage: usage, breakdowns: [],
@@ -127,7 +124,6 @@ final class ComposerContextConnectorsRenderingTests: XCTestCase {
             connectors: Fixtures.yardletConnectors))
         let size = NSSize(width: 600, height: 420)
         let content = HStack(alignment: .top, spacing: 16) {
-            // The "+" menu as it opens: its items, "Connectors" last with its hint.
             ComposerMenuList(entries: ComposerPlusMenu.entries(
                 carriesImages: true, connectors: list,
                 actions: .init(addFiles: {}, addFolder: {}, openCommands: {}, openConnectors: {})), onDismiss: {})

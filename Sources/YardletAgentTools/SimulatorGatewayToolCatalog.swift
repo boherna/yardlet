@@ -1,12 +1,5 @@
 import Foundation
 
-/// Compact discovery and dispatch tools for Yardlet's simulator tools (`SimulatorToolCatalog`) on
-/// harnesses with a tight eager MCP schema budget (Antigravity CLI).
-///
-/// Listing these two tools instead of all ten `simulator_*` schemas keeps Yardlet's core tools
-/// inside the harness's eager budget while every simulator action stays reachable through
-/// `AgentToolBroker` and `SimulatorAgentTools` with the same setting checks, argument validation,
-/// device approvals and credential scrubbing.
 package enum SimulatorGatewayToolCatalog {
     package static let listTools = "list_simulator_tools"
     package static let callTool = "call_simulator_tool"
@@ -49,8 +42,6 @@ package enum SimulatorGatewayToolCatalog {
                     ])
                 ])
             ]),
-            // It changes nothing itself: Yardlet checks and, where the task asks, asks the person about each
-            // call it makes as about a direct one (`AgentToolBroker`), so a harness need not ask about it first.
             readOnly: true,
             openWorld: true
         )
@@ -67,18 +58,16 @@ package enum SimulatorGatewayToolCatalog {
             if let match = all.first(where: { $0["name"]?.stringValue == exact }) {
                 return .text(encodeDetailed([match]))
             }
-            let names = SimulatorToolCatalog.tools.map(\.name)
-            return .failure(
-                "No simulator tool named \(exact). Available simulator tools: \(AgentToolNames.listed(names)).",
-                .unknownTool,
-                retry: .withChanges,
-                details: [
-                    "tool": .string(exact),
-                    "similar": .array(names.map(ToolJSON.string))
-                ]
-            )
+            return unknownTool(exact)
         }
         return .text(encodeDetailed(all))
+    }
+
+    package static func unknownTool(_ name: String) -> AgentToolResult {
+        let names = SimulatorToolCatalog.tools.map(\.name)
+        return .failure("No simulator tool named \(name). Available simulator tools: \(AgentToolNames.listed(names)).",
+                        .unknownTool, retry: .withChanges,
+                        details: ["tool": .string(name), "similar": .array(names.map(ToolJSON.string))])
     }
 
     private static func encodeDetailed(_ tools: [ToolJSON]) -> String {

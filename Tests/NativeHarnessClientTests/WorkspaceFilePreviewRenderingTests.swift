@@ -6,8 +6,6 @@ import SwiftUI
 import XCTest
 @testable import NativeHarnessClient
 
-/// Renders the Files panel offscreen into `.build/file-preview-qa/`, light and dark, from files
-/// written into `YARDLET_FILE_PREVIEW_QA_DIR` (a temporary folder without it).
 @MainActor
 final class WorkspaceFilePreviewRenderingTests: XCTestCase {
     private static let sample = """
@@ -36,19 +34,19 @@ final class WorkspaceFilePreviewRenderingTests: XCTestCase {
     }
 
     private func render(_ file: URL, in root: URL, name: String, minimumInk: Double = 0.01,
+                        openInBrowser: (@MainActor (URL) -> Void)? = nil,
                         check: (WorkspaceFilesState) throws -> Void) throws {
         let directory = try WindowlessRender.directory("file-preview-qa")
         for appearance in WindowlessRender.Appearance.allCases {
             let state = WorkspaceFilesState()
             let host = WindowlessRender.Host(
-                FilesPane(workspaceURL: root, state: state, onClose: {})
+                FilesPane(workspaceURL: root, state: state, onClose: {}, openInBrowser: openInBrowser)
                     .environment(\.colorScheme, appearance.colorScheme),
                 size: NSSize(width: 620, height: 420), appearance: appearance)
             defer { host.close() }
             state.open(file, in: root)
             let deadline = Date().addingTimeInterval(20)
             while state.isLoading, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
-            // An image is decoded, and a PDF's page drawn, off the main thread after the panel shows it.
             host.settle(passes: state.media == nil ? 6 : 20)
             try check(state)
             var bitmap = try host.capture().bitmap
@@ -57,13 +55,11 @@ final class WorkspaceFilePreviewRenderingTests: XCTestCase {
                 host.settle(passes: 1)
                 bitmap = try host.capture().bitmap
             }
-            // Text is drawn on the lines below the first too, not only where the view laid out first.
             XCTAssertGreaterThan(ink(in: bitmap, rows: 0.35...0.55), minimumInk, "\(name) \(appearance)")
             try WindowlessRender.writePNG(bitmap, to: directory.appending(path: "\(name)-\(appearance.suffix).png"))
         }
     }
 
-    /// The share of pixels in a band of rows, across the text, that differ from the background.
     private func ink(in bitmap: NSBitmapImageRep, rows: ClosedRange<Double>) -> Double {
         func rgb(_ x: Int, _ y: Int) -> (CGFloat, CGFloat, CGFloat)? {
             guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { return nil }
@@ -108,9 +104,40 @@ final class WorkspaceFilePreviewRenderingTests: XCTestCase {
         }
     }
 
-    /// What a person's click on a conversation's file link shows: a file outside the task's folder,
-    /// read-only, through `~/Library/Application Support`'s space; an image and a PDF as themselves;
-    /// and a file the panel cannot show, with its app and Finder under the reason.
+    func testAnHTMLFileOpensInTheBrowserPanel() throws {
+        let root = try folder()
+        let page = root.appending(path: "site/index.html")
+        try FileManager.default.createDirectory(at: page.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let items = (1...30).map { "      <li>Item \($0)</li>" }.joined(separator: "\n")
+        try Data("<!doctype html>\n<html>\n  <body>\n    <ul>\n\(items)\n    </ul>\n  </body>\n</html>\n".utf8).write(to: page)
+        try Data(Self.sample.utf8).write(to: root.appending(path: "Preview.swift"))
+        var opened: [URL] = []
+        let local = WorkspaceFilesState()
+        let pane = FilesPane(workspaceURL: root, state: local, onClose: {}, openInBrowser: { opened.append($0) })
+        XCTAssertEqual(pane.webPage("site/index.html")?.path(percentEncoded: false),
+                       page.standardizedFileURL.path(percentEncoded: false))
+        XCTAssertEqual(pane.webPage("site/index.html")?.isFileURL, true)
+        XCTAssertNil(pane.webPage("Preview.swift"))
+        XCTAssertNil(pane.webPage("site"))
+        let remote = WorkspaceFilesState(provider: HostFiles())
+        XCTAssertNil(FilesPane(workspaceURL: root, state: remote, onClose: {}).webPage("site/index.html"))
+
+        try render(page, in: root, name: "html-browser-button", openInBrowser: { opened.append($0) }) { state in
+            XCTAssertNotNil(state.document)
+        }
+        XCTAssertTrue(opened.isEmpty)
+    }
+
+    private struct HostFiles: WorkspaceFiles {
+        let isLocal = false
+        func index(in workspace: URL) async throws -> WorkspaceFileIndex { throw WorkspaceFileError.notAFile }
+        func read(_ location: WorkspaceFileLocation, in workspace: URL) async throws -> WorkspaceFileContent {
+            throw WorkspaceFileError.notAFile
+        }
+        func save(path: String, text: String, expectedDigest: String, encoding: WorkspaceFileEncoding,
+                  in workspace: URL) async throws -> WorkspaceFileDocument { throw WorkspaceFileError.notWritable }
+    }
+
     func testFilesPanelOpensWhatALinkNames() throws {
         let root = try folder(), outside = try folder()
         let notes = outside.appending(path: "Application Support/notes.swift")
@@ -185,10 +212,7 @@ final class WorkspaceFilePreviewRenderingTests: XCTestCase {
         XCTAssertEqual(writer.status, .completed)
 
         let audio = root.appending(path: "silence.wav")
-        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1))
-        let samples = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 44100))
-        samples.frameLength = samples.frameCapacity
-        try AVAudioFile(forWriting: audio, settings: format.settings).write(from: samples)
+        try Self.writeSilentAudio(to: audio)
 
         let gif = root.appending(path: "animated.gif")
         let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(gif as CFURL, UTType.gif.identifier as CFString, 2, nil))
@@ -238,7 +262,6 @@ final class WorkspaceFilePreviewRenderingTests: XCTestCase {
                     await host.settle(until: { player.currentItem == nil })
                     XCTAssertEqual(player.rate, 0)
                 } else {
-                    // Wait for the real animated panel to display each generated color.
                     for (index, red) in [(0, true), (1, false)] {
                         await host.settle(until: {
                             guard let bitmap = try? host.capture().bitmap,
@@ -292,21 +315,18 @@ final class WorkspaceFilePreviewRenderingTests: XCTestCase {
                     if let frame {
                         context.draw(frame.cgImage, in: CGRect(x: 0, y: 0, width: 2048, height: 1024))
                     }
-                    // Playback yields between frames; this checks memory stability over time.
                     try await Task.sleep(for: .milliseconds(20))
                 }
                 ends.append(Footprint.current())
             }
             let peak = sampler.stop()
             print("Image sequence \(ext): baseline \(baseline), peak \(peak), loop ends \(ends)")
-            // Once decoder buffers are warm, subsequent loops must not retain all their frames.
             XCTAssertLessThan(Int64(ends[2]) - Int64(ends[0]), 64 * 1024 * 1024)
 
         }
     }
 
-    /// A 1,600 by 1,000 pixel picture at 144 dpi: bands of color with dark bars across its middle.
-    private static func pngData() throws -> Data {
+    static func pngData() throws -> Data {
         let bitmap = try XCTUnwrap(NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: 1_600, pixelsHigh: 1_000, bitsPerSample: 8, samplesPerPixel: 4,
             hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
@@ -320,8 +340,14 @@ final class WorkspaceFilePreviewRenderingTests: XCTestCase {
         return try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
     }
 
-    /// A one-page US Letter PDF with large lines of text down its page.
-    private static func pdfData() throws -> Data {
+    static func writeSilentAudio(to audio: URL) throws {
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1))
+        let samples = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 44100))
+        samples.frameLength = samples.frameCapacity
+        try AVAudioFile(forWriting: audio, settings: format.settings).write(from: samples)
+    }
+
+    static func pdfData() throws -> Data {
         let data = NSMutableData()
         var box = CGRect(x: 0, y: 0, width: 612, height: 792)
         let consumer = try XCTUnwrap(CGDataConsumer(data: data))

@@ -1,4 +1,6 @@
 import Foundation
+import YardletAgentTools
+import YardletRemote
 
 struct ACPRawFrame: Sendable {
     let value: JSONValue
@@ -49,10 +51,6 @@ enum ACPProtocol {
         )
     }
 
-    /// `mcpServers` holds only the Yardlet MCP server (ACP stdio form) when the task has one; the
-    /// agent's own configured servers stay the agent's. `meta` is the agent's own `_meta` session
-    /// options (Grok's `rules` or Antigravity's `systemPrompt` for Yardlet instructions); nil leaves
-    /// the field out.
     static func newSession(id: Int64, workspaceURL: URL, mcpServers: [JSONValue] = [],
                            meta: JSONValue? = nil) -> JSONValue {
         var params = sessionParams(workspaceURL: workspaceURL, mcpServers: mcpServers).objectValue ?? [:]
@@ -73,16 +71,36 @@ enum ACPProtocol {
         return request(id: id, method: "session/load", params: .object(params))
     }
 
-    /// Lets the agent's process drop a session it serves (`sessionCapabilities.close`). The
-    /// conversation stays saved, and another process can load it.
+    static func forkSession(
+        id: Int64,
+        providerSessionID: String,
+        workspaceURL: URL,
+        mcpServers: [JSONValue] = [],
+        meta: JSONValue? = nil
+    ) -> JSONValue {
+        var params = sessionParams(workspaceURL: workspaceURL, mcpServers: mcpServers).objectValue ?? [:]
+        params["sessionId"] = .string(providerSessionID)
+        if let meta { params["_meta"] = meta }
+        return request(id: id, method: "session/fork", params: .object(params))
+    }
+
+    static func antigravityMeta(_ meta: JSONValue?, eagerMcpServers servers: [String]) -> JSONValue? {
+        guard !servers.isEmpty else { return meta }
+        var fields = meta?.objectValue ?? [:]
+        var antigravity = fields["antigravity"]?.objectValue ?? [:]
+        antigravity["eagerMcpServers"] = .array(servers.map { .string($0) })
+        fields["antigravity"] = .object(antigravity)
+        return .object(fields)
+    }
+
+    static func advertisesSessionFork(agentCapabilities: JSONValue?) -> Bool {
+        agentCapabilities?["sessionCapabilities"]?["fork"]?.objectValue != nil
+    }
+
     static func closeSession(id: Int64, providerSessionID: String) -> JSONValue {
         request(id: id, method: "session/close", params: .object(["sessionId": .string(providerSessionID)]))
     }
 
-    /// The agent's saved sessions in `workspaceURL`, a page at a time from `cursor`
-    /// (`sessionCapabilities.list`). The folder is its real path, as `getcwd` gives it to a CLI
-    /// started there and as the CLI saves a session started in a terminal (`/private/tmp/…` for
-    /// `/tmp/…`, links resolved), since the agent compares the two character for character.
     static func listSessions(id: Int64, workspaceURL: URL, cursor: String? = nil, rules: PathRules = .current) -> JSONValue {
         var params: [String: JSONValue] = ["cwd": .string(realCwd(workspaceURL, rules: rules))]
         if let cursor { params["cursor"] = .string(cursor) }
@@ -93,17 +111,15 @@ enum ACPProtocol {
         prompt(id: id, providerSessionID: providerSessionID, text: text, images: [])
     }
 
-    /// ACP prompts are a content-block array. Images are only appended for an agent that
-    /// advertised `promptCapabilities.image`; the adapter, not this builder, enforces that.
-    /// A prompt without images keeps its single text block, including when the text is empty.
     static func prompt(
         id: Int64,
         providerSessionID: String,
         text: String,
-        images: [HarnessUserInput.EncodedImage]
+        images: [HarnessUserInput.EncodedImage],
+        media: [ACPEncodedMedia] = []
     ) -> JSONValue {
         var blocks: [JSONValue] = []
-        if images.isEmpty || !text.isEmpty {
+        if (images.isEmpty && media.isEmpty) || !text.isEmpty {
             blocks.append(.object([
                 "type": .string("text"),
                 "text": .string(text)
@@ -116,6 +132,7 @@ enum ACPProtocol {
                 "data": .string(image.base64Data)
             ]))
         }
+        blocks += media.map(\.block)
         return request(
             id: id,
             method: "session/prompt",
@@ -157,20 +174,12 @@ enum ACPProtocol {
         ])
     }
 
-    /// A folder as ACP's `cwd`: its absolute path as the platform writes it, without a trailing
-    /// separator, as a shell's `pwd` gives it (`C:\Users\me\proj` on Windows, not a file URL's
-    /// `/C:/Users/me/proj/`). An agent can compare it with the folder it saved a session in
-    /// character for character (OpenCode's `session/list` lists nothing for `/project/` when its
-    /// sessions are in `/project`).
     static func cwd(_ folder: URL, rules: PathRules = .current) -> String {
         rules.nativePath(of: folder.standardizedFileURL)
     }
 
-    /// `cwd` with the folder's links resolved where it exists, as `getcwd` gives it to a CLI started
-    /// there (`/private/tmp/x` for `/tmp/x`; on a Mac each name in the case the volume keeps).
     static func realCwd(_ folder: URL, rules: PathRules = .current) -> String {
         let path = cwd(folder, rules: rules)
-        // `CanonicalPath` gives a Windows path as a file URL's path writes it (`/C:/…`).
         return CanonicalPath.resolve(path).map { rules.nativePath($0) } ?? path
     }
 
@@ -181,36 +190,32 @@ enum ACPProtocol {
         ])
     }
 
-    /// ACP requires every agent to take stdio MCP servers; `mcpCapabilities` advertises only the
-    /// optional HTTP and SSE transports. An agent that nonetheless answers `stdio: false`, or
-    /// `mcpCapabilities: false`, is taken at its word.
     static func acceptsStdioMCPServers(initializeResult result: JSONValue) -> Bool {
         let capabilities = result["agentCapabilities"]?["mcpCapabilities"]
         if capabilities == .bool(false) { return false }
         return capabilities?["stdio"] != .bool(false)
     }
 
-    /// Whether an agent gives the MCP servers a session brings in `mcpServers` to every session in the
-    /// same folder on its process rather than to that session alone. OpenCode (2.4.1) adds them to the
-    /// folder's MCP service under their names: the next session there with a server of the same name
-    /// replaces the earlier one's, and every session in the folder lists the tools of each, until the
-    /// process ends. `ACPAdapter` therefore never opens two tasks' sessions in one folder on one process.
+    static func sessionServerName(for spec: JSONValue, of localSessionID: UUID, avoiding taken: Set<String>) -> String {
+        let environment = (spec["env"]?.arrayValue ?? []).compactMap { entry -> String? in
+            guard let name = entry["name"]?.stringValue else { return nil }
+            return name + "=" + (entry["value"]?.stringValue ?? "")
+        }.sorted()
+        let fields = [localSessionID.uuidString, spec["command"]?.stringValue ?? ""]
+            + (spec["args"]?.arrayValue ?? []).map { $0.stringValue ?? "" } + environment
+        let digest = RemoteDigest.sha256(fields.joined(separator: "\u{0}"))
+        let names = [8, 16, 64].map { AgentToolEnvironment.serverName + "_" + digest.prefix($0) }
+        return names.first { !taken.contains($0) } ?? names[2]
+    }
+
     static func sharesMCPServersInFolder(_ harness: HarnessKind) -> Bool {
         harness == .openCode
     }
 
-    /// A folder as `ACPAdapter` tells such an agent's folders apart: one key for every spelling of it.
-    /// OpenCode registers a loaded session's servers under the folder it saved the session in, which
-    /// may be another spelling of the `cwd` it accepts for it (`/tmp/x` for `/private/tmp/x`). The key
-    /// is `realCwd`, compared on Windows in the case NTFS compares (`PathRules.key`).
     static func folderKey(_ folder: URL, rules: PathRules = .current) -> String {
         rules.key(realCwd(folder, rules: rules))
     }
 
-    /// Whether an agent's `initialize` answer is the one it gives while signed out. Kiro CLI starts its
-    /// engine only with a sign-in: until then it answers `initialize` for itself, with no session
-    /// loading or listing, and every other request with "Authentication required". A process started
-    /// after the sign-in advertises both.
     static func answersWithoutSignIn(_ harness: HarnessKind, agentCapabilities: JSONValue?) -> Bool {
         harness == .kiroCLI && agentCapabilities?["loadSession"]?.boolValue != true
     }
@@ -290,8 +295,6 @@ struct ACPEventProjector: Sendable {
 
     func toolCall(from update: JSONValue, previous: ACPToolCallState? = nil) -> ACPToolCallState? {
         guard var activity = activity(from: update, fallback: previous?.activity) else { return nil }
-        // ACP updates are patches: an omitted status changes content, not lifecycle.
-        // In particular, late background output must not reopen a completed tool.
         let status = update["status"]?.stringValue.flatMap(ACPToolCallState.Status.init(rawValue:))
             ?? previous?.status ?? .pending
         activity.outcome = status == .failed ? .failed : nil
@@ -303,6 +306,7 @@ struct ACPEventProjector: Sendable {
         let title = update["title"]?.stringValue ?? fallback?.title ?? L10n.string("Tool call")
         let kind = update["kind"]?.stringValue ?? fallback?.kind ?? "other"
         let content = contentProjection(update["content"])
+        let diffs = content.diffs.isEmpty ? fallback?.diffs ?? [] : content.diffs
         return HarnessActivity(
             id: id,
             kind: kind,
@@ -310,7 +314,29 @@ struct ACPEventProjector: Sendable {
             detail: detail(from: update) ?? fallback?.detail,
             input: inputText(from: update) ?? fallback?.input,
             output: content.output ?? outputText(from: update["rawOutput"]) ?? fallback?.output,
-            diff: content.diff ?? fallback?.diff
+            diff: diffs.first,
+            additionalDiffs: diffs.count > 1 ? Array(diffs.dropFirst()) : nil
+        )
+    }
+
+    func permissionPreview(from toolCall: JSONValue) -> PermissionRequestPreview? {
+        let diffs = contentProjection(toolCall["content"]).diffs
+        guard diffs.count == 1, let diff = diffs.first else { return nil }
+        let replacements = diff.replacements
+        if replacements.count == 1, diff.oldText == nil, let content = diff.newText {
+            return .write(path: diff.path, content: PermissionPreviewText(bounding: content))
+        }
+        let edits = replacements.prefix(PermissionRequestPreview.editLimit).map { edit in
+            PermissionEditPreview(
+                oldText: PermissionPreviewText(bounding: edit.oldText ?? ""),
+                newText: PermissionPreviewText(bounding: edit.newText ?? ""),
+                replacesAll: false
+            )
+        }
+        return .edits(
+            path: diff.path,
+            edits: Array(edits),
+            omittedEditCount: max(0, replacements.count - PermissionRequestPreview.editLimit)
         )
     }
 
@@ -330,28 +356,24 @@ struct ACPEventProjector: Sendable {
         return rawOutput.readableText
     }
 
-    /// ACP tool content is a list that mixes text, terminal output, and file changes. Yardlet
-    /// keeps the file change as a diff and joins the readable blocks as the tool output.
     private func contentProjection(
         _ content: JSONValue?
-    ) -> (output: String?, diff: HarnessActivityDiff?) {
-        guard let items = content?.arrayValue else { return (nil, nil) }
+    ) -> (output: String?, diffs: [HarnessActivityDiff]) {
+        guard let items = content?.arrayValue else { return (nil, []) }
         var chunks: [String] = []
-        var diff: HarnessActivityDiff?
+        var paths: [String] = []
+        var editsByPath: [String: [HarnessActivityDiff.Edit]] = [:]
         for item in items {
             switch item["type"]?.stringValue {
             case "diff":
                 guard let path = item["path"]?.stringValue else { continue }
-                if diff == nil {
-                    diff = HarnessActivityDiff(
-                        path: path,
-                        oldText: item["oldText"]?.stringValue,
-                        newText: item["newText"]?.stringValue
-                    )
-                }
+                let edit = HarnessActivityDiff.Edit(
+                    oldText: item["oldText"]?.stringValue,
+                    newText: item["newText"]?.stringValue
+                )
+                if editsByPath[path] == nil { paths.append(path) }
+                editsByPath[path, default: []].append(edit)
             default:
-                // A terminal block only carries an identifier until the client hosts the
-                // terminal, so it contributes nothing unless the provider inlined output.
                 if let text = item["content"]?["text"]?.stringValue
                     ?? item["text"]?.stringValue
                     ?? item["output"]?.stringValue {
@@ -359,8 +381,17 @@ struct ACPEventProjector: Sendable {
                 }
             }
         }
+        let diffs = paths.compactMap { path -> HarnessActivityDiff? in
+            guard let edits = editsByPath[path], let first = edits.first else { return nil }
+            return HarnessActivityDiff(
+                path: path,
+                oldText: first.oldText,
+                newText: first.newText,
+                edits: edits.count > 1 ? edits : nil
+            )
+        }
         let output = chunks.joined(separator: "\n")
-        return (output.isEmpty ? nil : output, diff)
+        return (output.isEmpty ? nil : output, diffs)
     }
 
     private func inputText(from update: JSONValue) -> String? {
@@ -385,9 +416,6 @@ struct ACPEventProjector: Sendable {
         return sections.isEmpty ? nil : sections.joined(separator: "\n\n")
     }
 
-    /// Grok publishes prompt usage on its `_x.ai/session/update` turn-completed extension.
-    /// The same projector also accepts standard-looking `usage` / `_meta.usage` objects so
-    /// future ACP providers can expose the canonical value without another UI-specific path.
     func usage(from value: JSONValue) -> HarnessProtocolUsage? {
         let usage = value["usage"] ?? value["_meta"]?["usage"] ?? value
         let inputTokens = unsigned(usage["inputTokens"] ?? usage["input_tokens"])
@@ -434,9 +462,6 @@ struct ACPEventProjector: Sendable {
         )
     }
 
-    /// ACP's `usage_update` session update: `used` tokens in the context window of `size`, and the
-    /// session's `cost` so far (`amount`, `currency`). OpenCode, Kimi Code and Hermes send it after
-    /// a turn.
     func contextUsage(fromUsageUpdate update: JSONValue) -> HarnessProtocolUsage? {
         guard update["sessionUpdate"]?.stringValue == "usage_update",
               let used = unsigned(update["used"]), let size = unsigned(update["size"]), size > 0 else { return nil }
@@ -452,6 +477,38 @@ struct ACPEventProjector: Sendable {
             contextUsedTokens: used,
             extensionValues: [:]
         )
+    }
+
+    static func isUpdateStepsByTitle(_ title: String) -> Bool {
+        title == "update_steps" || title == "Run update_steps"
+    }
+
+    static func isUpdateSteps(_ update: JSONValue) -> Bool {
+        guard isUpdateStepsByTitle(update["title"]?.stringValue ?? "") else { return false }
+        let kind = update["kind"]?.stringValue ?? ""
+        guard kind.isEmpty || kind.lowercased() == "other" else { return false }
+        return update["rawInput"]?["steps"]?.arrayValue != nil
+    }
+
+    static func isUpdateStepsActivity(_ activity: HarnessActivity) -> Bool {
+        guard isUpdateStepsByTitle(activity.title) else { return false }
+        return activity.kind.isEmpty || activity.kind.lowercased() == "other"
+    }
+
+    static func planFromUpdateSteps(_ rawInput: JSONValue) -> String? {
+        guard let steps = rawInput["steps"]?.arrayValue else { return nil }
+        let lines = steps.compactMap { step -> String? in
+            guard let title = step["title"]?.stringValue else { return nil }
+            let clean = title.split(whereSeparator: \.isNewline)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            guard !clean.isEmpty else { return nil }
+            let status = step["status"]?.stringValue ?? "pending"
+            let normalized = status == "done" ? "completed" : status
+            return "[\(normalized)] \(clean)"
+        }
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
     }
 
     private func detail(from update: JSONValue) -> String? {

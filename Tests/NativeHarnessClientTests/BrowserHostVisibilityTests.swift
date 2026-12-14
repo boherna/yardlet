@@ -1,7 +1,6 @@
 import XCTest
 @testable import NativeHarnessClient
 
-/// A session tab paints only while a panel shows it or the agent used it recently.
 @MainActor
 final class BrowserHostVisibilityTests: XCTestCase {
     private final class FakeConnection: BrowserHostConnection {
@@ -43,8 +42,6 @@ final class BrowserHostVisibilityTests: XCTestCase {
         XCTAssertLessThan(shown, command, "shown before the agent's command reaches the engine")
     }
 
-    /// An agent's screenshot or scroll that waits on a frame asks for one every few seconds; a wait that outlasts the
-    /// agent window (after a command that timed out) must not ask a hidden tab, which draws nothing.
     func testAskingAHiddenAgentTabForAFrameShowsItAgain() async throws {
         let client = makeClient()
         let tab = try client.openTab(forSession: UUID(), url: "about:blank", viewport: .offscreenDefault)
@@ -69,7 +66,6 @@ final class BrowserHostVisibilityTests: XCTestCase {
         XCTAssertFalse(tab.isClosed, "hidden, not closed: the tab stays for the grace period")
     }
 
-    /// A task's tab lost with the host leaves its page for the panel and the agent to open again.
     func testATabLostWithTheHostLeavesItsAddressForTheNextTab() throws {
         let client = makeClient()
         let session = UUID()
@@ -85,10 +81,6 @@ final class BrowserHostVisibilityTests: XCTestCase {
         XCTAssertNil(client.lastAddress(forSession: session), "a new tab for the task replaces what the host lost")
     }
 
-    /// The memory saver (docs/BROWSER_HOST.md §3 "Memory saver"): a task's tab hidden past Chrome's time is offered to the host
-    /// for discarding, once; a tab the person typed into, one downloading and one not on the web are not. A discarded tab
-    /// loads its page again when a panel shows it, and turning the saver off brings the others back. Chrome's levels set
-    /// the time and the revisits that keep a tab, and a tab the agent opened that no one saw goes sooner.
     func testTheMemorySaverDiscardsLongHiddenTabsAndAShownOneLoadsAgain() async throws {
         let client = makeClient(visibleWindow: .milliseconds(20))
         client.memorySaverTiming = BrowserMemorySaver.Timing(
@@ -122,8 +114,6 @@ final class BrowserHostVisibilityTests: XCTestCase {
         XCTAssertTrue(connection.sent.contains(.open(tab: second.id, url: "https://a.test/\(second.id)", viewport: .offscreenDefault)))
         XCTAssertFalse(second.isDiscarded)
 
-        // Chrome's levels (MemorySaverModePolicy): 6, 4 and 2 hours hidden, and a tab the person brought in front more
-        // than 5 or 15 times stays. Urgent discarding weighs neither.
         func hidden(_ seconds: Int, revisits: Int = 0) -> [BrowserMemorySaver.Candidate] {
             [BrowserMemorySaver.Candidate(tab: 1, hidden: .seconds(seconds), isProtected: false,
                                           isProtectedFromProactive: false, refusedRecently: false, revisits: revisits)]
@@ -141,8 +131,6 @@ final class BrowserHostVisibilityTests: XCTestCase {
         XCTAssertEqual(BrowserMemorySaver.picks(inactive, urgent: false), [1])
         XCTAssertEqual(BrowserMemorySaver.picks(hidden(600, revisits: 99), urgent: true, level: .moderate), [1])
 
-        // A tab the agent opened that no panel showed on screen goes once the agent let it go for the unseen time,
-        // counted from its turn's end; a tab the person saw, or opened, waits for the level's time.
         client.memorySaverTiming = BrowserMemorySaver.Timing(
             hiddenBeforeDiscard: .seconds(3600), urgentProtection: .seconds(3600), unseenAgentTabIdle: .milliseconds(150),
             sweepInterval: .milliseconds(30), retryAfter: .seconds(60))
@@ -161,7 +149,6 @@ final class BrowserHostVisibilityTests: XCTestCase {
         client.detachPanel(from: offScreen, occluded: true)
         client.attachPanel(to: seen)
         client.detachPanel(from: seen)
-        // The person's fronting is a revisit; the agent's is not.
         client.selectForAgent(seen)
         client.show(persons)
         client.show(seen)
@@ -173,7 +160,10 @@ final class BrowserHostVisibilityTests: XCTestCase {
         client.isMemorySaverOn = true
         try await wait(.milliseconds(400))
         XCTAssertEqual(agentTabsAsked(), [], "kept while the agent's turn goes on")
-        for tab in client.tabs(forSession: agentSession) { await tab.endAgentEmulation() }
+        for tab in client.tabs(forSession: agentSession) {
+            tab.endAgentTurnWaits(keepsHandoff: false)
+            await tab.endAgentEmulation()
+        }
         try await waitUntil { agentTabsAsked() == [unseen.id, offScreen.id] }
         try await wait(.milliseconds(200))
         XCTAssertEqual(agentTabsAsked(), [unseen.id, offScreen.id], "a tab the person saw, or opened, waits for the level")
@@ -213,7 +203,6 @@ final class BrowserHostVisibilityTests: XCTestCase {
         XCTAssertTrue(client.tab(key: oldest.key, forSession: session) === oldest)
         XCTAssertTrue([visible, working, edited, newest].allSatisfy { $0.pendingAddress == nil })
 
-        // Panel settings can change before a new browser exists. Reloading from the tab menu opens it once.
         oldest.send(.focus(tab: oldest.id, isFocused: true))
         oldest.send(.accessibility(tab: oldest.id, isEnabled: true))
         connection.sent = []
@@ -225,7 +214,6 @@ final class BrowserHostVisibilityTests: XCTestCase {
         XCTAssertTrue(connection.sent.dropFirst(open + 1).contains(.accessibility(tab: oldest.id, isEnabled: true)))
         XCTAssertFalse(connection.sent.contains(.navigation(tab: oldest.id, action: .reload)))
 
-        // The old page closed itself just before the host received releaseBrowser.
         connection.eventHandler?(.closed(tab: oldest.id))
         connection.eventHandler?(.title(tab: oldest.id, title: "Old page"))
         XCTAssertEqual(oldest.title, "Local preview")
@@ -252,20 +240,24 @@ final class BrowserHostVisibilityTests: XCTestCase {
             connection.eventHandler?(.address(tab: tab.id, url: address))
             return tab
         }
-        var protected = Set([try XCTUnwrap(tabs[0].currentURL)])
+        let protected = Set([try XCTUnwrap(tabs[0].currentURL)])
         client.carriesFilledValue = { protected.contains($0) }
         func probes() -> [BrowserTabID] {
             connection.sent.compactMap { if case .prepareDemotion(let id, _, _) = $0 { id } else { nil } }
         }
         for tab in tabs { client.detachPanel(from: tab) }
         XCTAssertEqual(probes(), [tabs[1].id])
-        // The scrub list changes while the oldest eligible tab's frames are answering.
-        protected.insert(try XCTUnwrap(tabs[1].currentURL))
+        connection.eventHandler?(.devToolsWindow(tab: tabs[1].id, isOpen: true))
+        XCTAssertTrue(tabs[1].hasDevToolsWindow)
         connection.eventHandler?(.demotionReady(tab: tabs[1].id))
         XCTAssertEqual(probes(), [tabs[1].id, tabs[2].id])
         connection.eventHandler?(.demotionReady(tab: tabs[2].id))
-        XCTAssertEqual(tabs.compactMap { $0.pendingAddress == nil ? nil : $0.id }, [tabs[2].id])
+        XCTAssertEqual(tabs.compactMap { $0.pendingAddress == nil ? nil : $0.id }, [tabs[2].id],
+                       "a tab with an open DevTools window keeps its browser")
         XCTAssertEqual(probes().count, 2)
+        XCTAssertFalse(connection.sent.contains(.releaseBrowser(tab: tabs[1].id)))
+        connection.eventHandler?(.closed(tab: tabs[1].id))
+        XCTAssertFalse(tabs[1].hasDevToolsWindow, "a closed tab no longer has a DevTools window")
     }
 
     func testFinishedScheduledRunChecksOnlyIdleAgentTabsAndRechecksUseBeforeRelease() async throws {
@@ -279,6 +271,7 @@ final class BrowserHostVisibilityTests: XCTestCase {
         client.scheduledRunEnded(forSession: task)
         let check = BrowserHostCommand.prepareDemotion(tab: agent.id, urgent: false, allowAgentForm: true)
         XCTAssertFalse(connection.sent.contains(check))
+        agent.endAgentTurnWaits(keepsHandoff: false)
         await agent.endAgentEmulation()
         XCTAssertTrue(connection.sent.contains(check))
         XCTAssertFalse(connection.sent.contains(.prepareDemotion(tab: person.id, urgent: false, allowAgentForm: false)))
@@ -323,8 +316,6 @@ final class BrowserHostVisibilityTests: XCTestCase {
         client.setPanelOccluded(false, on: tab)
         XCTAssertEqual(visibility(of: tab), [false, true, false, true, false], "back on screen: shown, with a fresh frame")
 
-        // Back on screen while the agent's use keeps the engine drawing the tab: the panel, which may hold no frame of it
-        // (a new view), still asks for one.
         client.setPanelOccluded(true, on: tab)
         tab.noteAgentActivity()
         let drawn = visibility(of: tab)

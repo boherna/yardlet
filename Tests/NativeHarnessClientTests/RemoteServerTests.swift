@@ -2,11 +2,6 @@ import Foundation
 import XCTest
 @testable import YardletRemote
 
-/// The remote server over channels the test holds (no sockets, no Noise: a channel is handed over as its
-/// handshake would hand it): connections that never prove themselves, removed devices and their pairing,
-/// connection limits, devices paired with protocol 1 dropped from the file, snapshots and their change and
-/// attention events, conversation pages and changes, and commands reaching the bridge with their audit
-/// lines — never the message text.
 final class RemoteServerTests: XCTestCase {
     func testRailFactsAreAdvertisedAuditedAndWatchedOnlyByTheirReader() async throws {
         let harness = try await ServerHarness()
@@ -134,7 +129,6 @@ final class RemoteServerTests: XCTestCase {
         _ = try await request("ack", .terminalOutputAck(taskID: "A", terminalID: terminal, sequence: try XCTUnwrap(first.sequence)), on: phone)
         let second = try await phone.event(.terminalOutput, after: first.seq ?? 0)
         XCTAssertEqual(second.data, Data("private command".utf8))
-        // Tiny PTY reads require more acknowledgements than the input-request burst permits.
         let tinyBurst = Task { await harness.bridge.floodTerminal(terminal, totalBytes: 180, chunkBytes: 1) }
         var prior = second
         for index in 0..<180 {
@@ -161,16 +155,12 @@ final class RemoteServerTests: XCTestCase {
         await harness.server.shutdown(reason: "test")
         let audit = harness.audit.entries().filter { $0.type == "terminalInput" }
         XCTAssertEqual(audit.filter { $0.result == "ok" }.compactMap(\.byteCount).reduce(0, +), 15)
-        // The central permission gate records refused requests as deduplicated metadata, without consuming input.
         XCTAssertEqual(audit.filter { $0.result == "notAllowed" }.compactMap(\.byteCount).reduce(0, +), 10)
         XCTAssertEqual(audit.filter { $0.result == "notAllowed" && $0.byteCount == nil }.count, 1)
-        // The ACK burst may span several audit windows on a slow runner; byte totals are preserved across them.
         XCTAssertFalse(try String(contentsOf: harness.auditURL, encoding: .utf8).contains("private command"))
         XCTAssertFalse(try String(contentsOf: harness.auditURL, encoding: .utf8).contains("secret"))
     }
 
-    /// A shell opened with `keepRunning` outlives its connection for its own device only, which attaches it again with a
-    /// repaint; turning the device's Terminal permission off ends it, connected or not.
     func testAKeptTerminalWaitsForItsOwnDeviceAndEndsWithItsPermission() async throws {
         let harness = try await ServerHarness()
         var snapshot = FakeBridge.snapshot
@@ -212,7 +202,6 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertEqual(repaint.sequence, 1, "An attached shell's sequence starts again for its new connection")
         let input = try await request("input", .terminalInput(taskID: "A", terminalID: terminal, data: Data("ls".utf8)), on: again)
         XCTAssertTrue(input.ok)
-        // A newer connection of the same device takes it over while the older one is still listed.
         let third = try await harness.authenticatedPhone(key: key)
         let takenOver = try await request("take", .openTerminal(taskID: "A", keepRunning: true, terminalID: terminal), on: third)
         XCTAssertEqual(takenOver.terminalId, terminal)
@@ -224,14 +213,12 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertFalse(attachedToThird)
         await harness.server.closed(try XCTUnwrap(third.id))
         try await waitUntil { await harness.bridge.isDetached(terminal) }
-        // A tab closed while its connection was away: the device's next connection ends the kept shell; no other can.
         let foreignClose = try await request("foreign-close", .closeTerminal(taskID: "A", terminalID: terminal), on: other)
         XCTAssertEqual(foreignClose.error?.code, .notAllowed)
         let fourth = try await harness.authenticatedPhone(key: key)
         let closedKept = try await request("close-kept", .closeTerminal(taskID: "A", terminalID: terminal), on: fourth)
         XCTAssertTrue(closedKept.ok)
         try await waitUntil { await harness.bridge.closedTerminals.contains(terminal) }
-        // Turning the device's Terminal permission off ends a shell it kept, with no connection holding it.
         let second = try await request("second", .openTerminal(taskID: "A", keepRunning: true), on: fourth)
         let secondTerminal = try XCTUnwrap(second.terminalId)
         await harness.server.closed(try XCTUnwrap(fourth.id))
@@ -342,7 +329,6 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertEqual(revoked?.code, .notAllowed)
         XCTAssertEqual(harness.audit.entries().filter { $0.type == "permission.terminal" }.map(\.result),
                        ["allowed", "notAllowed"])
-        // Even a paired device cannot edit the host's device permissions over the wire.
         await harness.send(#"{"id":"permissions","type":"setPermission","terminal":true}"#, on: phone)
         let response = try await phone.response("permissions")
         XCTAssertNotNil(response.error)
@@ -362,7 +348,6 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertEqual(mode?.intValue, 0o600)
         let partial = try JSONDecoder().decode(RemoteDevicePermissions.self, from: Data(#"{"terminal":true}"#.utf8))
         XCTAssertEqual(partial, RemoteDevicePermissions(terminal: true))
-        // A failed save never grants a permission in memory.
         let badStore = RemoteDeviceStore(fileURL: file.appending(path: "impossible.json"), devices: [device])
         do {
             let bad = try await ServerHarness(devices: badStore)
@@ -371,6 +356,120 @@ final class RemoteServerTests: XCTestCase {
         } catch {}
         let unchanged = await badStore.device(device.id)
         XCTAssertNotEqual(unchanged?.permissions?.terminal, true)
+    }
+
+    func testFullAccessGrantsEveryPermissionNarrowsAndResetsOnPairing() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "remote-full-access-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appending(path: "devices.json")
+        let key = Data(RemoteRandom.bytes(32))
+        let device = RemoteDevice(name: "Phone", publicKey: RemoteEncoding.base64url(key), createdAt: Date())
+        let harness = try await ServerHarness(devices: RemoteDeviceStore(fileURL: file, devices: [device]))
+        let channel = TestChannel()
+        guard case let .accepted(id, _) = await harness.server.acceptHandshake(
+            RemoteHandshakeHello(name: "Phone"), publicKey: key, channel: channel, path: .local) else {
+            return XCTFail("The paired device should connect")
+        }
+        channel.id = id
+        await harness.send(#"{"id":"proof","type":"ping"}"#, on: channel)
+        _ = try await channel.response("proof")
+
+        try await harness.server.setFullAccess(true, for: device.id)
+        for permission in RemoteDevicePermission.allCases {
+            let refused = await harness.server.permissionError(permission, on: id)
+            XCTAssertNil(refused, "\(permission)")
+        }
+        let saved = await RemoteDeviceStore(fileURL: file).device(device.id)
+        XCTAssertEqual(saved?.permissions?.tier, .full)
+        let raw = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any]
+        let rawPermissions = (raw?["devices"] as? [[String: Any]])?.first?["permissions"] as? [String: Bool]
+        XCTAssertEqual(rawPermissions, ["terminal": true, "fileWrites": true, "settings": true, "mailCalendar": true,
+                                        "fullAccess": true], "Older hosts read the same four grants")
+
+        try await harness.server.setPermission(.terminal, allowed: false, for: device.id)
+        let narrowed = await harness.server.devicesForSettings().first?.permissions
+        XCTAssertEqual(narrowed, RemoteDevicePermissions(fileWrites: true, settings: true, mailCalendar: true))
+        XCTAssertEqual(narrowed?.tier, .restricted)
+        let terminal = await harness.server.permissionError(.terminal, on: id)
+        XCTAssertEqual(terminal?.code, .notAllowed)
+
+        try await harness.server.setFullAccess(true, for: device.id)
+        try await harness.server.setFullAccess(false, for: device.id)
+        for permission in RemoteDevicePermission.allCases {
+            let refused = await harness.server.permissionError(permission, on: id)
+            XCTAssertEqual(refused?.code, .notAllowed, "\(permission)")
+        }
+        let basic = await RemoteDeviceStore(fileURL: file).device(device.id)
+        XCTAssertEqual(basic?.permissions?.tier, .basic)
+        XCTAssertEqual(harness.audit.entries().filter { $0.type == "permission.fullAccess" }.map(\.result),
+                       ["allowed", "allowed", "notAllowed"])
+
+        try await harness.server.setFullAccess(true, for: device.id)
+        let ticket = await harness.server.openPairing()
+        guard case .accepted = await harness.server.acceptHandshake(
+            RemoteHandshakeHello(name: "Phone", pair: RemoteEncoding.base64url(ticket.secret)),
+            publicKey: key, channel: TestChannel(), path: .local) else {
+            return XCTFail("Pairing again should succeed")
+        }
+        let repaired = await harness.server.devicesForSettings().first?.permissions
+        XCTAssertEqual(repaired?.tier, .basic, "Pairing again clears full access")
+
+        let legacy = try JSONDecoder().decode(RemoteDevicePermissions.self, from: Data(
+            #"{"terminal":true,"fileWrites":true,"settings":true,"mailCalendar":true}"#.utf8))
+        XCTAssertEqual(legacy.tier, .restricted, "Four saved grants are not read as full access")
+        await harness.server.shutdown(reason: "test")
+    }
+
+    func testASingleEditDuringAFullAccessSaveLeavesNoFullAccessOnDisk() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "remote-full-race-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appending(path: "devices.json")
+        let device = RemoteDevice(name: "Phone", publicKey: RemoteEncoding.base64url(Data(RemoteRandom.bytes(32))),
+                                  createdAt: Date())
+        let gate = PermissionPersistenceGate()
+        let store = RemoteDeviceStore(fileURL: file, devices: [device], beforePermissionWrite: { await gate.waitIfArmed() })
+        let harness = try await ServerHarness(devices: store)
+        await gate.arm()
+        let full = Task { try await harness.server.setFullAccess(true, for: device.id) }
+        try await waitUntil { await gate.isWaiting }
+        let single = Task { try await harness.server.setPermission(.terminal, allowed: true, for: device.id) }
+        try await waitUntil { await harness.server.desiredPermissions[device.id]?.fullAccess == false }
+        await gate.release()
+        try await full.value
+        try await single.value
+
+        let shown = await harness.server.devicesForSettings().first?.permissions
+        XCTAssertEqual(shown, RemoteDevicePermissions(terminal: true, fileWrites: true, settings: true, mailCalendar: true))
+        XCTAssertEqual(shown?.tier, .restricted)
+        let saved = await RemoteDeviceStore(fileURL: file).device(device.id)
+        XCTAssertNotEqual(saved?.permissions?.tier, .full, "A restart must not find full access")
+        let types = harness.audit.entries().map(\.type)
+        XCTAssertFalse(types.contains("permission.fullAccess"), types.description)
+        XCTAssertTrue(types.contains("permission.fileWrites"), types.description)
+        XCTAssertTrue(types.contains("permission.terminal"), types.description)
+        await harness.server.shutdown(reason: "test")
+    }
+
+    func testRaisingFourGrantsToFullAccessNeedsTheRecoveryRecord() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "remote-full-fence-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appending(path: "devices.json")
+        let device = RemoteDevice(name: "Phone", publicKey: RemoteEncoding.base64url(Data(RemoteRandom.bytes(32))),
+                                  createdAt: Date(),
+                                  permissions: RemoteDevicePermissions(terminal: true, fileWrites: true, settings: true,
+                                                                       mailCalendar: true))
+        let harness = try await ServerHarness(devices: RemoteDeviceStore(fileURL: file, devices: [device]))
+        try await harness.server.setPermission(.terminal, allowed: true, for: device.id)
+        let journal = folder.appending(path: "permission-denials.json")
+        try? FileManager.default.removeItem(at: journal)
+        try FileManager.default.createDirectory(at: journal, withIntermediateDirectories: true)
+        do {
+            try await harness.server.setFullAccess(true, for: device.id)
+            XCTFail("Full access must not be saved without its recovery record")
+        } catch {}
+        let saved = await RemoteDeviceStore(fileURL: file).device(device.id)
+        XCTAssertNotEqual(saved?.permissions?.fullAccess, true)
+        await harness.server.shutdown(reason: "test")
     }
 
     func testFailedRegistrationResetRecoversBeforeOldDiskGrantsAfterRestart() async throws {
@@ -386,8 +485,6 @@ final class RemoteServerTests: XCTestCase {
         let store = RemoteDeviceStore(fileURL: file, devices: [device])
         let harness = try await ServerHarness(devices: store)
         try await harness.server.setPermission(.terminal, allowed: true, for: device.id)
-        // The old grant stays readable, but only its primary file refuses replacement. The recovery
-        // journal remains writable, as when an individual settings file cannot be replaced.
         try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: file.path)
         for _ in 0..<2 {
             let ticket = await harness.server.openPairing()
@@ -501,8 +598,6 @@ final class RemoteServerTests: XCTestCase {
             XCTFail("Failed registration must release the reserved identity")
         } catch {}
         try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: file.path)
-        // A journal that cannot be replaced must not turn a durably saved, denied identity into
-        // a reported registration failure. No grant depends on this journal write.
         let journal = folder.appendingPathComponent("permission-denials.json")
         try FileManager.default.removeItem(at: journal)
         try FileManager.default.createDirectory(at: journal, withIntermediateDirectories: true)
@@ -532,7 +627,6 @@ final class RemoteServerTests: XCTestCase {
         defer { gate.release() }
         let grant = Task { try await harness.server.setPermission(.terminal, allowed: true, for: device.id) }
         try await waitUntil { gate.isWaiting }
-        // This barrier is after the snapshot and first journal fsync, inside the disk transaction.
         let deny = Task { try await harness.server.setPermission(.terminal, allowed: false, for: device.id) }
         try await waitUntil { !events.values.isEmpty }
         if events.values.isEmpty {
@@ -665,7 +759,6 @@ final class RemoteServerTests: XCTestCase {
         let persisted = await store.device(device.id)
         XCTAssertEqual(persisted?.permissions, RemoteDevicePermissions())
 
-        // Registration must finish before a permission edit can grant access to its identity.
         await gate.arm()
         let laterTicket = await harness.server.openPairing()
         let laterReset = Task { await harness.server.acceptHandshake(
@@ -710,7 +803,6 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertEqual(harness.audit.entries().filter { $0.type == request.type }.count, 3,
                        "A new permission transition starts a new refusal window")
         XCTAssertFalse(try String(contentsOf: harness.auditURL, encoding: .utf8).contains("not audit content"))
-        // A refused handshake is one line a minute too: a key this Mac does not know can come as often as it likes.
         let stranger = Data(RemoteRandom.bytes(32))
         func refusedHandshakes() -> Int {
             harness.audit.entries().filter { $0.type == "handshake" && $0.result == RemoteErrorCode.unknownDevice.rawValue }.count
@@ -777,8 +869,6 @@ final class RemoteServerTests: XCTestCase {
     func testUnprovenAndQuietConnectionsAreClosed() async throws {
         let clock = RemoteTestClock()
         let harness = try await ServerHarness(clock: clock)
-        // A handshake whose phone never sends a message (message 1 sent again by someone else) does not count
-        // as the device's connection, and closes.
         let replayed = try await harness.authenticatedPhone(proving: false)
         let shown = await harness.server.status.connectedDeviceIDs
         XCTAssertTrue(shown.isEmpty)
@@ -799,7 +889,6 @@ final class RemoteServerTests: XCTestCase {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         let file = folder.appending(path: "devices.json")
-        // The same phone paired once with each protocol, under the same name.
         try Data(#"""
         {"version": 2, "devices": [
           {"id": "OLD-PHONE", "name": "Pixel 9", "tokenHash": "\#(String(repeating: "a", count: 64))",
@@ -812,7 +901,6 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertEqual(devices.map(\.id), ["NEW-PHONE"])
         XCTAssertEqual(devices.first?.platform, "android")
         XCTAssertNil(devices.first?.permissions)
-        // Written back without it, so it does not come back.
         let reread = await RemoteDeviceStore(fileURL: file).all()
         XCTAssertEqual(reread, devices)
         XCTAssertFalse(try String(contentsOf: file, encoding: .utf8).contains("tokenHash"))
@@ -826,12 +914,10 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertEqual(snapshot.tasks?.map(\.id), ["A", "B"])
         XCTAssertEqual(snapshot.projects?.map(\.name), ["Yardlet"])
         XCTAssertEqual(snapshot.serverTime, RemoteJSON.milliseconds(RemoteTestClock().now), "The phone corrects for clock skew")
-        // A bridge without schedules says nothing of them, and answers no list (§15.21).
         XCTAssertNil(snapshot.scheduledTasks)
         await harness.send(#"{"id":"l","type":"scheduledTasks"}"#, on: phone)
         let noSchedules = try await phone.response("l").error?.code
         XCTAssertEqual(noSchedules, .unavailable)
-        // Nor of a task's files (§15.22).
         XCTAssertNil(snapshot.taskFiles)
         await harness.send(#"{"id":"o","type":"taskOutputs","taskId":"A"}"#, on: phone)
         let noOutputs = try await phone.response("o").error?.code
@@ -862,7 +948,6 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertEqual(attention.summary, "Bash: Run the migration tests")
         XCTAssertEqual(attention.projectName, "Yardlet")
 
-        // A second request in a task that already waits is news too.
         next.newestRequestIDs["A"] = "toolu_2"
         await harness.bridge.setSnapshot(next)
         await harness.bridge.signal(.tasks)
@@ -913,8 +998,6 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertEqual(awaited12, .notFound)
     }
 
-    /// A subscription in full detail (§15.24) reads the bridge's full conversation while a phone's beside it keeps its
-    /// own, and changes too large for one message go out as several events that, applied in order, are the change.
     func testAFullSubscriptionReadsItsOwnDetailAndLargeChangesGoInParts() async throws {
         let harness = try await ServerHarness()
         let phone = try await harness.authenticatedPhone()
@@ -954,8 +1037,6 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertEqual(events, 3)
     }
 
-    /// A change read while older turns load is not lost: the page goes first, then the changes to the
-    /// newer turns, and every change names only items the phone holds by then.
     func testAChangeReadWhileOlderTurnsLoadFollowsThePage() async throws {
         let harness = try await ServerHarness()
         let phone = try await harness.authenticatedPhone()
@@ -963,7 +1044,6 @@ final class RemoteServerTests: XCTestCase {
         await harness.bridge.setConversation(RemoteConversation(turns: turns), for: "A")
         await harness.send(#"{"id":"1","type":"subscribeTask","taskId":"A"}"#, on: phone)
         let page = try await phone.response("1")
-        // The conversation moves on, and the phone asks for older turns before the change is told.
         turns[13].items[1].text = "changed while loading"
         turns[13].items.insert(RemoteProtocolTests.item("i:new-before-answer"), at: 2)
         turns.append(RemoteProtocolTests.turn("t15", items: 2))
@@ -974,7 +1054,6 @@ final class RemoteServerTests: XCTestCase {
         var client = (older.items ?? []) + (page.items ?? [])
         client = RemoteProtocolTests.strictlyApplying(changes.changes ?? [], to: client)
         XCTAssertEqual(client, turns.flatMap(\.items))
-        // The change signal arriving late finds nothing more to send.
         await harness.bridge.signal(.conversation("A"))
         do {
             let after = try await phone.event(.conversation, after: changes.seq ?? 0, timeout: 0.3)
@@ -1020,7 +1099,6 @@ final class RemoteServerTests: XCTestCase {
         await harness.send(#"{"id":"6","type":"stopTurn","taskId":"B"}"#, on: phone)
         let awaited18 = try await phone.response("6").error?.code
         XCTAssertEqual(awaited18, .notRunning)
-        // A refusal says what it is about, to the phone and in the audit line, never with the value or the words.
         await harness.bridge.failNext(RemoteError(.notAllowed, "permissionMode has no such choice now",
                                                   reason: .setting, setting: "permissionMode"))
         await harness.send(#"{"id":"7","type":"createTask","projectId":"P","text":"Secret start","settings":{"permissionMode":"bypassPermissions"}}"#, on: phone)
@@ -1080,10 +1158,6 @@ final class RemoteServerTests: XCTestCase {
         await harness.server.shutdown(reason: "test")
     }
 
-    /// A choice that lets an agent act without asking takes the device's Terminal permission (§15.28). Without it, the
-    /// device's `confirmed` reaches the bridge as absent and the host's refusal names the permission instead, an allow for
-    /// the session never reaches the bridge, and the commands the bridge judges say the device may not elevate. With it,
-    /// all goes as before.
     func testChoicesThatLetAnAgentActWithoutAskingTakeTheDevicesTerminalPermission() async throws {
         let clock = RemoteTestClock()
         let harness = try await ServerHarness(clock: clock)
@@ -1154,12 +1228,6 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertEqual(awaited20, .rateLimited)
     }
 
-    // MARK: - Files (§15.22)
-
-    /// A phone reads a task's file only from the task's folders and outputs. A path outside them, a `..` that climbs out,
-    /// a link that points out, a folder, a FIFO, a folder whose name only starts like the task's and a file that is not
-    /// there all answer `notFound`, with no path in the answer. The audit log keeps, by the file's name only, every read
-    /// of a listed task that does not go on from the part before it and every refusal, the same line once a minute.
     func testATasksFilesAreReadFromItsFoldersAndOutputsOnly() async throws {
         let files = try TaskFiles()
         defer { files.remove() }
@@ -1175,7 +1243,6 @@ final class RemoteServerTests: XCTestCase {
         var sent = 0
         func ask(_ type: String, _ fields: String = "") async throws -> RemoteResponse {
             sent += 1
-            // Time enough for the rate limits to let each request through.
             clock.advance(by: 1)
             await harness.send(#"{"id":"r\#(sent)","type":"\#(type)"\#(fields)}"#, on: phone)
             return try await phone.response("r\(sent)")
@@ -1192,8 +1259,6 @@ final class RemoteServerTests: XCTestCase {
         let noTask = try await ask("taskOutputs", #","taskId":"Z""#)
         XCTAssertEqual(noTask.error?.code, .notFound)
 
-        // In the task's folder by a relative path, through a link that stays in it, in the project's other folder, and
-        // an output outside both.
         let notes = try await read("notes.txt")
         XCTAssertEqual(notes.data, Data("notes".utf8))
         XCTAssertEqual(notes.path, files.folder + "/notes.txt")
@@ -1217,7 +1282,6 @@ final class RemoteServerTests: XCTestCase {
         let past = try await read("notes.txt", offset: 6)
         XCTAssertEqual(past.error?.code, .badRequest)
 
-        // Anything else answers as a file that is not there would, and says nothing of where it looked.
         let refused = ["../outside/secret.txt", files.root + "/outside/secret.txt", "escape.txt", "docs", "pipe", "missing.txt",
                        files.root + "/project2/x.txt", "docs/../../outside/secret.txt", "/etc/passwd"]
         for path in refused {
@@ -1230,7 +1294,6 @@ final class RemoteServerTests: XCTestCase {
         let otherTask = try await read("notes.txt", task: "Z")
         XCTAssertEqual(otherTask.error?.code, .notFound)
 
-        // A file read in parts is one line; a read that starts elsewhere than where the last one ended is another.
         let whole = Data(repeating: 7, count: RemoteProtocol.maxReadPartBytes + 10)
         try whole.write(to: URL(filePath: files.folder + "/build.bin"))
         let first = try await read("build.bin")
@@ -1253,8 +1316,6 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertFalse(log.contains("remote-files-") || log.contains("outside") || log.contains("project"), log)
     }
 
-    /// A device's file reads carry at most 32 MiB at once and then 32 MiB per 10 s; past that a read answers
-    /// `rateLimited` until the budget refills. The file is sparse, so nothing fills the disk.
     func testFileReadsHaveAByteBudgetPerDevice() async throws {
         let files = try TaskFiles()
         defer { files.remove() }
@@ -1287,8 +1348,6 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertEqual(refilled.data?.count, RemoteProtocol.maxReadPartBytes, "A quarter of the window refills 8 MiB")
     }
 
-    /// A file is read in parts of at most 4 MiB that join into the whole file, up to 100 MiB; one byte more is too large.
-    /// The large files are sparse, so nothing fills the disk.
     func testAFileIsReadInPartsUpTo100MiB() throws {
         let files = try TaskFiles()
         defer { files.remove() }
@@ -1327,8 +1386,6 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertEqual(error.code, .tooLarge)
     }
 
-    /// A folder that is the person's home folder or holds it gives no files of its own; the task's outputs are still
-    /// served, and so is another folder of the task's below it.
     func testAFolderHoldingTheHomeFolderServesOnlyOutputs() throws {
         let files = try TaskFiles()
         defer { files.remove() }
@@ -1343,7 +1400,6 @@ final class RemoteServerTests: XCTestCase {
                                     outputs: [URL(filePath: files.summary)])
         XCTAssertEqual(code("outside/secret.txt", in: above), .notFound, "A folder above the home folder")
         XCTAssertNil(code(files.summary, in: above), "An output")
-        // A path a conversation writes from the home folder (`~/…`) is read from it, within the same folders.
         func fromHome(_ path: String) -> RemoteErrorCode? {
             guard case let .failure(error) = RemoteFileReader.read(path, offset: 0, in: files.scope, home: files.root) else { return nil }
             return error.code
@@ -1353,7 +1409,6 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertTrue(RemoteFileReader.isInside("/a/b/c", "/a/b"))
         XCTAssertFalse(RemoteFileReader.isInside("/a/bc", "/a/b"), "Whole path components")
         XCTAssertFalse(RemoteFileReader.isInside("/a/caf\u{E9}/x", "/a/cafe\u{301}"), "Byte for byte, not as Swift's strings compare")
-        // The same home folder by the data volume's path, which `realpath` keeps.
         let dataForm = "/System/Volumes/Data" + files.folder
         if FileManager.default.fileExists(atPath: dataForm) {
             let aliased = RemoteFileScope(folder: URL(filePath: dataForm, directoryHint: .isDirectory))
@@ -1361,8 +1416,6 @@ final class RemoteServerTests: XCTestCase {
         }
     }
 
-    /// An output is the file the task wrote at its path, not what a link put there since points at, and its folder's
-    /// links are followed: the answer names the folder as resolved.
     func testAnOutputIsReadInItsOwnPlaceOnly() throws {
         let files = try TaskFiles()
         defer { files.remove() }
@@ -1385,9 +1438,6 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertFalse(RemoteFileReader.allowsPage(swapped, in: scope))
     }
 
-    /// A file the task's conversation names is read wherever it is, by the spelling the conversation wrote or the
-    /// `/private` one, in its own place as an output is, but never where keys, sign-ins and apps' data are kept, even
-    /// through a link; an unnamed file beside it stays refused, the same as one that is not there.
     func testANamedFileIsReadWhereverItIsButNeverWhereKeysAreKept() throws {
         let files = try TaskFiles()
         defer { files.remove() }
@@ -1400,7 +1450,6 @@ final class RemoteServerTests: XCTestCase {
             try manager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data(text.utf8).write(to: url)
         }
-        // A named file whose place holds a link into the keys, and a folder that is a link to the home folder.
         try manager.createSymbolicLink(atPath: files.root + "/elsewhere/key.md", withDestinationPath: home + "/.ssh/id_ed25519")
         try manager.createSymbolicLink(atPath: files.root + "/viahome", withDestinationPath: home)
         let written = ["~/Documents/report.md", "../elsewhere/plan.md", "~/.ssh/id_ed25519", "~/Library/Keychains/login.keychain-db",
@@ -1416,7 +1465,6 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertEqual(try read(home + "/Documents/report.md").get().path, home + "/Documents/report.md")
         XCTAssertEqual(try read("../elsewhere/plan.md").get().path, files.root + "/elsewhere/plan.md", "As written, relative")
         XCTAssertEqual(try read(files.root + "/elsewhere/plan.md").get().data, Data("# Plan".utf8))
-        // `/private/var/…` named, `/var/…` asked for: the same file.
         XCTAssertTrue(files.root.hasPrefix("/private/var/"))
         XCTAssertEqual(try read(String(files.root.dropFirst("/private".count)) + "/elsewhere/plan.md").get().data, Data("# Plan".utf8))
         XCTAssertEqual(try read(files.root + "/viahome/Documents/report.md").get().path, home + "/Documents/report.md",
@@ -1430,19 +1478,16 @@ final class RemoteServerTests: XCTestCase {
             XCTAssertFalse(RemoteFileReader.allowsPage(RemoteFileReader.lexical(refused.replacing("~", with: home, maxReplacements: 1)),
                                                        in: scope, home: home), refused)
         }
-        // A descriptor's path reads as the file it is open on: never, whatever that file is.
         let key = try FileHandle(forReadingFrom: URL(filePath: home + "/.ssh/id_ed25519"))
         defer { try? key.close() }
         let byDescriptor = RemoteFileScope(folder: URL(filePath: files.folder, directoryHint: .isDirectory),
                                            named: RemoteNamedFiles(["/dev/fd/\(key.fileDescriptor)"]))
         guard case .failure = read("/dev/fd/\(key.fileDescriptor)", in: byDescriptor) else { return XCTFail("Read through /dev/fd") }
 
-        // A task in the home folder gives no files of its own, but what its conversation names is still read.
         let atHome = RemoteFileScope(folder: URL(filePath: home, directoryHint: .isDirectory), named: named)
         XCTAssertEqual(try read("Documents/report.md", in: atHome).get().data, Data("# Report".utf8))
         guard case .failure = read(files.root + "/elsewhere/unnamed.md", in: atHome) else { return XCTFail("Not named") }
 
-        // Where keys, sign-ins and apps' data are kept, by the text of a path whose folders' links are resolved.
         for withheld in ["/Users/me/.ssh/id_rsa", "/Users/me/.netrc", "/Users/me/.yardlet/remote/devices.json",
                          "/Users/me/Library/Application Support/Google/Chrome/Default/Cookies",
                          "/System/Volumes/Data/Users/me/.aws/credentials", "/private/var/folders/ab/cd1234/C/com.example/x",
@@ -1457,8 +1502,6 @@ final class RemoteServerTests: XCTestCase {
         }
     }
 
-    /// `relativePath` keeps what names, previews or writes back a task's file to `read`'s boundary: a file that is not
-    /// there is judged by where it would land, and a folder that holds the home folder has none.
     func testARelativePathStaysInsideTheTasksFolder() throws {
         let files = try TaskFiles()
         defer { files.remove() }
@@ -1484,10 +1527,6 @@ final class RemoteServerTests: XCTestCase {
                                                    home: files.folder), "A folder above the home folder")
     }
 
-    /// A save names a file below the task's working folder as its listing does, and `writePath` judges that by its text
-    /// before anything is looked up: never absolute, from home (`~`), through `..` or `.`, by an empty name or one
-    /// Windows reads as another, and never in a folder that is or holds the home folder. The rules are this platform's
-    /// with POSIX names compared byte for byte; Windows' are pure functions, so this Mac runs them too.
     func testAWritePathIsBelowTheTasksFolderByItsTextAlone() throws {
         let posix = PathRules.posix.comparingBytes
         func posixPath(_ path: String, in folder: String = "/work/app", home: String = "/Users/me") -> String? {
@@ -1503,7 +1542,6 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertNil(posixPath("main.swift", in: "/Users/me"), "The home folder itself")
         XCTAssertEqual(posixPath("main.swift", in: "/Users/me/app"), "main.swift")
         XCTAssertNil(posixPath("main.swift", in: "work/app"), "A folder that is not absolute")
-        // Byte for byte: the home folder's name in another composition is another folder.
         XCTAssertEqual(posixPath("x", in: "/Users/cafe\u{301}", home: "/Users/caf\u{E9}"), "x")
         XCTAssertTrue(RemoteFileReader.rules.comparesBytes)
 
@@ -1524,8 +1562,6 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertEqual(windowsPath("x", in: "C:\\Users\\e\u{301}", home: "C:\\Users\\\u{E9}"), "x", "Composition kept, as NTFS keeps it")
     }
 
-    /// `writeTarget` takes a regular file below the task's working folder by names that hold no link, the file's own
-    /// place included, and nothing else; the task's other folders and outputs are read, not written.
     func testAWriteTargetIsARegularFileOfTheWorkingFolderWithNoLink() throws {
         let files = try TaskFiles()
         defer { files.remove() }
@@ -1546,9 +1582,6 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertEqual(code(""), .badRequest)
     }
 
-    /// `writeFile` takes the device's Write files permission, checked when it arrives and held as a permit the bridge
-    /// checks before it writes. The snapshot offers it only beside the workspace listing. Its audit line names the task
-    /// and the outcome, never the file or what it holds.
     func testAWorkspaceFileIsWrittenOnlyWithTheDevicesWriteFilesPermission() async throws {
         let harness = try await ServerHarness()
         var snapshot = FakeBridge.snapshot
@@ -1598,12 +1631,6 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertFalse(log.contains("secret"), log)
     }
 
-    // MARK: - Browser tabs (§15.25)
-
-    /// A watched tab's frames: the first at once, the next only once the client acknowledged the last and the tab drew
-    /// something new, and a picture like the last never again. Input reaches the watched tab only, and the audit log
-    /// keeps its kind, never what was typed. Letting the tab go and closing the connection stop the frames and tell the
-    /// bridge, so the tab stops painting. A tab's acknowledgements and input have a rate of their own.
     func testAWatchedTabsFramesWaitForTheirAcknowledgementAndStopWithTheWatch() async throws {
         let clock = RemoteTestClock()
         let harness = try await ServerHarness(clock: clock)
@@ -1620,7 +1647,6 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertEqual(first.width, 640)
         XCTAssertEqual(first.viewportWidth, 1280)
 
-        // Drawn again before the first frame was acknowledged: nothing more is looked at or sent.
         await harness.bridge.setPicture(Data("two".utf8))
         await harness.bridge.signal(.tabPainted(taskID: "A", tabID: "T1"))
         try await Task.sleep(for: .milliseconds(150))
@@ -1632,7 +1658,6 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertEqual(second.frame, 2)
         XCTAssertEqual(second.image, Data("two".utf8))
 
-        // The same picture drawn again many times goes once; the looks come less and less often.
         await harness.send(#"{"id":"3","type":"tabFrameAck","taskId":"A","tabId":"T1","frame":2}"#, on: phone)
         let bytesBefore = phone.sentBytes
         let looksBefore = await harness.bridge.captures
@@ -1643,14 +1668,12 @@ final class RemoteServerTests: XCTestCase {
         }
         try await Task.sleep(for: .milliseconds(200))
         XCTAssertEqual(phone.events(.tabFrame).count, 2)
-        // Once the picture stays, a look at most every idle interval (0.08 s here), after two shorter ones.
         let looks = await harness.bridge.captures - looksBefore
         XCTAssertLessThanOrEqual(looks, Int(Date().timeIntervalSince(started) / 0.08) + 3,
                                  "a tab drawing the same picture is not looked at on every draw")
         XCTAssertLessThan(looks, 20)
         XCTAssertLessThan(phone.sentBytes - bytesBefore, 2_000, "nothing but acknowledgements' answers went out")
 
-        // Input reaches the watched tab only; a click needs its point.
         await harness.send(#"{"id":"4","type":"tabInput","taskId":"A","tabId":"T2","input":{"kind":"click","x":10,"y":10}}"#,
                            on: phone)
         let notWatched = try await phone.response("4").error?.code
@@ -1669,8 +1692,6 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertEqual(audit.map(\.type), ["watchTab", "tabInput", "tabInput", "tabInput"])
         XCTAssertEqual(audit.map(\.input), [nil, "click", "click", "text"])
         XCTAssertEqual(audit.map(\.result), ["ok", "notAllowed", "badRequest", "ok"])
-        // What the page copies after that input goes to this connection's clipboard alone; the audit log says a copy
-        // went, never what it was.
         let inputPermits = await harness.bridge.inputPermits
         let permit = try XCTUnwrap(inputPermits.last)
         await harness.bridge.signal(.tabCopied(taskID: "A", tabID: "T1", text: "sk-live-copied", permit: UUID()))
@@ -1685,14 +1706,12 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertFalse(log.contains("hunter2"), "what was typed is never logged")
         XCTAssertFalse(log.contains("sk-live-copied"), "nor what was copied")
 
-        // The list follows the task's tabs; a tab that closed has no more frames.
         await harness.bridge.setTabs([RemoteBrowserTab(tabId: "T2", title: "Docs", active: true)])
         await harness.bridge.signal(.browserTabs("A"))
         let changed = try await phone.event(.browserTabsChanged)
         XCTAssertEqual(changed.tabs?.map(\.tabId), ["T2"])
         try await waitUntilAsync { await harness.bridge.watchedTabs == [RemoteTabWatch(taskID: "A", tabID: nil)] }
 
-        // A tab's acknowledgements do not use up the other requests' rate.
         for index in 0..<40 {
             await harness.send(#"{"id":"ack\#(index)","type":"tabFrameAck","taskId":"A","tabId":"T2","frame":9}"#, on: phone)
         }
@@ -1713,7 +1732,6 @@ final class RemoteServerTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(phone.events(.tabFrame).count, framesBefore, "no frames once the tab is let go")
 
-        // Watching the same tab again starts no frame its last one was not acknowledged for.
         await harness.bridge.setTabs([RemoteBrowserTab(tabId: "T2", title: "Docs", active: true)])
         await harness.bridge.setPicture(Data("three".utf8))
         await harness.send(#"{"id":"w1","type":"watchTab","taskId":"A","tabId":"T2"}"#, on: phone)
@@ -1732,7 +1750,6 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertEqual(fourth.image, Data("four".utf8))
         await harness.send(#"{"id":"a4","type":"tabFrameAck","taskId":"A","tabId":"T2","frame":\#(fourth.frame ?? 0)}"#, on: phone)
 
-        // Letting the tab go does not wait for the input under way, which then sends nothing more.
         await harness.bridge.setDelays(input: .seconds(2))
         let reached = await harness.bridge.tabInputs.count
         await harness.send(#"{"id":"slow","type":"tabInput","taskId":"A","tabId":"T2","input":{"kind":"text","text":"abc"}}"#,
@@ -1745,7 +1762,6 @@ final class RemoteServerTests: XCTestCase {
         let permits = await harness.bridge.permitsAtEnd
         XCTAssertEqual(permits.count, reached + 1)
         XCTAssertEqual(permits.last, false, "the input saw its watch end")
-        // Input that comes after the watch ended reaches nothing.
         await harness.bridge.setDelays()
         await harness.send(#"{"id":"after","type":"tabInput","taskId":"A","tabId":"T2","input":{"kind":"text","text":"x"}}"#,
                            on: phone)
@@ -1754,7 +1770,6 @@ final class RemoteServerTests: XCTestCase {
         let reachedAfter = await harness.bridge.tabInputs.count
         XCTAssertEqual(reachedAfter, reached + 1)
 
-        // A phone's own size goes to the bridge with the watch; a size past the limits is refused.
         await harness.send(#"{"id":"vp","type":"watchTab","taskId":"A","tabId":"T2","viewport":{"width":390,"height":844,"mobile":true}}"#,
                            on: phone)
         _ = try await phone.response("vp")
@@ -1766,8 +1781,6 @@ final class RemoteServerTests: XCTestCase {
         let tooWide = try await phone.response("vp2").error?.code
         XCTAssertEqual(tooWide, .badRequest)
 
-        // A site's permission prompt is answered on the watched tab only, and only while that very prompt is up.
-        // The tab requests above used the connection's whole burst; a second later it has room again.
         clock.advance(by: 1)
         await harness.bridge.setTabs([RemoteBrowserTab(tabId: "T1", title: "Meet", active: true),
                                       RemoteBrowserTab(tabId: "T2", title: "Docs")])
@@ -1812,8 +1825,6 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertEqual(harness.audit.entries().filter { $0.type == "watchTab" && $0.task == "A" && $0.result == "ok" }.count, 1)
     }
 
-    /// A watch of a task's list alone (`listOnly`, §15.25): the tabs and their changes, read without opening saved tabs,
-    /// and no tab watched, pictured or driven.
     func testAListWatchFollowsTheTabsWithoutWatchingOne() async throws {
         let harness = try await ServerHarness()
         let phone = try await harness.authenticatedPhone()
@@ -1842,6 +1853,9 @@ final class RemoteServerTests: XCTestCase {
                            on: phone)
         let answered = try await phone.response("3").error?.code
         XCTAssertEqual(answered, .notAllowed, "nor answers a site's permission prompt")
+        await harness.send(#"{"id":"4","type":"takeTabControl","taskId":"A","tabId":"T3"}"#, on: phone)
+        let taken = try await phone.response("4").error?.code
+        XCTAssertEqual(taken, .notAllowed, "nor takes a tab from the agent")
         let inputs = await harness.bridge.tabInputs
         XCTAssertTrue(inputs.isEmpty)
     }
@@ -1854,8 +1868,6 @@ final class RemoteServerTests: XCTestCase {
         }
     }
 
-    /// Input waiting behind a slow page is bounded per connection, and a device removed ends its input under way before
-    /// its removal is saved (§15.25).
     func testWaitingInputIsBoundedAndARemovedDeviceEndsItsInput() async throws {
         let harness = try await ServerHarness()
         let phone = try await harness.authenticatedPhone()
@@ -1879,8 +1891,208 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertEqual(reached, 1, "nothing queued behind it went on")
     }
 
-    /// A watch that asks for two frames in flight gets the next frame before the last one is acknowledged, never a third;
-    /// an acknowledgement makes room again (§15.25).
+    func testConsecutiveScrollsQueuedBehindSlowInputMerge() async throws {
+        let harness = try await ServerHarness()
+        let phone = try await harness.authenticatedPhone()
+        await harness.send(#"{"id":"w","type":"watchTab","taskId":"A"}"#, on: phone)
+        _ = try await phone.response("w")
+        await harness.bridge.setDelays(input: .seconds(2))
+
+        await harness.send(#"{"id":"c","type":"tabInput","taskId":"A","tabId":"T1","input":{"kind":"click","x":1,"y":1}}"#, on: phone)
+        await harness.send(#"{"id":"s1","type":"tabInput","taskId":"A","tabId":"T1","input":{"kind":"scroll","x":5,"y":5,"deltaX":0,"deltaY":10}}"#, on: phone)
+        await harness.send(#"{"id":"s2","type":"tabInput","taskId":"A","tabId":"T1","input":{"kind":"scroll","x":5,"y":5,"deltaX":0,"deltaY":20}}"#, on: phone)
+        await harness.send(#"{"id":"s3","type":"tabInput","taskId":"A","tabId":"T1","input":{"kind":"scroll","x":5,"y":5,"deltaX":0,"deltaY":30}}"#, on: phone)
+
+        try await waitUntilAsync { await harness.bridge.tabInputs.count == 2 }
+        let s1 = try await phone.response("s1")
+        let s2 = try await phone.response("s2")
+        let s3 = try await phone.response("s3")
+        XCTAssertTrue(s1.ok, "original scroll answered with the bridge result")
+        XCTAssertTrue(s2.ok, "merged scroll answered with the bridge result")
+        XCTAssertTrue(s3.ok)
+        let inputs = await harness.bridge.tabInputs
+        XCTAssertEqual(inputs.count, 2, "three scrolls merged into one")
+        XCTAssertEqual(inputs[0].kind, .click)
+        XCTAssertEqual(inputs[1].kind, .scroll)
+        XCTAssertEqual(inputs[1].deltaY, 60, "deltas added up: 10 + 20 + 30")
+    }
+
+    func testNonScrollInputBreaksScrollMerge() async throws {
+        let harness = try await ServerHarness()
+        let phone = try await harness.authenticatedPhone()
+        await harness.send(#"{"id":"w","type":"watchTab","taskId":"A"}"#, on: phone)
+        _ = try await phone.response("w")
+        await harness.bridge.setDelays(input: .milliseconds(500))
+
+        await harness.send(#"{"id":"slow","type":"tabInput","taskId":"A","tabId":"T1","input":{"kind":"click","x":1,"y":1}}"#, on: phone)
+        await harness.send(#"{"id":"s1","type":"tabInput","taskId":"A","tabId":"T1","input":{"kind":"scroll","x":5,"y":5,"deltaX":0,"deltaY":10}}"#, on: phone)
+        await harness.send(#"{"id":"s2","type":"tabInput","taskId":"A","tabId":"T1","input":{"kind":"scroll","x":5,"y":5,"deltaX":0,"deltaY":20}}"#, on: phone)
+        await harness.send(#"{"id":"c","type":"tabInput","taskId":"A","tabId":"T1","input":{"kind":"click","x":2,"y":2}}"#, on: phone)
+        await harness.send(#"{"id":"s3","type":"tabInput","taskId":"A","tabId":"T1","input":{"kind":"scroll","x":5,"y":5,"deltaX":0,"deltaY":30}}"#, on: phone)
+        await harness.send(#"{"id":"s4","type":"tabInput","taskId":"A","tabId":"T1","input":{"kind":"scroll","x":5,"y":5,"deltaX":0,"deltaY":40}}"#, on: phone)
+
+        let slow = try await phone.response("slow")
+        let s1 = try await phone.response("s1")
+        let s2 = try await phone.response("s2")
+        let c = try await phone.response("c")
+        let s3 = try await phone.response("s3")
+        let s4 = try await phone.response("s4")
+        XCTAssertTrue(slow.ok)
+        XCTAssertTrue(s1.ok, "original scroll ok")
+        XCTAssertTrue(s2.ok, "merged scroll ok")
+        XCTAssertTrue(c.ok)
+        XCTAssertTrue(s3.ok, "second group original ok")
+        XCTAssertTrue(s4.ok, "second group merged ok")
+        let inputs = await harness.bridge.tabInputs
+        XCTAssertEqual(inputs.count, 4)
+        XCTAssertEqual(inputs[0].kind, .click)
+        XCTAssertEqual(inputs[1].kind, .scroll)
+        XCTAssertEqual(inputs[1].deltaY, 30, "s1 + s2 merged: 10 + 20")
+        XCTAssertEqual(inputs[2].kind, .click, "click boundary kept")
+        XCTAssertEqual(inputs[3].kind, .scroll)
+        XCTAssertEqual(inputs[3].deltaY, 70, "s3 + s4 merged: 30 + 40")
+    }
+
+    func testTabSwitchClearsScrollSlot() async throws {
+        let harness = try await ServerHarness()
+        let phone = try await harness.authenticatedPhone()
+        await harness.send(#"{"id":"w","type":"watchTab","taskId":"A","tabId":"T1"}"#, on: phone)
+        _ = try await phone.response("w")
+        await harness.bridge.setDelays(input: .seconds(1))
+
+        await harness.send(#"{"id":"c","type":"tabInput","taskId":"A","tabId":"T1","input":{"kind":"click","x":1,"y":1}}"#, on: phone)
+        await harness.send(#"{"id":"s1","type":"tabInput","taskId":"A","tabId":"T1","input":{"kind":"scroll","x":5,"y":5,"deltaX":0,"deltaY":100}}"#, on: phone)
+
+        await harness.bridge.setTabs([RemoteBrowserTab(tabId: "T1"), RemoteBrowserTab(tabId: "T2")])
+        await harness.send(#"{"id":"w2","type":"watchTab","taskId":"A","tabId":"T2"}"#, on: phone)
+        _ = try await phone.response("w2")
+
+        await harness.send(#"{"id":"s2","type":"tabInput","taskId":"A","tabId":"T2","input":{"kind":"scroll","x":5,"y":5,"deltaX":0,"deltaY":50}}"#, on: phone)
+
+        try await waitUntilAsync { await harness.bridge.tabInputs.count >= 2 }
+        let inputs = await harness.bridge.tabInputs
+        let scrolls = inputs.filter { $0.kind == .scroll }
+        XCTAssertTrue(scrolls.contains { $0.deltaY == 50 }, "the new tab got its own scroll")
+    }
+
+    func testTabFrameAckExemptionFromRateLimit() async throws {
+        let clock = RemoteTestClock()
+        let harness = try await ServerHarness(clock: clock)
+        let phone = try await harness.authenticatedPhone()
+        await harness.send(#"{"id":"w","type":"watchTab","taskId":"A","tabId":"T1","framesInFlight":2}"#, on: phone)
+        _ = try await phone.response("w")
+
+        var lastFrame = try await phone.event(.tabFrame)
+        for i in 1...65 {
+            let f = lastFrame.frame!
+            await harness.send(#"{"id":"a\#(i)","type":"tabFrameAck","taskId":"A","tabId":"T1","frame":\#(f)}"#, on: phone)
+            await harness.bridge.setPicture(Data("p\(i)".utf8))
+            await harness.bridge.signal(.tabPainted(taskID: "A", tabID: "T1"))
+            lastFrame = try await phone.event(.tabFrame, after: lastFrame.seq ?? 0)
+        }
+        await harness.send(#"{"id":"scroll","type":"tabInput","taskId":"A","tabId":"T1","input":{"kind":"scroll","x":5,"y":5,"deltaX":0,"deltaY":10}}"#, on: phone)
+        let scrollOk = try await phone.response("scroll").ok
+        XCTAssertTrue(scrollOk, "valid acks did not consume rate-limit tokens")
+
+        let staleFrame = lastFrame.frame!
+        await harness.send(#"{"id":"ackOnce","type":"tabFrameAck","taskId":"A","tabId":"T1","frame":\#(staleFrame)}"#, on: phone)
+        for i in 0..<65 {
+            await harness.send(#"{"id":"d\#(i)","type":"tabFrameAck","taskId":"A","tabId":"T1","frame":\#(staleFrame)}"#, on: phone)
+        }
+        let last = try await phone.response("d64")
+        XCTAssertEqual(last.error?.code, .rateLimited, "duplicate acks consume rate-limit tokens")
+    }
+
+    func testScrollsWithDifferentModifiersDoNotMerge() async throws {
+        let harness = try await ServerHarness()
+        let phone = try await harness.authenticatedPhone()
+        await harness.send(#"{"id":"w","type":"watchTab","taskId":"A"}"#, on: phone)
+        _ = try await phone.response("w")
+        await harness.bridge.setDelays(input: .milliseconds(500))
+
+        await harness.send(#"{"id":"c","type":"tabInput","taskId":"A","tabId":"T1","input":{"kind":"click","x":1,"y":1}}"#, on: phone)
+        await harness.send(#"{"id":"s1","type":"tabInput","taskId":"A","tabId":"T1","input":{"kind":"scroll","x":5,"y":5,"deltaX":0,"deltaY":10,"modifiers":["shift"]}}"#, on: phone)
+        await harness.send(#"{"id":"s2","type":"tabInput","taskId":"A","tabId":"T1","input":{"kind":"scroll","x":5,"y":5,"deltaX":0,"deltaY":20}}"#, on: phone)
+        await harness.send(#"{"id":"s3","type":"tabInput","taskId":"A","tabId":"T1","input":{"kind":"scroll","x":5,"y":5,"deltaX":0,"deltaY":30,"modifiers":["shift"]}}"#, on: phone)
+        await harness.send(#"{"id":"s4","type":"tabInput","taskId":"A","tabId":"T1","input":{"kind":"scroll","x":5,"y":5,"deltaX":0,"deltaY":40,"modifiers":["shift"]}}"#, on: phone)
+
+        try await waitUntilAsync { await harness.bridge.tabInputs.count == 4 }
+        let inputs = await harness.bridge.tabInputs
+        XCTAssertEqual(inputs[1].modifiers, ["shift"])
+        XCTAssertEqual(inputs[1].deltaY, 10, "shift scroll not merged with plain scroll")
+        XCTAssertNil(inputs[2].modifiers)
+        XCTAssertEqual(inputs[2].deltaY, 20, "plain scroll is its own slot")
+        XCTAssertEqual(inputs[3].modifiers, ["shift"])
+        XCTAssertEqual(inputs[3].deltaY, 70, "s3 + s4 same modifiers merged: 30 + 40")
+    }
+
+    func testScrollMergeCancellingToZeroSkipsBridgeCall() async throws {
+        let harness = try await ServerHarness()
+        let phone = try await harness.authenticatedPhone()
+        await harness.send(#"{"id":"w","type":"watchTab","taskId":"A"}"#, on: phone)
+        _ = try await phone.response("w")
+        await harness.bridge.setDelays(input: .seconds(1))
+
+        await harness.send(#"{"id":"c","type":"tabInput","taskId":"A","tabId":"T1","input":{"kind":"click","x":1,"y":1}}"#, on: phone)
+        await harness.send(#"{"id":"s1","type":"tabInput","taskId":"A","tabId":"T1","input":{"kind":"scroll","x":5,"y":5,"deltaX":0,"deltaY":100}}"#, on: phone)
+        await harness.send(#"{"id":"s2","type":"tabInput","taskId":"A","tabId":"T1","input":{"kind":"scroll","x":5,"y":5,"deltaX":0,"deltaY":-100}}"#, on: phone)
+
+        let c = try await phone.response("c")
+        let s1 = try await phone.response("s1")
+        let s2 = try await phone.response("s2")
+        XCTAssertTrue(c.ok)
+        XCTAssertTrue(s1.ok, "original scroll answered with success")
+        XCTAssertTrue(s2.ok, "merged scroll answered with success")
+        let inputs = await harness.bridge.tabInputs
+        XCTAssertEqual(inputs.count, 1, "zero-delta scroll did not call the bridge")
+        XCTAssertEqual(inputs[0].kind, .click)
+    }
+
+    func testZeroDeltaScrollWithRevokedPermitReportsError() async throws {
+        let harness = try await ServerHarness()
+        let phone = try await harness.authenticatedPhone()
+        await harness.send(#"{"id":"w","type":"watchTab","taskId":"A","tabId":"T1"}"#, on: phone)
+        _ = try await phone.response("w")
+        await harness.bridge.setDelays(input: .seconds(2))
+
+        await harness.send(#"{"id":"c","type":"tabInput","taskId":"A","tabId":"T1","input":{"kind":"click","x":1,"y":1}}"#, on: phone)
+        await harness.send(#"{"id":"s1","type":"tabInput","taskId":"A","tabId":"T1","input":{"kind":"scroll","x":5,"y":5,"deltaX":0,"deltaY":50}}"#, on: phone)
+        await harness.send(#"{"id":"s2","type":"tabInput","taskId":"A","tabId":"T1","input":{"kind":"scroll","x":5,"y":5,"deltaX":0,"deltaY":-50}}"#, on: phone)
+
+        await harness.bridge.setTabs([RemoteBrowserTab(tabId: "T1"), RemoteBrowserTab(tabId: "T2")])
+        await harness.send(#"{"id":"w2","type":"watchTab","taskId":"A","tabId":"T2"}"#, on: phone)
+        _ = try await phone.response("w2")
+
+        let s1 = try await phone.response("s1")
+        let s2 = try await phone.response("s2")
+        XCTAssertEqual(s1.error?.code, .notAllowed, "permit check runs before zero-delta bypass")
+        XCTAssertEqual(s2.error?.code, .notAllowed, "merged request also gets the permit error")
+        let scrollInputs = await harness.bridge.tabInputs.filter { $0.kind == .scroll }
+        XCTAssertEqual(scrollInputs.count, 0, "revoked permit prevented the bridge call")
+    }
+
+    func testBridgeErrorPropagatedToAllMergedScrollRequests() async throws {
+        let harness = try await ServerHarness()
+        let phone = try await harness.authenticatedPhone()
+        await harness.send(#"{"id":"w","type":"watchTab","taskId":"A"}"#, on: phone)
+        _ = try await phone.response("w")
+        await harness.bridge.setDelays(input: .seconds(1))
+
+        await harness.send(#"{"id":"c","type":"tabInput","taskId":"A","tabId":"T1","input":{"kind":"click","x":1,"y":1}}"#, on: phone)
+        await harness.send(#"{"id":"s1","type":"tabInput","taskId":"A","tabId":"T1","input":{"kind":"scroll","x":5,"y":5,"deltaX":0,"deltaY":10}}"#, on: phone)
+        await harness.send(#"{"id":"s2","type":"tabInput","taskId":"A","tabId":"T1","input":{"kind":"scroll","x":5,"y":5,"deltaX":0,"deltaY":20}}"#, on: phone)
+        await harness.send(#"{"id":"s3","type":"tabInput","taskId":"A","tabId":"T1","input":{"kind":"scroll","x":5,"y":5,"deltaX":0,"deltaY":30}}"#, on: phone)
+
+        await harness.bridge.setNextScrollError(RemoteError(.unavailable, "Page is unresponsive"))
+
+        let s1 = try await phone.response("s1")
+        let s2 = try await phone.response("s2")
+        let s3 = try await phone.response("s3")
+        XCTAssertEqual(s1.error?.code, .unavailable, "original scroll got the bridge error")
+        XCTAssertEqual(s2.error?.code, .unavailable, "first merged request got the same error")
+        XCTAssertEqual(s3.error?.code, .unavailable, "second merged request got the same error")
+    }
+
     func testAWatchCanHaveTwoFramesInFlight() async throws {
         let harness = try await ServerHarness()
         let phone = try await harness.authenticatedPhone()
@@ -1901,8 +2113,6 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertEqual(third.image, Data("three".utf8))
     }
 
-    /// Multiple watchers on the same tab give viewport priority to the most recently active watcher (watch or input),
-    /// so an idle phone does not shrink a desktop Mac watcher to 390px.
     func testMultipleWatchersPromoteMostRecentlyActiveViewport() async throws {
         let harness = try await ServerHarness()
         let phone = try await harness.authenticatedPhone()
@@ -1912,13 +2122,11 @@ final class RemoteServerTests: XCTestCase {
         let phoneViewport = RemoteTabViewport(width: 390, height: 844, mobile: true)
         try await waitUntilAsync { await harness.bridge.watchedTabs == [RemoteTabWatch(taskID: "A", tabID: "T1", viewport: phoneViewport)] }
 
-        // A desktop Mac starts watching the same tab: its viewport takes precedence over the earlier phone watch.
         await harness.send(#"{"id":"w2","type":"watchTab","taskId":"A","tabId":"T1","viewport":{"width":1200,"height":800,"mobile":false}}"#, on: mac)
         _ = try await mac.response("w2")
         let macViewport = RemoteTabViewport(width: 1200, height: 800, mobile: false)
         try await waitUntilAsync { await harness.bridge.watchedTabs == [RemoteTabWatch(taskID: "A", tabID: "T1", viewport: macViewport)] }
 
-        // Input from the phone promotes the phone's viewport; input from the Mac promotes the Mac's viewport again.
         await harness.send(#"{"id":"i1","type":"tabInput","taskId":"A","tabId":"T1","input":{"kind":"click","x":10,"y":10}}"#, on: phone)
         _ = try await phone.response("i1")
         try await waitUntilAsync { await harness.bridge.watchedTabs == [RemoteTabWatch(taskID: "A", tabID: "T1", viewport: phoneViewport)] }
@@ -1927,7 +2135,6 @@ final class RemoteServerTests: XCTestCase {
         _ = try await mac.response("i2")
         try await waitUntilAsync { await harness.bridge.watchedTabs == [RemoteTabWatch(taskID: "A", tabID: "T1", viewport: macViewport)] }
 
-        // Viewport fitting guards against zero/non-finite geometry and disables mobile emulation at tablet/desktop widths.
         XCTAssertNil(RemoteTabViewport.fitted(width: 0, height: 0, scale: 3))
         XCTAssertNil(RemoteTabViewport.fitted(width: 390, height: 0, scale: 3))
         XCTAssertNil(RemoteTabViewport.fitted(width: .nan, height: 844, scale: 3))
@@ -1938,19 +2145,23 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertEqual(narrow.maxHeight, 2_532)
         let tablet = try XCTUnwrap(RemoteTabViewport.fitted(width: 768, height: 1_024, scale: 2))
         XCTAssertEqual(tablet.viewport, RemoteTabViewport(width: 768, height: 1_024, mobile: false))
+        let desktop = try XCTUnwrap(RemoteTabViewportMode.desktop.sized(width: 390, height: 844, scale: 3, autoMobile: nil))
+        XCTAssertEqual(desktop.viewport, RemoteTabViewport(width: 1_280, height: 2_560, mobile: false))
+        XCTAssertEqual([desktop.maxWidth, desktop.maxHeight], [1_170, 2_532])
+        let mobile = try XCTUnwrap(RemoteTabViewportMode.mobile.sized(width: 1_024, height: 768, scale: 2, autoMobile: nil))
+        XCTAssertEqual(mobile.viewport, RemoteTabViewport(width: 390, height: 768, mobile: true))
+        XCTAssertEqual([mobile.maxWidth, mobile.maxHeight], [780, 1_536])
+        XCTAssertEqual(RemoteTabViewportMode.auto.sized(width: 390, height: 844, scale: 3, autoMobile: nil)?.viewport,
+                       narrow.viewport)
     }
 
-    /// Watching again while a look runs does not let the next look come sooner than the connection's pace (§15.25).
     func testWatchingAgainDoesNotSpeedUpTheLooks() async throws {
         let harness = try await ServerHarness { $0.tabFrameInterval = 0.5; $0.tabFrameIdleInterval = 1 }
         let phone = try await harness.authenticatedPhone()
-        // The first look stays under way until the tab is watched again: a look that ended first sent its frame, and
-        // the next would wait for that frame's acknowledgement, which the test's clock never lets run out.
         await harness.bridge.holdCaptures()
         await harness.send(#"{"id":"w0","type":"watchTab","taskId":"A","tabId":"T1"}"#, on: phone)
         _ = try await phone.response("w0")
         try await waitUntilAsync { await harness.bridge.captureStarts.count == 1 }
-        // Watched again during the look, twice, with new pictures to send.
         for index in 1...2 {
             await harness.bridge.setPicture(Data("p\(index)".utf8))
             await harness.send(#"{"id":"w\#(index)","type":"watchTab","taskId":"A","tabId":"T2"}"#, on: phone)
@@ -1960,13 +2171,10 @@ final class RemoteServerTests: XCTestCase {
         await harness.bridge.releaseCaptures()
         try await waitUntilAsync { await harness.bridge.captureStarts.count >= 2 }
         let starts = await harness.bridge.captureStarts
-        // The wait failed the test when the next look did not start; reading it would end the whole test process.
         guard starts.count >= 2 else { return }
         XCTAssertGreaterThanOrEqual(starts[1].timeIntervalSince(lookEnded), 0.45, "the next look waited for the pace")
     }
 
-    /// A connection that sends faster than the Mac handles its requests is closed once it holds the most messages the Mac
-    /// keeps for it, rather than queued without end (§7).
     func testAConnectionThatOutrunsTheMacIsClosed() async throws {
         let harness = try await ServerHarness()
         let phone = try await harness.authenticatedPhone()
@@ -2028,7 +2236,6 @@ final class RemoteServerTests: XCTestCase {
         guard case let .refused(refused, code) = again else { return XCTFail("A removed key connected") }
         XCTAssertEqual(refused.error?.code, .unknownDevice)
         XCTAssertEqual(code, .revoked)
-        // Nor does the secret it spent pair the same key again.
         let repaired = await harness.server.acceptHandshake(pairing, publicKey: key, channel: TestChannel(), path: .local)
         guard case let .refused(stillRefused, _) = repaired else { return XCTFail("A removed key paired again") }
         XCTAssertEqual(stillRefused.error?.code, .pairingUnavailable)
@@ -2046,7 +2253,6 @@ final class RemoteServerTests: XCTestCase {
     func testTooManyConnectionsAreTurnedAway() async throws {
         let clock = RemoteTestClock()
         let harness = try await ServerHarness(clock: clock)
-        // Unproven connections make room for a new one: the oldest closes.
         var waiting: [TestChannel] = []
         for _ in 0..<8 {
             waiting.append(try await harness.authenticatedPhone(proving: false))
@@ -2055,7 +2261,6 @@ final class RemoteServerTests: XCTestCase {
         _ = try await harness.authenticatedPhone(proving: false)
         try await waiting[0].waitUntilClosed(.unavailable)
         XCTAssertFalse(waiting[1].isClosed)
-        // Eight proven ones turn the next one away.
         for _ in 0..<8 { _ = try await harness.authenticatedPhone() }
         let key = Data(RemoteRandom.bytes(32))
         _ = await harness.devices.addSecure(name: "Ninth", publicKey: key, platform: nil)
@@ -2071,7 +2276,6 @@ final class RemoteServerTests: XCTestCase {
         let allDevices = await harness.devices.all()
         let device = try XCTUnwrap(allDevices.first)
 
-        // Reading is open to any paired device; writable reflects the device's settings permission.
         await harness.send(#"{"id":"read-1","type":"hostSettings","watching":true}"#, on: phone)
         let firstRead = try await phone.response("read-1")
         XCTAssertTrue(firstRead.ok)
@@ -2080,7 +2284,6 @@ final class RemoteServerTests: XCTestCase {
         let watches = await harness.bridge.watchesHostSettings
         XCTAssertTrue(watches)
 
-        // Without the settings permission, every mutation is refused before reaching the bridge.
         await harness.send(#"{"id":"set-denied","type":"setHostSetting","setting":"follow_up_behavior","value":"steer"}"#, on: phone)
         let setDenied = try await phone.response("set-denied")
         XCTAssertFalse(setDenied.ok)
@@ -2103,7 +2306,6 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertEqual(bridgeInstructions, "Prefer small changes.")
         XCTAssertTrue(bridgeCLIActions.isEmpty)
 
-        // Audit log records the setting/action ID, never values or instruction text.
         let deniedAudit = harness.audit.entries().filter { $0.result == "notAllowed" }
         XCTAssertEqual(deniedAudit.map(\.type), ["setHostSetting", "saveHostInstructions", "hostCLIUpdate"])
         XCTAssertEqual(deniedAudit.map(\.setting), ["follow_up_behavior", "yardlet_instructions", "check:codex"])
@@ -2111,7 +2313,6 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertFalse(auditRaw.contains("steer"))
         XCTAssertFalse(auditRaw.contains("Secret rule"))
 
-        // Granting the settings permission notifies watching clients and allows changes.
         try await harness.server.setPermission(.settings, allowed: true, for: device.id)
         _ = try await phone.event(.hostSettingsChanged)
 
@@ -2143,7 +2344,6 @@ final class RemoteServerTests: XCTestCase {
         let auditRawAfter = (try? String(contentsOf: harness.auditURL, encoding: .utf8)) ?? ""
         XCTAssertFalse(auditRawAfter.contains("Keep tests fast."))
 
-        // Closing the sheet stops watching.
         await harness.send(#"{"id":"unwatch","type":"hostSettings","watching":false}"#, on: phone)
         let unwatched = try await phone.response("unwatch")
         XCTAssertTrue(unwatched.ok)
@@ -2282,7 +2482,6 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertEqual(harness.audit.entries().filter { $0.type == "connectorSetup" && $0.result == "ok" }.map(\.input),
                        [operationID], "Polling does not add repeated audit lines")
 
-        // A device permission change cancels every setup belonging to its connections.
         for device in devices { try await harness.server.setPermission(.settings, allowed: false, for: device.id) }
         try await waitUntil { await harness.bridge.cancelledConnectorSetupOwners.contains(owner) }
         let afterRevocation = try await ask(.init(action: .poll, operationID: operationID), on: client)
@@ -2318,9 +2517,109 @@ final class RemoteServerTests: XCTestCase {
     }
 }
 
-// MARK: - Harness
+extension RemoteServerTests {
+    func testAResentMessageRunsOnceUntilADayHasPassed() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "remote-sent-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appending(path: "sent-messages.json")
+        let clock = RemoteTestClock()
+        let devices = RemoteDeviceStore(fileURL: nil)
+        let key = Data(RemoteRandom.bytes(32))
+        func send(_ requestID: String, task: String = "A", message: String?, on harness: ServerHarness,
+                  phone: TestChannel) async throws -> RemoteResponse {
+            let request = RemoteRequest.sendMessage(taskID: task, text: "Run the tests", clientMessageID: message)
+            await harness.server.receive(RemoteRequestEnvelope(id: requestID, request: request).encoded(),
+                                         on: try XCTUnwrap(phone.id))
+            return try await phone.response(requestID)
+        }
+        func sentCount(_ harness: ServerHarness) async -> Int {
+            await harness.bridge.commands.filter { if case .sendMessage = $0 { true } else { false } }.count
+        }
 
-/// A clock tests move by hand.
+        let first = try await ServerHarness(clock: clock, devices: devices) { $0.sentMessagesFile = file }
+        let phone = try await first.authenticatedPhone(key: key)
+        let plain = try await send("s", message: nil, on: first, phone: phone)
+        XCTAssertNil(plain.clientMessageIds)
+        await first.server.receive(RemoteRequestEnvelope(id: "snap", request: .snapshot).encoded(), on: try XCTUnwrap(phone.id))
+        let advertised = try await phone.response("snap")
+        XCTAssertEqual(advertised.clientMessageIds, true)
+        let answer1 = try await send("1", message: "m1", on: first, phone: phone)
+        XCTAssertTrue(answer1.ok)
+        let answer2 = try await send("2", message: "m1", on: first, phone: phone)
+        XCTAssertTrue(answer2.ok)
+        let answer3 = try await send("3", task: "B", message: "m1", on: first, phone: phone)
+        XCTAssertTrue(answer3.ok)
+        let afterResend = await sentCount(first)
+        XCTAssertEqual(afterResend, 3)
+        XCTAssertEqual(first.audit.entries().filter { $0.type == "sendMessage" }.map(\.result), ["ok", "ok", "resent", "ok"])
+
+        await first.bridge.failNext(RemoteError(.busy))
+        let answer4 = try await send("4", message: "m2", on: first, phone: phone)
+        XCTAssertFalse(answer4.ok)
+        let answer5 = try await send("5", message: "m2", on: first, phone: phone)
+        XCTAssertTrue(answer5.ok)
+        let afterRetry = await sentCount(first)
+        XCTAssertEqual(afterRetry, 5)
+
+        let restarted = try await ServerHarness(clock: clock, devices: devices) { $0.sentMessagesFile = file }
+        let again = try await restarted.authenticatedPhone(key: key)
+        let answer6 = try await send("6", message: "m1", on: restarted, phone: again)
+        XCTAssertTrue(answer6.ok)
+        let afterRestart = await sentCount(restarted)
+        XCTAssertEqual(afterRestart, 0)
+        clock.advance(by: RemoteSentMessages.lifetime)
+        let answer7 = try await send("7", message: "m1", on: restarted, phone: again)
+        XCTAssertTrue(answer7.ok)
+        let afterADay = await sentCount(restarted)
+        XCTAssertEqual(afterADay, 1)
+        let saved = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertFalse(saved.contains("Run the tests"))
+    }
+
+    func testPingIsAnsweredOnceWhileAnEarlierRequestWaitsAndAResendWaitsForTheFirst() async throws {
+        let harness = try await ServerHarness()
+        let gate = PermissionPersistenceGate()
+        await gate.arm()
+        await harness.bridge.setPerformGate(gate)
+        await harness.bridge.failNext(RemoteError(.busy))
+        let key = Data(RemoteRandom.bytes(32))
+        let first = try await harness.authenticatedPhone(key: key)
+        let second = try await harness.authenticatedPhone(key: key)
+        let firstID = try XCTUnwrap(first.id)
+        let secondID = try XCTUnwrap(second.id)
+        let message = RemoteRequest.sendMessage(taskID: "A", text: "Run the tests", clientMessageID: "m1")
+        await harness.server.receive(RemoteRequestEnvelope(id: "first", request: message).encoded(), on: firstID)
+        try await waitUntil { await gate.isWaiting }
+        await harness.server.receive(RemoteRequestEnvelope(id: "resent", request: message).encoded(), on: secondID)
+        await harness.server.receive(RemoteRequestEnvelope(id: "ping", request: .ping).encoded(), on: secondID)
+        let pong = try await second.response("ping")
+        XCTAssertEqual(pong.pong, true)
+        let pings = (0..<40).map { "p\($0)" }
+        for ping in pings {
+            await harness.server.receive(RemoteRequestEnvelope(id: ping, request: .ping).encoded(), on: firstID)
+        }
+        XCTAssertFalse(first.isClosed)
+        XCTAssertTrue(first.responses.contains { $0.re == "p0" && $0.pong == true })
+        XCTAssertTrue(first.responses.contains { $0.re == "p39" && $0.error?.code == .rateLimited })
+        XCTAssertFalse(first.responses.contains { $0.re == "first" })
+        XCTAssertFalse(second.responses.contains { $0.re == "resent" })
+
+        await gate.release()
+        let refused = try await first.response("first")
+        XCTAssertEqual(refused.error?.code, .busy)
+        let waited = try await second.response("resent")
+        XCTAssertEqual(waited.error?.code, .busy)
+        await harness.server.receive(RemoteRequestEnvelope(id: "retry", request: message).encoded(), on: secondID)
+        let retried = try await second.response("retry")
+        XCTAssertTrue(retried.ok)
+        let sent = await harness.bridge.commands.filter { if case .sendMessage = $0 { true } else { false } }
+        XCTAssertEqual(sent.count, 2)
+        for ping in pings {
+            XCTAssertEqual(first.responses.filter { $0.re == ping }.count, 1, ping)
+        }
+    }
+}
+
 final class RemoteTestClock: @unchecked Sendable {
     private let lock = NSLock()
     private var current = Date(timeIntervalSince1970: 1_792_158_000)
@@ -2329,7 +2628,6 @@ final class RemoteTestClock: @unchecked Sendable {
     func advance(by seconds: TimeInterval) { lock.withLock { current = current.addingTimeInterval(seconds) } }
 }
 
-/// A channel the test reads: every text the server sent, and how it closed.
 final class TestChannel: RemoteChannel, @unchecked Sendable {
     private let lock = NSLock()
     private var texts: [String] = []
@@ -2354,13 +2652,14 @@ final class TestChannel: RemoteChannel, @unchecked Sendable {
         }
     }
 
-    /// Every event of that name received so far, in order.
+    var responses: [RemoteResponse] { decoded(RemoteResponse.self) }
+
     func events(_ name: RemoteEvent.Name) -> [RemoteEvent] {
         decoded(RemoteEvent.self).filter { $0.event == name }
     }
 
-    /// The bytes the server sent so far.
     var sentBytes: Int { lock.withLock { texts.reduce(0) { $0 + $1.utf8.count } } }
+    var sentTexts: [String] { lock.withLock { texts } }
 
     func waitUntilClosed(_ code: RemoteCloseCode, timeout: TimeInterval = testWaitLimitSeconds) async throws {
         let closed = try await waitFor(timeout: timeout, "close") { self.lock.withLock { self.closeCode } }
@@ -2422,7 +2721,6 @@ actor FakeBridge: RemoteBridge {
     }
     func terminalPermit(_ id: String) -> RemoteTerminalPermit? { terminalPermits[id] }
     private(set) var detachedTerminals: [String] = []
-    /// Kept with no connection's output: a detach for an older permit, arriving after a newer attach, leaves it attached.
     func isDetached(_ id: String) -> Bool { terminalPermits[id] != nil && terminalSinks[id] == nil }
     func detachTerminal(taskID: String, terminalID: String, permit: RemoteTerminalPermit,
                         ended: @escaping @Sendable () async -> Void) async {
@@ -2478,22 +2776,17 @@ actor FakeBridge: RemoteBridge {
     private var details: [String: RemoteItemDetail] = [:]
     private var fileScopes: [String: RemoteFileScope] = [:]
     private var outputs: [String: [RemoteOutput]] = [:]
-    /// Task A's browser tabs (§15.25), the picture a capture returns, and what reached them.
     private var tabs: [RemoteBrowserTab] = [RemoteBrowserTab(tabId: "T1", title: "Sign in", active: true),
                                             RemoteBrowserTab(tabId: "T2", title: "Docs")]
     var picture = Data("one".utf8)
     private(set) var watchedTabs: Set<RemoteTabWatch> = []
     private(set) var captures = 0
-    /// When each capture began, and the captures held until the test lets them finish (`holdCaptures`).
     private(set) var captureStarts: [Date] = []
     private var heldCaptures: [CheckedContinuation<Void, Never>]?
     private(set) var tabInputs: [RemoteTabInput] = []
-    /// The watch each input came under (`RemoteTabPermit.id`).
     private(set) var inputPermits: [UUID] = []
-    /// How long an input takes, and whether its permit still held when it was done.
     var inputDelay: Duration = .zero
     private(set) var permitsAtEnd: [Bool] = []
-    /// How long listing a task's tabs takes (holding the connection's requests up meanwhile).
     var listDelay: Duration = .zero
     private var listGate: PermissionPersistenceGate?
     func setListGate(_ gate: PermissionPersistenceGate) { listGate = gate }
@@ -2516,10 +2809,14 @@ actor FakeBridge: RemoteBridge {
         return .success(facts)
     }
     func setWatchedTasks(_ taskIDs: Set<String>) { watchedTasks = taskIDs }
-    func perform(_ command: RemoteCommand) -> RemoteError? {
+    private var performGate: PermissionPersistenceGate?
+    func setPerformGate(_ gate: PermissionPersistenceGate) { performGate = gate }
+    func perform(_ command: RemoteCommand) async -> RemoteError? {
+        let failure = nextFailure
+        nextFailure = nil
+        await performGate?.waitIfArmed()
         commands.append(command)
-        defer { nextFailure = nil }
-        return nextFailure
+        return failure
     }
 
     func saveScheduledTask(scheduleID: String?, definition: Data, settings: [String: String], confirmed: Bool) -> Result<String, RemoteError> {
@@ -2543,8 +2840,6 @@ actor FakeBridge: RemoteBridge {
         confirming(value, confirmed).map { .failure($0) } ?? .success([])
     }
 
-    /// The `confirmed` each choice reached the bridge with. Bypass permissions without it is refused, as the host's own
-    /// check refuses it (§15.16).
     private(set) var confirmations: [Bool] = []
     private func confirming(_ value: String?, _ confirmed: Bool) -> RemoteError? {
         confirmations.append(confirmed)
@@ -2552,7 +2847,6 @@ actor FakeBridge: RemoteBridge {
         return RemoteError(.notAllowed, "Confirm it first", reason: .confirmation, setting: "permissionMode")
     }
 
-    /// Until a task is given files, the bridge answers no files at all (§15.22).
     func taskOutputs(taskID: String) -> Result<[RemoteOutput], RemoteError> {
         guard !fileScopes.isEmpty else { return .failure(RemoteError(.unavailable)) }
         return outputs[taskID].map { .success($0) } ?? .failure(RemoteError(.notFound))
@@ -2561,7 +2855,6 @@ actor FakeBridge: RemoteBridge {
         guard !fileScopes.isEmpty else { return .failure(RemoteError(.unavailable)) }
         return fileScopes[taskID].map { .success($0) } ?? .failure(RemoteError(.notFound))
     }
-    /// The saves that reached the bridge (§15.27), and whether each one's permit held there.
     struct Write: Sendable { var path: String; var data: Data; var permitHeld: Bool }
     private(set) var writes: [Write] = []
     func writeFile(taskID: String, path: String, data: Data, sha256: String, permit: RemoteFileWritePermit) -> RemoteError? {
@@ -2575,7 +2868,6 @@ actor FakeBridge: RemoteBridge {
         if listDelay > .zero { try? await Task.sleep(for: listDelay) }
         return taskID == "A" ? .success(tabs) : taskID == "B" ? .success([]) : .failure(RemoteError(.notFound))
     }
-    /// Lists for a watch of the list alone, which opens no saved tab.
     private(set) var unopenedLists = 0
     func browserTabList(taskID: String) async -> Result<[RemoteBrowserTab], RemoteError> {
         unopenedLists += 1
@@ -2589,18 +2881,23 @@ actor FakeBridge: RemoteBridge {
         return .success(RemoteTabFrame(image: picture, width: maxWidth, height: maxWidth / 2, viewportWidth: 1280,
                                        viewportHeight: 640))
     }
+    var nextInputError: RemoteError?
+    var nextScrollError: RemoteError?
     func tabInput(taskID: String, tabID: String, input: RemoteTabInput, permit: RemoteTabPermit) async -> RemoteError? {
         tabInputs.append(input)
         inputPermits.append(permit.id)
         if inputDelay > .zero { try? await Task.sleep(for: inputDelay) }
         permitsAtEnd.append(permit.isValid)
-        return nil
+        if input.kind == .scroll, let error = nextScrollError { nextScrollError = nil; return error }
+        defer { nextInputError = nil }
+        return nextInputError
     }
     func setDelays(input: Duration = .zero, list: Duration = .zero) {
         inputDelay = input
         listDelay = list
     }
-    /// Captures from now on wait, under way, until `releaseCaptures`.
+    func setNextInputError(_ error: RemoteError) { nextInputError = error }
+    func setNextScrollError(_ error: RemoteError) { nextScrollError = error }
     func holdCaptures() { heldCaptures = heldCaptures ?? [] }
     func releaseCaptures() {
         let held = heldCaptures ?? []
@@ -2609,7 +2906,6 @@ actor FakeBridge: RemoteBridge {
     }
     func setTabs(_ tabs: [RemoteBrowserTab]) { self.tabs = tabs }
     func setPicture(_ picture: Data) { self.picture = picture }
-    /// Tab T1's permission prompt, until it is answered, and the answers that reached it.
     private var tabPermission: RemoteTabPermission? = RemoteTabPermission(prompt: 7, origin: "https://meet.google.com",
                                                                           permissions: ["camera", "microphone"])
     private(set) var permissionAnswers: [RemoteTabPermissionAnswer] = []
@@ -2731,11 +3027,7 @@ actor FakeBridge: RemoteBridge {
     }
 }
 
-/// A task's folders on disk (§15.22): `project` is its folder, `other` the project's other folder and
-/// `outside/summary.pdf` its output. Beside them: a secret, a folder whose name starts like the task's, a link out
-/// and a FIFO.
 struct TaskFiles {
-    /// With every link resolved: the temporary folder is behind one (/var is /private/var).
     let root: String
     var folder: String { root + "/project" }
     var summary: String { root + "/outside/summary.pdf" }
@@ -2772,7 +3064,6 @@ struct ServerHarness {
     let audit: RemoteAuditLog
     let auditURL: URL
 
-    /// `serving` puts another bridge (the fixture's) behind the server in place of `bridge`.
     init(clock: RemoteTestClock = RemoteTestClock(), serving other: (any RemoteBridge)? = nil,
          devices: RemoteDeviceStore = RemoteDeviceStore(fileURL: nil),
          configure: (inout RemoteServer.Configuration) -> Void = { _ in }) async throws {
@@ -2798,8 +3089,6 @@ struct ServerHarness {
         await server.receive(Data(text.utf8), on: id)
     }
 
-    /// A paired phone's connection, handed over as its handshake would. `proving` sends its first message,
-    /// which makes the connection count as the device's.
     func authenticatedPhone(proving: Bool = true, key: Data = Data(RemoteRandom.bytes(32))) async throws -> TestChannel {
         _ = await devices.addSecure(name: "Phone", publicKey: key, platform: nil)
         let phone = TestChannel()
@@ -2816,7 +3105,6 @@ struct ServerHarness {
     }
 }
 
-/// Records notifications from the server actor without imposing a delivery queue of its own.
 final class PermissionEvents: @unchecked Sendable {
     struct Value: Equatable { var device: String; var permissions: RemoteDevicePermissions }
     private let lock = NSLock()
@@ -2827,7 +3115,6 @@ final class PermissionEvents: @unchecked Sendable {
     }
 }
 
-/// A storage boundary held by the test, so authorization is checked while a real writer is pending.
 actor PermissionPersistenceGate {
     private var armed = false
     private var continuation: CheckedContinuation<Void, Never>?
@@ -2841,7 +3128,6 @@ actor PermissionPersistenceGate {
     func release() { continuation?.resume(); continuation = nil }
 }
 
-/// Holds an actual synchronous persistence phase without holding the intent-map lock.
 private final class PermissionCommitGate: @unchecked Sendable {
     private let condition = NSCondition()
     private var armed = false

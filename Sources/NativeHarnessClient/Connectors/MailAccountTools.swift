@@ -1,11 +1,6 @@
 import Foundation
 import YardletAgentTools
 
-/// The tools a mail account added with a password (`LocalConnectorService.imapMail`) offers agents,
-/// over the mailbox's own transport for it (`IMAPMailTransport`). Names and arguments follow
-/// Yardlet's Outlook mail tools where the two mean the same, so a model uses every mailbox alike. Each
-/// reaches a harness under the account's slug (`mail_search_messages`). Sending asks the person before
-/// every call through the harness's own approval (`approvalRequired`); there is no delete.
 enum MailAccountToolCatalog {
     static let searchMessages = "search_messages"
     static let getMessage = "get_message"
@@ -28,8 +23,9 @@ enum MailAccountToolCatalog {
                         "pageToken": Schema.string("nextPageToken from the previous page.")
                     ], readOnly: true),
         Schema.tool(getMessage, "Get message",
-                    "Reads one message: headers, body as text, and its attachments' names and sizes.",
-                    properties: ["messageId": Schema.string("The message's ID, from search_messages.")],
+                    "Reads a message and lists its attachments. Give attachmentId to save one and return its local path.",
+                    properties: ["messageId": Schema.string("The message's ID, from search_messages."),
+                                 "attachmentId": Schema.string("An attachment ID listed by this tool.")],
                     required: ["messageId"], readOnly: true),
         Schema.tool(listFolders, "List folders",
                     "Lists the account's folders with their IDs, what each is for (inbox, sent, drafts, archive, spam, "
@@ -54,21 +50,16 @@ enum MailAccountToolCatalog {
     ]
 }
 
-/// Runs one mail account tool call through the account's transport and answers with compact JSON text.
-/// Arguments are checked first; a mistake the model can fix is an error result, and the server's own
-/// failures (`MailFailure`) are the caller's to report. A message read here is not marked read.
 struct MailAccountToolRunner {
     let transport: IMAPMailTransport
     let account: MailAccount
-    /// The calling task's folders, where attachments may come from besides the person's own
-    /// (`GmailAttachmentFiles`).
     var taskFolders: [URL] = []
+    var taskID: UUID?
 
     typealias Problem = ConnectorToolArguments.Problem
     private typealias Arguments = ConnectorToolArguments
     private typealias Catalog = MailAccountToolCatalog
 
-    /// A body is cut here, as Gmail's and Outlook's are.
     static let bodyLimit = 40_000
 
     func call(_ name: String, _ arguments: ToolJSON) async throws -> AgentToolResult {
@@ -113,6 +104,12 @@ struct MailAccountToolRunner {
 
     private func message(_ arguments: [String: ToolJSON]) async throws -> ToolJSON {
         let id = try Arguments.required(arguments, "messageId")
+        if let requested = arguments["attachmentId"], requested != .null {
+            let attachmentID = try Arguments.required(arguments, "attachmentId")
+            guard let taskID else { throw Problem.invalid("Downloading an attachment requires a calling task.") }
+            let file = try await transport.session.attachment(attachmentID, in: id)
+            return try MailAttachmentDownload.save(file.data, filename: file.filename, mimeType: file.mimeType, taskID: taskID)
+        }
         let thread = try await transport.thread(id)
         return .object(["messages": .array(thread.messages.map { message in
             var fields: [String: ToolJSON] = [
@@ -130,7 +127,8 @@ struct MailAccountToolRunner {
             if !message.cc.isEmpty { fields["cc"] = .array(message.cc.map { .string(MailComposition.formatted($0)) }) }
             if !message.attachments.isEmpty {
                 fields["attachments"] = .array(message.attachments.map {
-                    .object(["name": .string($0.name), "size": .integer(Int64($0.size)), "mimeType": .string($0.mimeType)])
+                    .object(["attachmentId": .string($0.id), "filename": .string($0.name), "name": .string($0.name),
+                             "size": .integer(Int64($0.size)), "mimeType": .string($0.mimeType)])
                 })
             }
             return .object(fields)
@@ -180,12 +178,10 @@ struct MailAccountToolRunner {
         return .object(answer)
     }
 
-    /// Each attached file's name and size, as Gmail's tools answer them.
     static func attached(_ files: [GmailAttachmentFiles.Checked]) -> ToolJSON {
         .array(files.map { .object(["filename": .string($0.name), "size": .integer(Int64($0.size))]) })
     }
 
-    /// What a draft holds, for the request card before it is sent (`MailDraftApproval`).
     func draftPreview(_ arguments: [String: ToolJSON]) async throws -> MailDraftPreview? {
         try await transport.thread(try Arguments.required(arguments, "draftId")).messages.last.map(MailDraftPreview.init)
     }

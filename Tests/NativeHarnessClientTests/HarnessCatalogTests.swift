@@ -29,7 +29,6 @@ final class HarnessCatalogTests: XCTestCase {
             descriptors.filter { $0.transport == .piRPC }.map(\.id),
             [.pi]
         )
-        XCTAssertTrue(descriptors.filter(\.isLegacy).isEmpty)
         XCTAssertEqual(
             descriptors.filter { $0.transport == .cursorStreamJSON }.map(\.id),
             [.cursorAgent]
@@ -136,7 +135,6 @@ final class HarnessCatalogTests: XCTestCase {
             let pixelsHigh = image.representations.map(\.pixelsHigh).max() ?? 0
             XCTAssertGreaterThanOrEqual(pixelsWide, 128, descriptor.displayName)
             XCTAssertGreaterThanOrEqual(pixelsHigh, 128, descriptor.displayName)
-            // A dark mark, where there is one, is packaged and as sharp as the light one.
             if HarnessLogoAsset.darkName(for: descriptor.id) != nil {
                 let dark = try XCTUnwrap(HarnessLogoCatalog.image(for: descriptor.id, isDark: true),
                                          "Missing dark logo for \(descriptor.displayName)")

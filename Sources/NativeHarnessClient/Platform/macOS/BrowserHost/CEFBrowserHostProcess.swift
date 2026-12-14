@@ -4,10 +4,6 @@ import Foundation
 import IOSurface
 import YardletSurfacePort
 
-/// Where the browser keeps its data. Everything Chromium writes stays under
-/// `~/Library/Application Support/Yardlet/Browser`: the shared profile in `Default`, tasks' own profiles
-/// in `Task-<key>` (`BrowserTaskProfiles`), Chromium's own per-user files (it also writes outside its
-/// cache paths) in `Home`, and logs in `Logs`.
 struct BrowserHostPaths: Sendable {
     let root: URL
     var profile: URL { root.appending(path: "Default", directoryHint: .isDirectory) }
@@ -26,10 +22,6 @@ struct BrowserHostPaths: Sendable {
         )
     }
 
-    /// Makes `directory` and gives its real path: absolute, through every link (`/tmp` is `/private/tmp`), without a
-    /// trailing slash. Chromium stops its process at once when it cannot create a cache folder, and opens a profile
-    /// on disk only inside the root cache, so the host gets folders that exist, named as Chromium resolves them, and
-    /// one that cannot be made is an error that names it.
     static func makeDirectory(_ directory: URL) throws -> String {
         let path = directory.path(percentEncoded: false)
         func failure(_ reason: String, _ underlying: (any Error)? = nil) -> CocoaError {
@@ -49,10 +41,6 @@ struct BrowserHostPaths: Sendable {
     }
 }
 
-/// macOS transport for the browser host contract: the CEF host runs as
-/// `Yardlet.app/Contents/Frameworks/Yardlet Browser Host.app`, commands go to its standard input and
-/// events come back on its standard output (length-prefixed JSON), and painted frames arrive as
-/// IOSurfaces over a Mach port checked in under a per-launch bootstrap name.
 @MainActor
 final class CEFBrowserHostProcess: BrowserHostConnection {
     nonisolated static var executableURL: URL {
@@ -61,17 +49,12 @@ final class CEFBrowserHostProcess: BrowserHostConnection {
         )
     }
 
-    /// True in bundles built with CEF; plain `swift run` builds use the WebKit preview instead. The
-    /// build puts the host in the bundle and nothing adds or removes it while the app runs, so the
-    /// disk is asked once: views ask this on every draw. `AppModel.live` reads it off the main thread.
     nonisolated static let isAvailable = FileManager.default.isExecutableFile(
         atPath: executableURL.path(percentEncoded: false))
 
     var eventHandler: ((BrowserHostEvent) -> Void)?
     private(set) var processIdentifier: Int32 = 0
-    /// Surface messages refused because they came from another process or carried a wrong token.
     var rejectedSurfaceMessages: Int { surfaces.rejectedMessages }
-    /// Which panel shows each tab's page frames (`MacBrowserHost.showFrames(of:in:)`).
     let frameRouter = BrowserFrameRouter()
 
     private let process = Process()
@@ -80,18 +63,14 @@ final class CEFBrowserHostProcess: BrowserHostConnection {
     private let portName: String
     private let surfaces: BrowserSurfaceReceiver
     private var didTerminate = false
-    /// Signaled once the host has exited, for `waitUntilExit(timeout:)`.
     private let exited = DispatchSemaphore(value: 0)
 
     init(paths: BrowserHostPaths) throws {
-        // Before anything that needs undoing: a folder that cannot be made ends the start here.
         let root = try BrowserHostPaths.makeDirectory(paths.root)
         let profile = try BrowserHostPaths.makeDirectory(paths.profile)
         let home = try BrowserHostPaths.makeDirectory(paths.home)
         _ = try BrowserHostPaths.makeDirectory(paths.log.deletingLastPathComponent())
 
-        // Unguessable, and distinct per app, process and launch, so an installed Yardlet and a
-        // QA copy never share a name.
         var generator = SystemRandomNumberGenerator()
         token = (0..<Int(YardletSurfaceTokenLength)).map { _ in UInt8.random(in: .min ... .max, using: &generator) }
         let nonce = (0..<16).map { _ in String(format: "%02x", UInt8.random(in: .min ... .max, using: &generator)) }.joined()
@@ -106,11 +85,19 @@ final class CEFBrowserHostProcess: BrowserHostConnection {
         }
         surfaces = BrowserSurfaceReceiver(port: port, token: token)
 
-        // A host that died must surface as an error, not a SIGPIPE that ends Yardlet; the end of
-        // its commands, Yardlet going away, ends the host.
-        let commands = Pipe.childInput()
+        var descriptors = [Int32](repeating: -1, count: 2)
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        let reader = FileHandle(fileDescriptor: descriptors[0], closeOnDealloc: true)
+        input = FileHandle(fileDescriptor: descriptors[1], closeOnDealloc: true)
+        defer { try? reader.close() }
+        guard fcntl(reader.fileDescriptor, F_SETFD, FD_CLOEXEC) == 0,
+              fcntl(input.fileDescriptor, F_SETFD, FD_CLOEXEC) == 0,
+              fcntl(input.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
         let events = Pipe()
-        input = commands.fileHandleForWriting
         process.executableURL = Self.executableURL
         let browserLocale = L10n.cefBrowserLocale()
         process.arguments = [
@@ -125,11 +112,9 @@ final class CEFBrowserHostProcess: BrowserHostConnection {
             let directory = String(argument.dropFirst("--ui-fixture-browser-check=".count))
             process.arguments! += ["--accessibility-record", directory + "/accessibility-raw"]
         }
-        // A QA run fills the browser with a few tabs (`many-tabs`).
         if let limit = CommandLine.arguments.first(where: { $0.hasPrefix("--ui-fixture-browser-limit=") }) {
             process.arguments! += ["--browser-limit", String(limit.dropFirst("--ui-fixture-browser-limit=".count))]
         }
-        // A QA run loses the engine's frames for a show (`idle-return` with this argument).
         if let steps = CommandLine.arguments.first(where: { $0.hasPrefix("--ui-fixture-browser-unpainted-shows=") }) {
             process.arguments! += ["--unpainted-shows", String(steps.dropFirst("--ui-fixture-browser-unpainted-shows=".count))]
         }
@@ -137,17 +122,11 @@ final class CEFBrowserHostProcess: BrowserHostConnection {
         var environment = ProcessInfo.processInfo.environment
         environment["YARDLET_BROWSER_HOST_PORT"] = portName
         environment["YARDLET_BROWSER_HOST_TOKEN"] = token.map { String(format: "%02x", $0) }.joined()
-        // Chromium writes some per-user files outside its cache paths (CEF/User Data, Google/RLZ);
-        // a home of its own keeps them inside Yardlet's folder.
         environment["CFFIXED_USER_HOME"] = home
         process.environment = environment
-        process.standardInput = commands
+        process.standardInput = reader
         process.standardOutput = events
         process.standardError = Self.logHandle(at: paths.log) ?? FileHandle.nullDevice
-        // Framing and JSON decoding run on the pipe's own serial queue (a large page's accessibility
-        // tree is megabytes), and so do page frames: each new surface is taken off the Mach port
-        // and a shown tab's frame goes into its panel's layer right there. The main thread gets
-        // the decoded events in order, with frames already on screen merged per tab.
         let eventDecoder = EventDecoder()
         let surfaces = surfaces
         let router = frameRouter
@@ -158,16 +137,12 @@ final class CEFBrowserHostProcess: BrowserHostConnection {
                 for event in events {
                     switch event {
                     case .frame(let tab, let frame):
-                        // Taken off the port shown or not: a tab no panel shows (the agent's) must
-                        // not leave the host's surface messages queued.
                         guard let surface = surfaces.surface(for: frame, tab: tab), frame.layer == .view else { continue }
                         router.route(frame, surface: surface, of: tab)
                     case .hidden(let tab), .closed(let tab), .browserReleased(let tab):
-                        // The host released the tab's rings; the frames written before this are in.
                         surfaces.evict(tab: tab)
                         router.forgetLatestFrame(of: tab)
                     case .address(let tab, _), .newDocument(let tab, _):
-                        // Drop cached frames from the previous page so a navigation never exposes a stale surface.
                         router.forgetLatestFrame(of: tab)
                     case .popup(let tab, nil):
                         surfaces.evict(tab: tab, layer: .popup)
@@ -198,7 +173,6 @@ final class CEFBrowserHostProcess: BrowserHostConnection {
         surfaces.setHostProcessID(processIdentifier)
     }
 
-    /// One log across launches, restarted when it passes 4 MB.
     private static func logHandle(at url: URL) -> FileHandle? {
         let path = url.path(percentEncoded: false)
         let fileManager = FileManager.default
@@ -212,7 +186,6 @@ final class CEFBrowserHostProcess: BrowserHostConnection {
     }
 
 #if DEBUG
-    /// For the QA fixture's forged-sender check only.
     var portNameForQA: String? { portName }
     var tokenForQA: [UInt8] { token }
 #endif
@@ -226,7 +199,6 @@ final class CEFBrowserHostProcess: BrowserHostConnection {
         }
     }
 
-    /// SIGKILL: SIGTERM is the host's orderly shutdown (its main.swift), as `shutdown` is.
     func terminate() {
         guard process.isRunning else { return }
         Darwin.kill(process.processIdentifier, SIGKILL)
@@ -238,25 +210,21 @@ final class CEFBrowserHostProcess: BrowserHostConnection {
         return exited.wait(timeout: .now() + Double(seconds) + Double(attoseconds) / 1e18) == .success
     }
 
-    /// Kills the host without a chance to clean up (QA crash drill).
     func kill() {
         guard process.isRunning else { return }
         Darwin.kill(process.processIdentifier, SIGKILL)
     }
 
-    /// The IOSurface for a frame token (see `BrowserSurfaceReceiver`).
     nonisolated func surface(for token: UInt64) -> IOSurfaceRef? {
         surfaces.surface(for: token)
     }
 
-    /// Surfaces the host paints into right now, for QA.
     nonisolated var cachedSurfaceCount: Int { surfaces.count }
 
     private func receive(_ events: [BrowserHostEvent]) {
         for event in events { eventHandler?(event) }
     }
 
-    /// Used only on the event pipe's readability queue, which runs one handler at a time.
     private final class EventDecoder: @unchecked Sendable {
         private var reader = BrowserHostFrameReader()
         private let decoder = JSONDecoder()
@@ -276,9 +244,6 @@ final class CEFBrowserHostProcess: BrowserHostConnection {
     }
 }
 
-/// Other apps' addresses through LaunchServices: the app this Mac opens the address with, by the name Finder
-/// shows, as Chrome names it in "Open ‹app›?" (none when that app is Yardlet itself, as Chrome does nothing
-/// when it is the default). A QA run opens nothing.
 @MainActor
 final class LaunchServicesApps: BrowserExternalApps {
     func appName(for url: URL) -> String? {
@@ -297,9 +262,6 @@ final class LaunchServicesApps: BrowserExternalApps {
     }
 }
 
-/// The app's one browser host client (see `BrowserHostClient` for the lifetime rules). The agent's
-/// browser tools reach tabs through `client`: `openTab(forSession:url:viewport:)`,
-/// `tab(forSession:)`, and `noteAgentActivity(forSession:)` on every action.
 @MainActor
 final class MacBrowserHost: NativeSurfaceResource {
     static let shared = MacBrowserHost()
@@ -310,33 +272,32 @@ final class MacBrowserHost: NativeSurfaceResource {
         let client = BrowserHostClient(idleGrace: Self.idleGrace, agentVisibleWindow: Self.agentVisibleWindow) { [unowned self] in
             try self.launchProcess()
         }
-        // The rail's Preview card follows the tab the agent drives in each task's turn.
         client.onAgentActivity = { session, tab in BrowserAgentUse.shared.noteUse(session: session, tab: tab) }
         client.onTabClosed = { tab in BrowserAgentUse.shared.tabClosed(tab) }
         client.profileForSession = { [unowned self] in self.profiles.profile(for: $0) }
         client.openingProfileForSession = { [unowned self] in self.profiles.opening(for: $0) }
+        client.profileSummary = { [unowned self] in self.profiles.summary(for: $0) }
         client.onHostEnded = { [unowned self] in
             self.removeUnusedProfiles()
             self.pruneIdleCaches()
         }
-        client.onSessionClosed = { [unowned self] in self.removeProfileOnceLetGo(of: $0) }
+        client.onSessionClosed = { [unowned self] in
+            self.removeProfileOnceLetGo(of: $0)
+            self.profiles.forgetChoice(of: $0)
+        }
         client.externalApps = LaunchServicesApps()
         client.addressHistory = addressHistory
         client.onChromiumWindowsChange = { [unowned self] in self.chromiumWindows.present() }
-        client.carriesFilledValue = { MacAgentToolService.shared.broker.carriesVaultValue($0) }
+        client.carriesFilledValue = { MacAgentToolService.ifPrepared?.broker.carriesVaultValue($0) ?? false }
         followMemorySaver(client)
         return client
     }()
-    /// macOS's critical memory pressure, which brings the memory saver's next discard forward.
     private var memoryPressureSource: (any DispatchSourceMemoryPressure)?
     private var memorySaverObserver: (any NSObjectProtocol)?
 
-    /// The memory saver (`BrowserMemorySaver`): on and at the level the setting says, and told when memory turns critical.
     private func followMemorySaver(_ client: BrowserHostClient) {
         client.isMemoryCritical = { MacConditionReader.memoryPressure() == .critical }
 #if DEBUG
-        // QA runs shorten Chrome's times: `--ui-fixture-browser-memory-saver=<seconds>` for the level's time, the urgent
-        // protection and the agent's unseen tabs.
         if let argument = CommandLine.arguments.first(where: { $0.hasPrefix("--ui-fixture-browser-memory-saver=") }),
            let seconds = Double(argument.dropFirst("--ui-fixture-browser-memory-saver=".count)) {
             let time = Duration.milliseconds(Int(seconds * 1000))
@@ -347,8 +308,7 @@ final class MacBrowserHost: NativeSurfaceResource {
 #endif
         client.memorySaverLevel = MemorySaverPreference.level()
         client.isMemorySaverOn = MemorySaverPreference.isOn()
-        // Any defaults written on any thread post this; it is passed on to the main thread without
-        // holding the writer, which a main thread waiting for it would never let go.
+        client.mutesAgentTabs = BrowserAgentMutePreference.isOn()
         memorySaverObserver = NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification, object: nil, queue: nil
         ) { [weak client] _ in
@@ -356,6 +316,7 @@ final class MacBrowserHost: NativeSurfaceResource {
             Task { @MainActor in
                 client.memorySaverLevel = MemorySaverPreference.level()
                 client.isMemorySaverOn = MemorySaverPreference.isOn()
+                client.mutesAgentTabs = BrowserAgentMutePreference.isOn()
             }
         }
         let source = DispatchSource.makeMemoryPressureSource(eventMask: .critical, queue: .main)
@@ -363,7 +324,6 @@ final class MacBrowserHost: NativeSurfaceResource {
         source.resume()
         memoryPressureSource = source
     }
-    /// Where Chromium's own windows show: over the panel that shows their tab.
     private(set) lazy var chromiumWindows: ChromiumWindowPresenter = {
         let presenter = ChromiumWindowPresenter()
         presenter.windows = { [unowned self] in self.client.chromiumWindows }
@@ -371,43 +331,41 @@ final class MacBrowserHost: NativeSurfaceResource {
         presenter.hostProcessID = { [weak self] in self?.process?.processIdentifier }
         return presenter
     }()
-    /// Which profile each task's tabs use (docs/BROWSER_SESSION_ISOLATION.md).
     private(set) lazy var profiles = BrowserTaskProfiles(root: paths.root)
-    /// The tasks that took a profile of their own and the earlier task profiles sorted (docs/BROWSER_SESSION_ISOLATION.md
-    /// 3 and 7), written in `Logs/sign-ins.log` beside the host's log.
     private(set) lazy var signInLog = BrowserSignInLog(file: paths.log.deletingLastPathComponent().appending(path: "sign-ins.log"))
 
-    /// A task's agent is about to sign in to `site` itself, or to run a script on a page of it with a password or code
-    /// field (`how`: a fill from the password manager, typing into a password or code field, a page script): the task
-    /// takes a profile of its own, a copy of the default profile's cookies, and its tabs open again there, so the sign-in
-    /// changes no other task's and none of the person's. False when its tabs use a profile of their own already, or every
-    /// task shares the default profile.
     func takeOwnProfile(for session: UUID, site: String, how: String) -> Bool {
         guard profiles.takeOwnProfile(for: session) else { return false }
         signInLog.write("\(site): task \(session.uuidString.prefix(8)) took a profile of its own for its agent (\(how))")
         client.reopenTabs(forSession: session, cause: .ownProfile)
         return true
     }
-    /// Every task's visits, for the address field's suggestions (docs/BROWSER_HOST.md, "Address suggestions").
+
+    func chooseProfile(_ choice: BrowserTaskProfiles.Choice, for session: UUID) {
+        let before = profiles.folderName(of: profiles.profile(for: session))
+        guard profiles.choose(choice, for: session) else { return }
+        if choice == .isolated {
+            signInLog.write("task \(session.uuidString.prefix(8)) took a profile of its own (chosen by the person)")
+        }
+        client.reopenTabs(forSession: session, cause: .profileChanged)
+        if let before, before.hasPrefix(BrowserTaskProfiles.folderPrefix) { removeOnceLetGo(of: [before]) }
+    }
+
+    func removeNamedProfile(_ id: BrowserTaskProfiles.NamedProfile.ID) {
+        for session in profiles.removeNamedProfile(id) { client.reopenTabs(forSession: session, cause: .profileChanged) }
+        if client.isHostRunning {
+            removeOnceLetGo(of: [BrowserTaskProfiles.namedFolderPrefix + id.uuidString])
+        } else {
+            removeUnusedProfiles()
+        }
+    }
     private(set) lazy var addressHistory = BrowserAddressHistory(file: paths.root.appending(path: "AddressHistory.json"))
-    /// The address field's requests for suggested searches, spaced for all panels as for a Chrome profile (a QA run
-    /// puts a fake Google's in its place).
     var searchSuggest = BrowserSearchSuggestService()
-    /// The tasks whose profiles stay, once the app knows them (nil before the saved tasks are loaded).
     var keptTasks: (@MainActor () -> Set<UUID>?)?
-    /// The profiles of their own whose task's tabs closed as it was archived or deleted, or its subagent ended, while
-    /// they wait to go (`removeProfileOnceLetGo`).
     private var leaving: Set<String> = []
     private var leavingChecks: Task<Void, Never>?
-    /// When those are looked at after the last of their tabs closed: Chromium closes a profile's files within a second
-    /// of its last tab (the isolation QA's `profileReleasedAfterSeconds`), the app lets go of an archived task once its
-    /// runtime has stopped, and the host's end and the next launch remove what is left after the last look.
     private static let leavingCheckDelays: [Duration] = [.seconds(10), .seconds(60), .seconds(300), .seconds(1800)]
 
-    /// Removes the profiles of archived and deleted tasks. While the host is not running, every such folder goes,
-    /// with Chromium's records of them in `Local State`. While it runs, a folder goes once none of the host's
-    /// processes has a file open in it (`BrowserProfileFolderUse`), and `Local State`, which the host keeps and writes
-    /// over, waits for its end. The returned task finishes when the folders the host has let go of are moved.
     @discardableResult
     func removeUnusedProfiles() -> Task<Void, Never>? {
         guard let kept = keptTasks?() else { return nil }
@@ -417,12 +375,11 @@ final class MacBrowserHost: NativeSurfaceResource {
         }
         let unused = profiles.unusedFolders(keeping: kept)
         guard !unused.isEmpty, let host = process?.processIdentifier else { return nil }
-        let folders = Dictionary(uniqueKeysWithValues: unused.map { ($0, profiles.folder(for: $0)) })
+        let folders = Dictionary(uniqueKeysWithValues: unused.map { ($0, profiles.folder(named: $0)) })
         return Task { [weak self] in
             let open = await Task.detached(priority: .utility) {
                 BrowserProfileFolderUse.keys(of: folders, openInTreeOf: host)
             }.value
-            // A host that ended meanwhile removes them itself; a folder that is a kept task's again stays.
             guard let self, self.client.isHostRunning, self.process?.processIdentifier == host,
                   let kept = self.keptTasks?() else { return }
             let still = Set(self.profiles.unusedFolders(keeping: kept))
@@ -430,9 +387,6 @@ final class MacBrowserHost: NativeSurfaceResource {
         }
     }
 
-    /// Deletes the rebuildable caches of idle profiles (docs/BROWSER_SESSION_ISOLATION.md, "Costs and limits"). While
-    /// the host runs, the default profile, every profile a tab is open in or starts from, and any whose folder one of
-    /// the host's processes has a file open in (`BrowserProfileFolderUse`) keep theirs.
     private(set) lazy var cachePruner = BrowserIdleCachePruner(
         profiles: profiles,
         hostState: { [unowned self] in
@@ -442,7 +396,7 @@ final class MacBrowserHost: NativeSurfaceResource {
             var open: Set<String> = [BrowserTaskProfiles.defaultFolderName]
             for session in client.sessionsWithTabs {
                 let profile = profiles.profile(for: session)
-                open.insert(profile.map { BrowserTaskProfiles.folderPrefix + $0.key } ?? BrowserTaskProfiles.defaultFolderName)
+                if let name = profiles.folderName(of: profile) { open.insert(name) }
                 if let seed = profile?.seedFrom { open.insert(BrowserTaskProfiles.folderPrefix + seed) }
             }
             return open
@@ -455,13 +409,9 @@ final class MacBrowserHost: NativeSurfaceResource {
     @discardableResult
     func pruneIdleCaches() -> Task<Void, Never>? { cachePruner.prune() }
 
-    /// Every 6 hours while the app runs: the host can run for days while tabs stay open, and archived tasks' profiles
-    /// and idle profiles' caches would otherwise wait for its end or the next launch.
     private var maintenance: Task<Void, Never>?
     private static let maintenanceInterval: Duration = .seconds(6 * 3600)
 
-    /// At launch, once the saved tasks are read: removes archived tasks' profiles, before the host opens any, and idle
-    /// profiles' caches, then again every `maintenanceInterval`.
     func startProfileMaintenance() {
         removeUnusedProfiles()
         pruneIdleCaches()
@@ -476,18 +426,22 @@ final class MacBrowserHost: NativeSurfaceResource {
         }
     }
 
-    /// A task's tabs closed as it was archived or deleted, or its subagent ended: its profile of its own goes once
-    /// the app has let go of the task and the host of the profile, looked at a few times (`leavingCheckDelays`).
     private func removeProfileOnceLetGo(of session: UUID) {
         guard profiles.hasOwnProfile(session) else { return }
-        leaving.insert(profiles.key(for: session))
+        removeOnceLetGo(of: [BrowserTaskProfiles.folderPrefix + profiles.key(for: session)])
+    }
+
+    private func removeOnceLetGo(of folders: [String]) {
+        let folders = folders.filter(BrowserTaskProfiles.isProfileFolder)
+        guard !folders.isEmpty else { return }
+        leaving.formUnion(folders)
         leavingChecks?.cancel()
         leavingChecks = Task { [weak self] in
             for delay in Self.leavingCheckDelays {
                 do { try await Task.sleep(for: delay) } catch { return }
                 guard let self else { return }
                 await self.removeUnusedProfiles()?.value
-                self.leaving = self.leaving.filter(self.profiles.folderExists)
+                self.leaving = self.leaving.filter(self.profiles.profileFolderExists)
                 if self.leaving.isEmpty { return }
             }
             self?.leaving = []
@@ -513,7 +467,6 @@ final class MacBrowserHost: NativeSurfaceResource {
 
     private static var idleGrace: Duration {
 #if DEBUG
-        // QA fixtures may shorten the product's 60-second grace to keep runs short.
         if let argument = CommandLine.arguments.first(where: { $0.hasPrefix("--ui-fixture-browser-grace=") }),
            let seconds = Double(argument.dropFirst("--ui-fixture-browser-grace=".count)) {
             return .milliseconds(Int(seconds * 1000))
@@ -523,7 +476,6 @@ final class MacBrowserHost: NativeSurfaceResource {
     }
 
     private func launchProcess() throws -> CEFBrowserHostProcess {
-        // Before the host opens the profiles' cookie databases; never from a test process.
         if NSClassFromString("XCTestCase") == nil {
             BrowserCookieCopyRepair.runOnce(root: paths.root, trash: BrowserCookieCopyRepair.trash)
             shareEarlierProfiles()
@@ -533,9 +485,6 @@ final class MacBrowserHost: NativeSurfaceResource {
         return process
     }
 
-    /// Tasks had a profile each before they shared the default one: once, before the host opens the profiles, the
-    /// tasks whose profile held only copies of the person's sign-ins move to the default profile, which first takes the
-    /// sites they hold and it has none of, and their folders go to the Trash (docs/BROWSER_SESSION_ISOLATION.md 7).
     private func shareEarlierProfiles() {
         let root = paths.root, trash = BrowserCookieCopyRepair.trash
         let setAside = trash.appending(path: "Yardlet task profiles \(BrowserCookieCopyRepair.backupTime(Date()))", directoryHint: .isDirectory)
@@ -558,11 +507,6 @@ final class MacBrowserHost: NativeSurfaceResource {
         process?.frameRouter.latestFrame(of: tab)
     }
 
-    /// Sends the tab's page frames straight to the display, off the main thread, until
-    /// `stopShowingFrames(of:in:)`. The display's sequence counter restarts for the new tab, so a
-    /// cached frame of a lower sequence than the one last shown is not skipped, and the tab's latest
-    /// frame is placed on screen now, as a preview's is (`showPreviewFrames`), so the panel does not
-    /// wait on the next paint for a tab the engine still draws.
     func showFrames(of tab: BrowserTabID, in display: BrowserFrameDisplay) {
         guard let router = process?.frameRouter else { return }
         display.prepareForNextTab()
@@ -574,7 +518,6 @@ final class MacBrowserHost: NativeSurfaceResource {
         process?.frameRouter.remove(display, for: tab)
     }
 
-    /// A panel shows the tab, or stops: Chromium's windows over the tab show over that panel (`ChromiumWindowPresenter`).
     func panelShows(_ tab: BrowserTabID, in view: BrowserHostView) {
         chromiumWindows.panelShows(tab, in: view)
     }
@@ -583,9 +526,6 @@ final class MacBrowserHost: NativeSurfaceResource {
         chromiumWindows.panelStopsShowing(tab, in: view)
     }
 
-    /// Also sends the tab's page frames to a small preview (the rail's Preview card), off the main
-    /// thread like the panel's, and puts the tab's latest frame there now. The preview never shows the
-    /// tab to its engine: it draws the frames the tab paints anyway while the agent uses it.
     func showPreviewFrames(of tab: BrowserTabID, in display: BrowserFrameDisplay) {
         guard let router = process?.frameRouter else { return }
         router.setPreview(display, for: tab)
@@ -596,8 +536,6 @@ final class MacBrowserHost: NativeSurfaceResource {
         process?.frameRouter.removePreview(display, for: tab)
     }
 
-    /// Announces a finished download the way Safari does (the Downloads stack bounces) and, when
-    /// the person allowed Yardlet's notifications, with a notification.
     func downloadFinished(_ download: BrowserDownload) {
         guard download.state == .completed else { return }
         DistributedNotificationCenter.default().post(

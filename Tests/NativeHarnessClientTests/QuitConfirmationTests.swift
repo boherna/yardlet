@@ -3,14 +3,8 @@ import SwiftUI
 import XCTest
 @testable import NativeHarnessClient
 
-/// The quit confirmation that says which tasks continue after the restart. Hardened fork: Yardlet has no
-/// update of its own to wait for or offer, so no menu names one.
-///
-/// Review images in `.build/followups-qa/`: `quit-confirmation-*` (one task continues, one stops),
-/// `quit-continue-*` (all continue).
 @MainActor
 final class QuitConfirmationTests: XCTestCase {
-    // MARK: - The quit confirmation
 
     func testTheQuitConfirmationSaysWhichTasksContinueWhenYardletOpensAgain() {
         let claude = session(.claudeCode, title: "Release notes")
@@ -77,9 +71,6 @@ final class QuitConfirmationTests: XCTestCase {
         XCTAssertFalse(off.message.contains("\n\n"), "With the setting off the confirmation is as it was")
     }
 
-    // MARK: - No updates
-
-    /// Hardened fork: neither the account menu nor its context offers an update of Yardlet in any state.
     func testNoMenuOffersAnUpdate() {
         let sections = SettingsSection.available(hasAccounts: true, hasConnectors: true, hasVault: true, hasRemote: true,
                                                  hasUsage: true)
@@ -91,8 +82,6 @@ final class QuitConfirmationTests: XCTestCase {
         XCTAssertFalse(YardletSettingCatalog.all.contains { $0.id == "check_for_updates" })
         XCTAssertNil(Bundle.main.object(forInfoDictionaryKey: "SUFeedURL"))
     }
-
-    // MARK: - Review images
 
     func testTheConfirmationsRender() throws {
         let directory = try WindowlessRender.directory("followups-qa")
@@ -117,8 +106,6 @@ final class QuitConfirmationTests: XCTestCase {
             }
         }
     }
-
-    // MARK: - Fixtures
 
     private func session(_ harness: HarnessKind, title: String, providerSessionID: String? = nil) -> SessionRecord {
         SessionRecord(harness: harness, workspaceURL: URL(filePath: "/tmp/quit-update"),

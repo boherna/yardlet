@@ -2,14 +2,6 @@
 import AppKit
 import Foundation
 
-/// QA for the memory saver's discards against the real browser host (docs/BROWSER_HOST.md §3 "Memory saver"), run by
-/// `run-check.sh … --ui-fixture-browser-check-only=memory-saver --ui-fixture-browser-memory-saver=4
-/// --ui-fixture-browser-agent-visible=1`: Chrome's four hours become four seconds. One task's tabs, with no panel:
-/// pages holding memory and tabs sharing a renderer release their browsers, while sound, personal forms and PDFs
-/// keep theirs. The fixture measures host processes and memory, reopens tabs for a panel and the agent, then checks
-/// that turning the saver off loads the rest. Then the agent's tabs
-/// no panel showed on screen go soon after its turn (`runAgentTabs`), and tabs saved before a restart come back with only
-/// the one in front loaded (`runRestoredTabs`).
 @MainActor
 final class BrowserHostMemorySaverQA {
     private let output: URL
@@ -56,8 +48,13 @@ final class BrowserHostMemorySaverQA {
         try? await second.emulate(.init(BrowserViewportEmulation.mobile, owner: .person))
         try? await second.emulateColorScheme(scheme)
 
+        media.setMuted(true)
         let playing = await value(media, "start()", userGesture: true)
         check("the media page plays sound", playing == .string("playing"), Self.describe(playing))
+        let mutedAudible = await waitUntil(.seconds(10)) { media.audio == .muted }
+        check("a muted tab reports the sound it plays", mutedAudible, "audio \(String(describing: media.audio))")
+        media.setMuted(false)
+        check("an unmuted tab shows its sound playing", media.audio == .playing, "audio \(String(describing: media.audio))")
         _ = await value(form, "document.getElementById('name').focus(); 1")
         _ = try? await form.devTools.send("Input.insertText", ["text": .string("typed by the person")], timeout: .seconds(10))
         let typed = await value(form, "document.getElementById('name').value")
@@ -72,7 +69,6 @@ final class BrowserHostMemorySaverQA {
 
         if let popup { client.attachPanel(to: popup) }
 
-        // Everything hidden past the saver's time (the agent's window is one second).
         try? await Task.sleep(for: .seconds(2))
         let before = measure()
         record["before"] = before.json
@@ -82,7 +78,6 @@ final class BrowserHostMemorySaverQA {
         let discarded = await waitUntil(.seconds(40)) { [first, second, noScript].allSatisfy(\.isDiscarded) }
         check("hidden pages are discarded: two holding memory with another site's frame, one whose policy allows no script",
               discarded, [first, second, noScript].map { "\($0.title) \($0.isDiscarded) \($0.discardRefusal ?? "-")" }.joined(separator: ", "))
-        // Sound is "audible" for its first minute (the browser process's signal), then "media" (the renderer's answer).
         let kept: [(BrowserTab?, Set<String>, String)] = [
             (media, ["audible", "media"], "sound plays"), (form, ["form"], "a form typed into"),
             (pdf, ["pdf"], "a PDF")
@@ -92,6 +87,11 @@ final class BrowserHostMemorySaverQA {
             check("kept: \(why)", tab?.isDiscarded == false && tab?.discardRefusal.map(reasons.contains) == true,
                   "discarded \(String(describing: tab?.isDiscarded)), reason \(tab?.discardRefusal ?? "none")")
         }
+        check("the media tab reports its sound", media.isAudible, "audible \(media.isAudible)")
+        media.setMuted(true)
+        let mutedFreed = await waitUntil(.seconds(20)) { media.isDiscarded || media.pendingAddress != nil }
+        check("a muted tab no longer counts as playing sound", mutedFreed,
+              "discarded \(media.isDiscarded), reason \(media.discardRefusal ?? "none")")
         let openerReleased = await waitUntil(.seconds(20)) { opener.pendingAddress != nil }
         if let popup {
             let title = await value(popup, "document.title")
@@ -111,7 +111,6 @@ final class BrowserHostMemorySaverQA {
               "processes \(before.processes) → \(after.processes), footprint \(before.footprint >> 20) → \(after.footprint >> 20) MiB")
         await phase("saver-2-discarded")
 
-        // The agent uses a discarded tab: its page loads again before the tool reads it.
         let agentTabs = BrowserAgentTabs { MacBrowserHost.shared.client }
         if let page = try? agentTabs.page(for: session, tabID: String(first.id)) {
             await page.untilRestored()
@@ -120,7 +119,6 @@ final class BrowserHostMemorySaverQA {
         check("the agent's tool finds the page at its saved address", !first.isDiscarded
               && state == .string("Saver 2|40") && !first.canGoBack, Self.describe(state))
 
-        // A panel shows a discarded tab: it loads again.
         client.attachPanel(to: second)
         await second.untilRestored()
         let shown = await waitUntil(.seconds(15)) { !second.isDiscarded && second.title == "Saver 3" && !second.isLoading }
@@ -130,7 +128,6 @@ final class BrowserHostMemorySaverQA {
         check("the reopened browser restores touch and color scheme emulation", emulated == .bool(true), Self.describe(emulated))
         client.detachPanel(from: second)
 
-        // Turned off, the tabs it discarded load again.
         client.isMemorySaverOn = false
         await noScript.untilRestored()
         let back = await waitUntil(.seconds(15)) { !noScript.isDiscarded && noScript.title == "Saver CSP" && !noScript.isLoading }
@@ -144,9 +141,6 @@ final class BrowserHostMemorySaverQA {
         await finish()
     }
 
-    /// A task's tabs saved before a restart come back with only the one in front loaded, as Chrome restores tabs: the
-    /// others start no renderer until the agent names or selects one or a panel shows one (docs/BROWSER_HOST.md §3
-    /// "Host lifetime"). Each page holds about 80 MB with another site's frame, so loading all four would show.
     private func runRestoredTabs() async {
         let session = UUID()
         let numbers = [11, 12, 13, 14]
@@ -192,10 +186,6 @@ final class BrowserHostMemorySaverQA {
         client.closeTabs(forSession: session)
     }
 
-    /// Tabs the agent opened with its tools that no panel showed on screen (one of them in a panel off screen) go once
-    /// its turn has ended and the unseen time (the saver's seconds here) has passed; with the level's time an hour, a
-    /// tab the agent opened that a panel showed on screen and a tab the person opened stay. The agent's next use of an
-    /// unseen tab loads it again.
     private func runAgentTabs() async {
         client.memorySaverTiming.hiddenBeforeDiscard = .seconds(3600)
         client.memorySaverTiming.urgentProtection = .seconds(3600)
@@ -222,6 +212,7 @@ final class BrowserHostMemorySaverQA {
               tabs.map { "\($0.title) \($0.isDiscarded)" }.joined(separator: ", "))
         await phase("saver-4-agent-turn")
 
+        _ = agentTabs.endAgentTurn(for: session, keepsHandoffs: false)
         await agentTabs.endAgentEmulation(for: session)
         let gone = await waitUntil(idle + .seconds(30)) { unseen.isDiscarded && offScreen.isDiscarded }
         check("the agent's tabs no panel showed on screen go once its turn ended", gone,
@@ -248,8 +239,6 @@ final class BrowserHostMemorySaverQA {
         client.closeTabs(forSession: session)
     }
 
-    // MARK: Measuring
-
     private struct Measure {
         var processes: Int
         var footprint: UInt64
@@ -258,8 +247,6 @@ final class BrowserHostMemorySaverQA {
         }
     }
 
-    /// The browser host and every Chromium process under it: how many, and their footprint (Activity Monitor's
-    /// Memory column).
     private func measure() -> Measure {
         guard let host = client.hostProcessID else { return Measure(processes: 0, footprint: 0) }
         let table = LiveProcessTable()
@@ -277,8 +264,6 @@ final class BrowserHostMemorySaverQA {
         return Measure(processes: tree.count, footprint: footprint)
     }
 
-    // MARK: Pieces
-
     private func tab(_ session: UUID, _ path: String, title: String?) async -> BrowserTab? {
         let url = base + path
         let tab = client.tabs(forSession: session).isEmpty
@@ -292,7 +277,6 @@ final class BrowserHostMemorySaverQA {
         return tab
     }
 
-    /// A tab the agent's tools open (`browser_tab_new`), at `path`.
     private func agentTab(_ agentTabs: BrowserAgentTabs, _ session: UUID, _ path: String, title: String) async -> BrowserTab? {
         guard let info = try? agentTabs.newTab(for: session, foreground: false),
               let tab = client.tabs(forSession: session).first(where: { String($0.id) == info.id }) else {

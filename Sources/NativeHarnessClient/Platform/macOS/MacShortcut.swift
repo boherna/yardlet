@@ -1,8 +1,6 @@
 import AppKit
 import SwiftUI
 
-/// A Mac command's identity stays the same when a menu title or a keyboard layout changes.
-/// Dispatch stays with the menu, responder or focused control that owns the command.
 enum MacShortcut: Hashable, Identifiable {
     case settings, palette, help, newTask, toggleSidebar, previousTask, nextTask, nextTaskNeedingAttention
     case toggleActivityView, togglePinned, markUnread, archive, toggleSessionRail, toggleSidePanel
@@ -16,7 +14,7 @@ enum MacShortcut: Hashable, Identifiable {
     case browserNew, browserClose, browserReopen, browserNext, browserPrevious, browserCopy, browserCut
     case browserPaste, browserSelectAll, browserUndo, browserRedo, browserZoomIn, browserZoomOut
     case browserReset, browserFind, browserAddress, browserReload, browserBack, browserForward
-    case browserFindNext, browserFindPrevious, browserHardReload, browserPrint
+    case browserFindNext, browserFindPrevious, browserHardReload, browserPrint, browserDevTools
     case browserEscape
     case simulatorHome, simulatorLock, simulatorClose
     case imageCopy, imagePrevious, imageNext, imageClose, imageZoomIn, imageZoomOut, imageFit, markupUndo
@@ -64,7 +62,8 @@ enum MacShortcut: Hashable, Identifiable {
         .browserNew, .browserClose, .browserReopen, .browserNext, .browserPrevious, .browserCopy,
         .browserCut, .browserPaste, .browserSelectAll, .browserUndo, .browserRedo, .browserZoomIn,
         .browserZoomOut, .browserReset, .browserFind, .browserAddress, .browserReload, .browserBack,
-        .browserForward, .browserFindNext, .browserFindPrevious, .browserHardReload, .browserPrint, .browserEscape,
+        .browserForward, .browserFindNext, .browserFindPrevious, .browserHardReload, .browserPrint, .browserDevTools,
+        .browserEscape,
         .simulatorHome, .simulatorLock, .simulatorClose, .imageCopy,
         .imagePrevious, .imageNext, .imageClose, .imageZoomIn, .imageZoomOut, .imageFit, .markupUndo,
         .sendMail, .palettePrevious, .paletteNext, .paletteChoose, .paletteClose,
@@ -152,6 +151,7 @@ enum MacShortcut: Hashable, Identifiable {
         case .browserFindNext: .init("Browser", "Find next", "g", .command)
         case .browserFindPrevious: .init("Browser", "Find previous", "g", [.command, .shift])
         case .browserHardReload: .init("Browser", "Reload ignoring cache", "r", [.command, .shift])
+        case .browserDevTools: .init("Browser", "Developer tools", "i", [.command, .option])
         case .browserPrint: .init("Browser", "Print", "p", .command)
         case .browserEscape: .init("Browser", "Dismiss browser overlay", .escape, [])
         case .simulatorHome: .init("Simulator", "Home", "h", [.command, .shift])
@@ -215,8 +215,6 @@ enum MacShortcut: Hashable, Identifiable {
 
     var binding: KeyboardShortcut? { MacShortcutPreferences.shared.binding(for: self) }
 
-    /// AppKit applies title-specific user equivalents itself. Giving them back as the app's base
-    /// binding would also assign them to a different title of the same command.
     var menuBinding: KeyboardShortcut? {
         let prefs = MacShortcutPreferences.shared
         if prefs.snapshot.system.contains(where: { $0.commands.contains(self) }) { return defaultBinding() }
@@ -265,8 +263,6 @@ extension EventModifiers {
     }
 }
 
-/// Read the key once before testing the commands of a focused responder. Named keys remain usable
-/// on input sources with another script and on keyboards that send Enter from the numeric keypad.
 struct MacShortcutEvent {
     let flags: NSEvent.ModifierFlags
     let keyCode: UInt16
@@ -289,12 +285,10 @@ struct MacShortcutEvent {
 }
 
 extension MacShortcut {
-    /// The original browser responder accepts extra modifiers for editing and navigation. Its
-    /// tab-number keys and Control-Tab have always required the narrower masks below.
     func matches(_ event: MacShortcutEvent, in preferences: MacShortcutPreferences = .shared) -> Bool {
         let state = preferences.snapshot
         if !state.system.isEmpty, state.system.contains(where: { $0.chord.matches(event) }) {
-            return false // Let the system's menu item take its key.
+            return false
         }
         if !state.overrides.isEmpty, let value = state.overrides[id] {
             guard let chord = MacKeyChord(notation: value) else { return false }
@@ -315,8 +309,6 @@ extension MacShortcut {
         case .browserNext, .browserPrevious:
             return event.keyCode == 48 && flags == required
         case .browserClose, .browserAddress:
-            // ⌘W and ⌘L alone: ⇧⌘W, ⌃⌘W, ⌥⌘W, ⇧⌘L, ⌃⌘L and ⌥⌘L stay the window's and the field's (these two act from
-            // the address field too).
             let extra: NSEvent.ModifierFlags = [.shift, .control, .option]
             return flags.contains(.command) && flags.isDisjoint(with: extra) && event.character == key
         case .browserNew, .browserReopen, .browserUndo, .browserRedo, .browserFindNext,
@@ -358,17 +350,12 @@ extension MacShortcut {
         return number
     }
 
-    /// An input method is composing a character in the key window's text view. Escape, Return and
-    /// the arrows then belong to the input method, not to a command.
     @MainActor static var isComposingText: Bool { isComposingText(in: NSApplication.shared.keyWindow) }
 
-    /// The keyboard is in an editable text field or editor, which needs Space, ← and → itself.
     @MainActor static var isEditingText: Bool { isEditingText(in: NSApplication.shared.keyWindow) }
 
-    /// The keyboard is in a multi-line editor (`TextEditor`), which needs ↑ ↓ and Return itself.
     @MainActor static var isEditingMultilineText: Bool { isEditingMultilineText(in: NSApplication.shared.keyWindow) }
 
-    /// Any text input client counts (a text view, a terminal, a web view), not only `NSTextView`.
     @MainActor static func isComposingText(in window: NSWindow?) -> Bool {
         (window?.firstResponder as? NSTextInputClient)?.hasMarkedText() == true
     }
@@ -386,22 +373,16 @@ extension MacShortcut {
         .browserNew, .browserReopen, .browserClose, .browserCopy, .browserCut, .browserPaste, .browserSelectAll,
         .browserUndo, .browserRedo, .browserZoomIn, .browserZoomOut, .browserReset, .browserFind,
         .browserFindNext, .browserFindPrevious, .browserAddress, .browserHardReload, .browserReload, .browserPrint,
-        .browserBack, .browserForward
+        .browserBack, .browserForward, .browserDevTools
     ]
 
-    /// The page's commands that also work while a control of the browser panel (its address field, its find bar) has
-    /// the keyboard, as Chrome's do from its toolbar: a new, closed or reopened tab, finding, the address field,
-    /// reloading and printing. The editing keys stay the field's, and the keys that show another tab and zoom stay the
-    /// window's, as outside the page.
     static let browserPanelCommands: [Self] = browserPageCommands.filter {
         [.browserNew, .browserReopen, .browserClose, .browserFind, .browserFindNext, .browserFindPrevious, .browserAddress,
-         .browserHardReload, .browserReload, .browserPrint].contains($0)
+         .browserHardReload, .browserReload, .browserPrint, .browserDevTools].contains($0)
     }
 }
 
 extension View {
-    /// For the original key keep SwiftUI's native key-filtered handler (including its repeat
-    /// policy). A recorded chord also checks modifiers and the Command layout of the current event.
     @ViewBuilder
     func onMacKeyPress(_ command: MacShortcut, phases: KeyPress.Phases = [.down, .repeat],
                        perform: @escaping (KeyPress) -> KeyPress.Result) -> some View {
@@ -426,7 +407,6 @@ extension View {
         else { onKeyPress(command.definition.key) { MacShortcut.isComposingText ? .ignored : perform() } }
     }
 
-    /// Nil leaves the key to the views around this one, without changing this view's identity.
     @ViewBuilder
     func onMacShortcutExit(_ command: MacShortcut = .dismiss, perform: (() -> Void)?) -> some View {
         if MacShortcutPreferences.shared.snapshot.overrides[command.id] == nil {

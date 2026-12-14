@@ -3,9 +3,6 @@ import Glibc
 import XCTest
 @testable import NativeHarnessClient
 
-/// File access that follows no link (`ScopedFiles`, `WorkspaceFileReplacement` in Platform/POSIX,
-/// docs/PLATFORM_PORTABILITY.md), as the Linux host builds it, on a Linux CI runner: what Claude Code saved reads back, a
-/// reviewed file saves, and a link beneath the folder is refused, not followed.
 final class PosixFilesTests: XCTestCase {
     private static let sessionID = "8F7C2A51-3E0B-4C47-9C2D-6A1B0E4F9D33"
     private var folder: URL!
@@ -20,9 +17,37 @@ final class PosixFilesTests: XCTestCase {
         try? FileManager.default.removeItem(at: folder)
     }
 
-    /// Files and folders beneath the root read as on the Mac, and a link to a folder and one to a file beneath it are
-    /// refused, though each reaches a file outside; a pipe is refused without waiting for a writer. The root itself may
-    /// be a link.
+    func testCodexTransferRespectsAnIndependentLinuxWriter() throws {
+        let id = UUID().uuidString.lowercased()
+        let source = folder.appending(path: "source")
+        let target = folder.appending(path: "target")
+        let history = "sessions/2026/01/02/rollout-2026-01-02T03-04-05-\(id).jsonl"
+        let lock = target.appending(path: "thread-writer-locks/\(id).lock")
+        try FileManager.default.createDirectory(at: source.appending(path: history).deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: lock.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let bytes = Data("saved".utf8)
+        try bytes.write(to: source.appending(path: history))
+        let writer = Process()
+        let input = Pipe(), output = Pipe()
+        writer.executableURL = URL(filePath: "/usr/bin/flock")
+        writer.arguments = ["-n", lock.path, "/bin/sh", "-c", "printf x; cat"]
+        writer.standardInput = input
+        writer.standardOutput = output
+        try writer.run()
+        defer { if writer.isRunning { try? input.fileHandleForWriting.close() } }
+        XCTAssertEqual(try output.fileHandleForReading.read(upToCount: 1), Data("x".utf8))
+        XCTAssertThrowsError(try CodexAccountRollout.copy(threadID: id, from: source, to: target)) {
+            XCTAssertEqual($0 as? CodexAccountRollout.Failure, .busy)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.appending(path: history).path))
+        try input.fileHandleForWriting.close()
+        writer.waitUntilExit()
+        XCTAssertEqual(writer.terminationStatus, 0)
+        try CodexAccountRollout.copy(threadID: id, from: source, to: target)
+        XCTAssertEqual(try Data(contentsOf: target.appending(path: history)), bytes)
+    }
+
     func testReadsBeneathTheRootAndRefusesLinks() throws {
         let root = folder.appending(path: "projects", directoryHint: .isDirectory)
         let project = root.appending(path: "-work-app", directoryHint: .isDirectory)
@@ -70,15 +95,12 @@ final class PosixFilesTests: XCTestCase {
             XCTAssertFalse(files.isDirectory([name]), name)
         }
 
-        // As an account's `projects` linked to another's.
         let linkedRoot = folder.appending(path: "linked-projects", directoryHint: .isDirectory)
         try FileManager.default.createSymbolicLink(at: linkedRoot, withDestinationURL: root)
         XCTAssertEqual(ScopedFiles(root: linkedRoot).openRegularFile(["-work-app", "session.jsonl"])?.identity,
                        file.identity)
     }
 
-    /// A conversation Claude Code saved opens with its earlier turns: the newest part first, then the parts before it,
-    /// read through the file opened beneath the config's `projects`, back to its first request.
     func testAClaudeConversationReadsBackToItsFirstTurn() throws {
         let config = folder.appending(path: "config", directoryHint: .isDirectory)
         let project = config.appending(path: "projects/-work-app", directoryHint: .isDirectory)
@@ -109,9 +131,6 @@ final class PosixFilesTests: XCTestCase {
         XCTAssertEqual(Self.requests(shown), Array(1...40))
     }
 
-    /// A save from the Files panel or another device replaces the file only while it holds the bytes the person
-    /// reviewed and the save is still allowed, keeps its permissions whatever the umask, leaves no temporary file, and
-    /// writes nothing through a link beneath the folder.
     func testASaveReplacesOnlyTheReviewedFileBeneathTheFolder() throws {
         let root = folder.appending(path: "work", directoryHint: .isDirectory)
         let sources = root.appending(path: "Sources", directoryHint: .isDirectory)
@@ -167,7 +186,6 @@ final class PosixFilesTests: XCTestCase {
                              "content": .array([.object(["type": .string("text"), "text": .string(text)])])])]
     }
 
-    /// The requests' numbers, in order.
     private static func requests(_ entries: [TranscriptEntry]) -> [Int] {
         entries.compactMap { entry in
             guard case let .user(text, _) = entry.content, text.hasPrefix("Request ") else { return nil }

@@ -1,122 +1,126 @@
 import Foundation
 import Observation
 import UIKit
+import YardletMobileCore
 import YardletRemote
 
-/// A task's browser tabs on the connection (docs/REMOTE_PROTOCOL.md §15.25), as the Mac's own remote window keeps them:
-/// the tab screen shows one task's tabs and watches one of them while it is on screen; while none shows, the
-/// conversation on screen follows its task's list alone where the Mac offers that (`tabLists`), so it knows whether the
-/// task has tabs. One watch per connection: each request goes out in the order these calls make them, and the next
-/// watch replaces the last. Every frame is acknowledged once decoded, on the connection it came on, also one of a tab no
-/// longer watched; only the latest picture is kept, in memory.
 @MainActor
 @Observable
 final class TaskBrowser {
-    /// The watched tab's latest picture, decoded.
     struct Picture {
         let image: UIImage
         let tabID: String
-        /// The visible page in CSS pixels: what input counts in.
         let viewportWidth: Double
         let viewportHeight: Double
+        let edge: UIColor?
     }
 
-    /// The size the tab screen asks the tab to be drawn at: its page area in points, which the page takes as CSS pixels
-    /// as Safari on the phone does, and the largest picture it wants, the same area in pixels.
     struct Size: Equatable {
         var viewport: RemoteTabViewport
         var maxWidth: Int
         var maxHeight: Int
 
-        init?(width: Double, height: Double, scale: Double) {
-            guard let fitted = RemoteTabViewport.fitted(width: width, height: height, scale: scale) else { return nil }
+        init?(width: Double, height: Double, scale: Double, mode: RemoteTabViewportMode = .auto) {
+            guard let fitted = mode.sized(width: width, height: height, scale: scale, autoMobile: nil) else { return nil }
             viewport = fitted.viewport
             maxWidth = fitted.maxWidth
             maxHeight = fitted.maxHeight
         }
     }
 
-    /// Why the Mac did not take the person's input, a tab control or a permission's answer.
     enum Refusal: Equatable {
         case refused(RemoteError?)
-        /// A `file:` address outside the task's files, which opens only on the Mac (§15.30).
         case fileOutside
-        /// The permission prompt answered is no longer up: answered on the Mac, or the page moved on or asked again.
         case permissionGone
+        case codeNotTaken
+        case codeGone
     }
 
-    // MARK: - What the Mac answers
-
-    /// The Mac shows a task's tabs to the phone (`browserTabs`).
     private(set) var isOffered = false
-    /// It follows a task's list without a watched tab (`tabLists`).
     private(set) var listsTabs = false
-    /// It takes addresses and closes tabs (`tabControls`, §15.30).
     private(set) var controlsTabs = false
-    /// It takes the answer to a site's permission prompt (`tabPermissions`).
     private(set) var answersPermissions = false
-    /// It sends what the page copies after the phone's own input (`tabCopy`).
     @ObservationIgnored private var copiesFromPage = false
-    /// It sends the next frame while the last one's acknowledgement is on its way (`tabFramesInFlight`): frames show in
-    /// the order they came, so the phone asks for two.
     @ObservationIgnored private var takesFramesInFlight = false
 
-    /// Sends a request in the order of the ones before it; `HostSession` sets it.
     @ObservationIgnored var transport: (RemoteRequest, ((RemoteResponse) -> Void)?) -> Void = { _, _ in }
     @ObservationIgnored var isConnected: () -> Bool = { false }
 
-    // MARK: - The tab screen
-
-    /// The task whose browser the tab screen shows; nil while it is not on screen.
     private(set) var taskID: String?
-    private(set) var tabs: [RemoteBrowserTab] = []
-    private(set) var tabID: String?
+    private(set) var tabs: [RemoteBrowserTab] = [] {
+        didSet { holdMayHaveEnded() }
+    }
+    private(set) var tabID: String? {
+        didSet { holdMayHaveEnded() }
+    }
     private(set) var picture: Picture?
-    /// The Mac answered the watch, so `tabs` is its list.
+    private(set) var heldPresses = 0
+    private var takenTabID: String?
     private(set) var isListed = false
-    /// The Mac has no browser to show now.
     private(set) var isUnavailable = false
     var refusal: Refusal?
-    /// The permission prompt answered from here: its bar stays down while the Mac's list still has it.
     private(set) var answeredPrompt: Int?
+    private(set) var isSendingCode = false
+    private(set) var spentCodes: Set<String> = []
 
-    /// Each task's tabs as the Mac last listed them, for the conversation's browser button.
     private var remembered: [String: [RemoteBrowserTab]] = [:]
-    /// The task whose conversation is on screen, followed while the tab screen shows none.
     @ObservationIgnored private var followed: String?
     @ObservationIgnored private var size: Size?
-    /// Opened without a tab named: the tab that waits on the person comes first.
     @ObservationIgnored private var prefersWaiting = false
     @ObservationIgnored private var watchRevision = 0
     @ObservationIgnored private var resize: Task<Void, Never>?
     @ObservationIgnored private var pendingScroll: (x: Double, y: Double, deltaX: Double, deltaY: Double)?
     @ObservationIgnored private var scrollFlush: Task<Void, Never>?
-    /// Counts connections: an answer or a frame of an earlier one changes nothing.
     @ObservationIgnored private var connection = 0
-    /// Frames in the order they arrived, so a picture decoded late never replaces a newer one.
     @ObservationIgnored private var framesArrived = 0
     @ObservationIgnored private var frameShown = 0
+    @ObservationIgnored private var geometry: (width: Double, height: Double, scale: Double)?
+    @ObservationIgnored private var sizedAt: ContinuousClock.Instant?
+    @ObservationIgnored private var noteSettled = false
+    @ObservationIgnored private var noteTask: Task<Void, Never>?
+    private(set) var viewportNote: RemoteTabViewportNote?
+    var viewportMode: RemoteTabViewportMode = .auto {
+        didSet { if viewportMode != oldValue { applySize(switched: true) } }
+    }
 
-    /// How long the screen stays at a new size before the tab takes it: the screen's first layouts pass through others.
     nonisolated static let resizeRest: Duration = .milliseconds(200)
-    /// Scrolling goes at most this often, the movements between added up.
+    nonisolated static let noteSettle: Duration = .seconds(2)
+    nonisolated static let noteLinger: Duration = .milliseconds(800)
     nonisolated static let scrollInterval: Duration = .milliseconds(100)
 
     var watchedTab: RemoteBrowserTab? { tabs.first { $0.tabId == tabID } }
 
-    /// The watched tab's permission prompt for its bar, while the Mac takes its answer from here and it was not answered
-    /// from here already.
+    var isPageShown: Bool { picture.map { $0.tabID == tabID } ?? false }
+
+    var isAgentHolding: Bool { watchedTab?.agentHolding == true && takenTabID != tabID }
+
+    private func holdMayHaveEnded() {
+        guard watchedTab?.agentHolding != true else { return }
+        takenTabID = nil
+        if heldPresses != 0 { heldPresses = 0 }
+    }
+
+    func takeControl() {
+        guard let taskID, let tabID, isAgentHolding else { return }
+        takenTabID = tabID
+        dropScroll()
+        let sent = send(.takeTabControl(taskID: taskID, tabID: tabID)) { [weak self] response in
+            guard let self, !response.ok else { return }
+            if self.takenTabID == tabID { self.takenTabID = nil }
+            self.refuse(taskID, .refused(response.error))
+        }
+        if !sent { takenTabID = nil }
+    }
+
     var pendingPermission: RemoteTabPermission? {
         guard answersPermissions, let permission = watchedTab?.permission, permission.prompt != answeredPrompt else { return nil }
         return permission
     }
 
-    /// The task's tabs as the Mac last listed them to the phone.
     func tabs(for taskID: String) -> [RemoteBrowserTab] {
         remembered[taskID] ?? []
     }
 
-    /// What the snapshot says the Mac answers.
     func apply(_ snapshot: RemoteResponse) {
         isOffered = snapshot.browserTabs == true
         listsTabs = isOffered && snapshot.tabLists == true
@@ -126,9 +130,6 @@ final class TaskBrowser {
         takesFramesInFlight = isOffered && snapshot.tabFramesInFlight == true
     }
 
-    // MARK: - Watching
-
-    /// The tab screen shows the task's browser: `tabID`, else the tab it showed, else the one waiting, else the front tab.
     func show(_ taskID: String, tabID: String?) {
         if self.taskID != taskID {
             self.taskID = taskID
@@ -139,12 +140,12 @@ final class TaskBrowser {
             isUnavailable = false
             answeredPrompt = nil
             prefersWaiting = tabID == nil
+            dropNote()
         }
         refusal = nil
         watch(tabID ?? self.tabID)
     }
 
-    /// The tab screen left: the watch ends, or goes back to the followed conversation's list. Its picture goes.
     func hide() {
         guard let taskID else { return }
         self.taskID = nil
@@ -156,27 +157,25 @@ final class TaskBrowser {
         refusal = nil
         answeredPrompt = nil
         resize?.cancel()
+        dropNote()
         scrollFlush?.cancel()
         scrollFlush = nil
         pendingScroll = nil
         followList(ending: taskID)
     }
 
-    /// The conversation of `taskID` is on screen.
     func follow(_ taskID: String) {
         guard followed != taskID else { return }
         followed = taskID
         if self.taskID == nil { followList(ending: nil) }
     }
 
-    /// The conversation of `taskID` left the screen; another one's follow is not touched.
     func unfollow(_ taskID: String) {
         guard followed == taskID else { return }
         followed = nil
         if self.taskID == nil { followList(ending: taskID) }
     }
 
-    /// A new connection, once its snapshot said what the Mac answers: the tab screen's watch again, else the followed list.
     func rewatch() {
         if taskID != nil {
             watch(tabID)
@@ -185,15 +184,16 @@ final class TaskBrowser {
         }
     }
 
-    /// The connection ended: what was asked on it is answered no more, and a scroll waiting to go goes nowhere.
     func connectionEnded() {
         connection += 1
         scrollFlush?.cancel()
         scrollFlush = nil
         pendingScroll = nil
         resize?.cancel()
-        // An answer that may not have reached the Mac: the next list says whether the prompt is still up.
+        dropNote()
         answeredPrompt = nil
+        takenTabID = nil
+        isSendingCode = false
     }
 
     func select(_ tabID: String) {
@@ -202,12 +202,28 @@ final class TaskBrowser {
         watch(tabID)
     }
 
-    /// The screen's page area, watched once it rests there: the screen opening, the phone turning, a bar coming.
-    func setSize(_ size: Size) {
+    func setGeometry(width: Double, height: Double, scale: Double) {
+        guard width.isFinite, height.isFinite, scale.isFinite, width >= 1, height >= 1, scale > 0 else { return }
+        geometry = (width, height, scale)
+        applySize(switched: false)
+    }
+
+    private func applySize(switched: Bool) {
+        guard let geometry,
+              let size = Size(width: geometry.width, height: geometry.height, scale: geometry.scale, mode: viewportMode)
+        else { return }
+        if picture != nil, let shown = self.size, switched || size.viewport != shown.viewport { note(size.viewport) }
         guard size != self.size else { return }
+        let clock = ContinuousClock()
+        let quiet = switched || sizedAt.map { clock.now - $0 >= Self.resizeRest } ?? true
+        sizedAt = clock.now
         self.size = size
         resize?.cancel()
         guard taskID != nil else { return }
+        if quiet {
+            watch(tabID)
+            return
+        }
         resize = Task { [weak self] in
             try? await Task.sleep(for: Self.resizeRest)
             guard !Task.isCancelled, let self, self.taskID != nil else { return }
@@ -215,7 +231,39 @@ final class TaskBrowser {
         }
     }
 
-    /// The list alone (`listOnly`), where the Mac offers it; with nothing to follow, the watch of `ending` stops.
+    private func note(_ viewport: RemoteTabViewport) {
+        let note = RemoteTabViewportNote(viewport)
+        viewportNote = note
+        noteSettled = false
+        noteTask?.cancel()
+        if let picture, note.isShown(viewportWidth: picture.viewportWidth, viewportHeight: picture.viewportHeight) {
+            settleNote()
+            return
+        }
+        noteTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.noteSettle)
+            guard !Task.isCancelled else { return }
+            self?.viewportNote = nil
+        }
+    }
+
+    private func settleNote() {
+        guard viewportNote != nil, !noteSettled else { return }
+        noteSettled = true
+        noteTask?.cancel()
+        noteTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.noteLinger)
+            guard !Task.isCancelled else { return }
+            self?.viewportNote = nil
+        }
+    }
+
+    private func dropNote() {
+        noteTask?.cancel()
+        noteTask = nil
+        if viewportNote != nil { viewportNote = nil }
+    }
+
     private func followList(ending: String?) {
         watchRevision += 1
         guard let task = followed, listsTabs else {
@@ -229,7 +277,6 @@ final class TaskBrowser {
         }
     }
 
-    /// Watches `tabID` of the shown task (the front tab when nil), once the screen's size is known.
     private func watch(_ tabID: String?) {
         guard let taskID else { return }
         if tabID != self.tabID {
@@ -246,7 +293,6 @@ final class TaskBrowser {
             if response.ok {
                 self.watched(taskID, response)
             } else if response.error?.code == .notFound, tabID != nil {
-                // The tab closed meanwhile: the front tab.
                 self.watch(nil)
             } else {
                 self.isListed = true
@@ -277,8 +323,6 @@ final class TaskBrowser {
         if remembered[taskID] != tabs { remembered[taskID] = tabs }
     }
 
-    // MARK: - What the Mac sends
-
     func receive(_ event: RemoteEvent) {
         switch event.event {
         case .tabFrame:
@@ -286,14 +330,12 @@ final class TaskBrowser {
         case .browserTabsChanged:
             tabsChanged(event)
         case .tabCopied:
-            // Copied by the page after this phone's own input: a copy made here (§15.25).
             if copiesFromPage, let text = event.text, !text.isEmpty { UIPasteboard.general.string = text }
         default:
             break
         }
     }
 
-    /// Decoded off the main thread, then acknowledged on the connection it came on, then shown if still watched.
     private func frame(_ event: RemoteEvent) {
         guard let number = event.frame else { return }
         let connection = connection
@@ -301,25 +343,49 @@ final class TaskBrowser {
         let order = framesArrived
         let data = event.image
         Task { [weak self] in
-            let image = await Self.decode(data)
+            let decoded = await Self.decode(data)
             guard let self, self.connection == connection else { return }
             self.send(.tabFrameAck(taskID: event.taskId ?? "", tabID: event.tabId ?? "", frame: number))
             guard order > self.frameShown, let taskID = self.taskID, event.taskId == taskID, let tabID = self.tabID,
                   event.tabId == tabID, let viewportWidth = event.viewportWidth, let viewportHeight = event.viewportHeight,
                   viewportWidth > 0, viewportHeight > 0,
-                  // A picture that does not decode keeps the last one on screen.
-                  let image else { return }
+                  let decoded else { return }
             self.frameShown = order
-            self.picture = Picture(image: image, tabID: tabID, viewportWidth: viewportWidth, viewportHeight: viewportHeight)
+            self.picture = Picture(image: decoded.image, tabID: tabID, viewportWidth: viewportWidth,
+                                   viewportHeight: viewportHeight, edge: decoded.edge)
+            if let note = self.viewportNote, note.isShown(viewportWidth: viewportWidth, viewportHeight: viewportHeight) {
+                self.settleNote()
+            }
         }
     }
 
-    nonisolated private static func decode(_ data: Data?) async -> UIImage? {
+    nonisolated private static func decode(_ data: Data?) async -> (image: UIImage, edge: UIColor?)? {
         guard let data else { return nil }
         return await Task.detached(priority: .userInitiated) {
-            let image = UIImage(data: data)
-            return image?.preparingForDisplay() ?? image
+            guard let image = UIImage(data: data) else { return nil }
+            let prepared = image.preparingForDisplay() ?? image
+            return (prepared, (prepared.cgImage ?? image.cgImage).flatMap(edgeColor))
         }.value
+    }
+
+    nonisolated static func edgeColor(of image: CGImage) -> UIColor? {
+        let side = 8
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side * 4,
+                                      space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        context.interpolationQuality = .medium
+        context.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+        guard let data = context.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        var sum = (red: 0, green: 0, blue: 0, count: 0)
+        for y in 0..<side {
+            for x in 0..<side where (x == 0 || x == side - 1) && y >= side / 2 || y == side - 1 {
+                let pixel = (y * side + x) * 4
+                sum = (sum.red + Int(data[pixel]), sum.green + Int(data[pixel + 1]), sum.blue + Int(data[pixel + 2]), sum.count + 1)
+            }
+        }
+        let count = CGFloat(sum.count) * 255
+        return UIColor(red: CGFloat(sum.red) / count, green: CGFloat(sum.green) / count, blue: CGFloat(sum.blue) / count,
+                       alpha: 1)
     }
 
     private func tabsChanged(_ event: RemoteEvent) {
@@ -328,7 +394,6 @@ final class TaskBrowser {
         remember(listed, for: taskID)
         guard self.taskID == taskID else { return }
         tabs = listed
-        // The watched tab closed, or the task had none: the Mac's front tab now.
         if let tabID, !listed.contains(where: { $0.tabId == tabID }) {
             watch(listed.first { $0.active == true }?.tabId ?? listed.first?.tabId)
         } else if tabID == nil, !listed.isEmpty {
@@ -336,23 +401,26 @@ final class TaskBrowser {
         }
     }
 
-    // MARK: - The person's input
-
-    /// One input to the watched tab; a long text goes in parts the Mac takes. A scroll waiting to go goes first.
     func input(_ input: RemoteTabInput) {
         guard let taskID, let tabID else { return }
+        if isAgentHolding, input.kind != .navigate, !(input.kind == .key && input.key == "Meta+c") {
+            dropScroll()
+            if [.click, .key, .text].contains(input.kind) || input.action == "down" { heldPresses &+= 1 }
+            return
+        }
         if input.kind != .scroll { flushScroll() }
         let parts = input.kind == .text ? Self.textParts(input.text ?? "").map(RemoteTabInput.text) : [input]
         for part in parts {
             send(.tabInput(taskID: taskID, tabID: tabID, input: part)) { [weak self] response in
-                guard !response.ok else { return }
-                self?.refuse(taskID, .refused(response.error))
+                guard let self, !response.ok else { return }
+                if response.error?.code == .notAllowed, self.isAgentHolding { return }
+                self.refuse(taskID, .refused(response.error))
             }
         }
     }
 
-    /// A finger's movement on the page, sent at most ten times a second with the movements between added up.
     func scroll(x: Double, y: Double, deltaX: Double, deltaY: Double) {
+        guard !isAgentHolding else { return }
         let pending = pendingScroll
         pendingScroll = (x, y, (pending?.deltaX ?? 0) + deltaX, (pending?.deltaY ?? 0) + deltaY)
         guard scrollFlush == nil else { return }
@@ -364,19 +432,22 @@ final class TaskBrowser {
         }
     }
 
+    private func dropScroll() {
+        pendingScroll = nil
+        scrollFlush?.cancel()
+        scrollFlush = nil
+    }
+
     private func flushScroll() {
         guard let pending = pendingScroll else { return }
         scrollFlush?.cancel()
         scrollFlush = nil
         let deltaX = pending.deltaX.rounded(), deltaY = pending.deltaY.rounded()
-        // What is under a whole pixel stays for the next movement: the Mac refuses a scroll of nothing.
         pendingScroll = (pending.x, pending.y, pending.deltaX - deltaX, pending.deltaY - deltaY)
         guard deltaX != 0 || deltaY != 0 else { return }
         input(RemoteTabInput(kind: .scroll, x: pending.x, y: pending.y, deltaX: deltaX, deltaY: deltaY))
     }
 
-    /// §15.30: an address or a search in the watched tab, as the Mac's address field takes it; the screen then watches
-    /// the tab it opened in.
     func openAddress(_ address: String) {
         let text = address.trimmingCharacters(in: .whitespacesAndNewlines)
         guard controlsTabs, let taskID, !text.isEmpty else { return }
@@ -396,7 +467,6 @@ final class TaskBrowser {
         }
     }
 
-    /// §15.30: asks the tab to close; the list says whether it did.
     func closeTab(_ tabID: String) {
         guard controlsTabs, let taskID else { return }
         send(.closeTab(taskID: taskID, tabID: tabID)) { [weak self] response in
@@ -405,9 +475,6 @@ final class TaskBrowser {
         }
     }
 
-    /// The site's permission prompt on the watched tab, answered as the Mac panel's bar answers it, in order with the
-    /// tab's input. The bar goes at once; a refusal brings it back, unless the prompt is no longer up, which nothing waits
-    /// for. The prompt's number goes back exactly as the Mac sent it.
     func answerPermission(_ answer: RemoteTabPermissionAnswer) {
         guard let taskID, let tabID, let prompt = pendingPermission?.prompt else { return }
         flushScroll()
@@ -422,11 +489,33 @@ final class TaskBrowser {
         if !sent { answeredPrompt = nil }
     }
 
+    func fillCode(_ text: String) -> Bool {
+        guard let taskID, let tabID, let requestID = watchedTab?.requestId, !requestID.isEmpty, !spentCodes.contains(requestID),
+              MobileHandoffCode.canSend(text, pageShown: isPageShown, connected: isConnected(), sending: isSendingCode),
+              let code = RemoteOneTimeCode.normalized(text) else { return false }
+        flushScroll()
+        isSendingCode = true
+        refusal = nil
+        let sent = send(.fillCode(taskID: taskID, requestID: requestID, tabID: tabID, code: code)) { [weak self] response in
+            guard let self else { return }
+            self.isSendingCode = false
+            let outcome = MobileHandoffCode.outcome(response)
+            if outcome.closesField { self.spentCodes.insert(requestID) }
+            switch outcome {
+            case .taken: break
+            case .notTaken: self.refuse(taskID, .codeNotTaken)
+            case .gone: self.refuse(taskID, .codeGone)
+            case let .retry(error): self.refuse(taskID, .refused(error))
+            }
+        }
+        if !sent { isSendingCode = false }
+        return sent
+    }
+
     private func refuse(_ taskID: String, _ refusal: Refusal) {
         if self.taskID == taskID { self.refusal = refusal }
     }
 
-    /// Sends `request` while connected; its answer is read only while the connection it went on lasts.
     @discardableResult
     private func send(_ request: RemoteRequest, onResponse: ((RemoteResponse) -> Void)? = nil) -> Bool {
         guard isConnected() else { return false }
@@ -438,7 +527,6 @@ final class TaskBrowser {
         return true
     }
 
-    /// Parts of at most `maxTabInputCharacters` characters and `maxTabInputBytes` bytes, never a character split in two.
     nonisolated static func textParts(_ text: String) -> [String] {
         var parts: [String] = []
         var part = ""
@@ -461,24 +549,14 @@ final class TaskBrowser {
     }
 }
 
-/// Follows the phone's field under the tab's picture and says what the page should get (§15.25): committed text as
-/// `text`, and a Backspace for each character of sent text the field lost. What the keyboard is still composing stays on
-/// the phone until committed: marked text (a word with its candidates), and on a keyboard that composes in place, as
-/// iOS's Korean keyboard replaces the last syllable while its letters join, a new last syllable until the next character
-/// or a commit. While a keyboard marks text, nothing is taken back, since it may take a sent word back into its
-/// composition and commit it again.
 struct TypedText {
     enum Typed: Equatable {
         case text(String)
-        /// One Backspace on the page: text already sent was deleted in the field.
         case backspace
     }
 
-    /// What the page has from the field, as the field still shows it.
     private var sent = ""
 
-    /// The field now holds `text`, the keyboard marking from `composingFrom` (UTF-16 offset) to the end, or composing
-    /// its last character in place (`composesInPlace`).
     mutating func changed(_ text: String, composingFrom start: Int? = nil, composesInPlace: Bool = false) -> [Typed] {
         if let start, start < text.utf16.count {
             let index = String.Index(utf16Offset: max(0, start), in: text)
@@ -501,12 +579,10 @@ struct TypedText {
         return typed
     }
 
-    /// The field was emptied; the page keeps what it has.
     mutating func reset() {
         sent = ""
     }
 
-    /// A Hangul syllable or letter, which the next letter typed may still change.
     static func isHangul(_ character: Character) -> Bool {
         character.unicodeScalars.contains {
             (0x1100...0x11FF).contains($0.value) || (0x3130...0x318F).contains($0.value)

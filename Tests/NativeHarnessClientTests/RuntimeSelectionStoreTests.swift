@@ -13,6 +13,29 @@ final class RuntimeSelectionStoreTests: XCTestCase {
         )
     }
 
+    func testGrokBuildLooksInItsInstallerFolderAndCursorAgentRefusesTheGrokBinary() throws {
+        let home = URL(filePath: "/tmp/home", directoryHint: .isDirectory)
+        XCTAssertEqual(Array(RuntimeSelectionStore.candidates(for: .grokBuild, home: home).prefix(2)).map { $0.path(percentEncoded: false) },
+                       ["/tmp/home/.grok/bin/grok", "/tmp/home/.local/bin/grok"])
+        XCTAssertEqual(HarnessCatalog.descriptor(for: .grokBuild)?.websiteURL.absoluteString, "https://docs.grok.com/build")
+
+        let root = FileManager.default.temporaryDirectory.appending(path: "nhc-cursor-grok-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appending(path: ".grok/downloads", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
+        let grok = downloads.appending(path: "grok-1.0.106-macos-aarch64")
+        XCTAssertTrue(FileManager.default.createFile(atPath: grok.path(percentEncoded: false), contents: Data(),
+                                                     attributes: [.posixPermissions: 0o755]))
+        let cursorAlias = root.appending(path: "cursor-agent")
+        try FileManager.default.createSymbolicLink(at: cursorAlias, withDestinationURL: grok)
+        XCTAssertEqual(RuntimeSelectionStore.installs([cursorAlias], for: .cursorAgent), [])
+        XCTAssertEqual(RuntimeSelectionStore.installs([cursorAlias], for: .grokBuild).count, 1)
+        XCTAssertFalse(RuntimeSelectionStore.isCompatibleRuntime(cursorAlias, for: .cursorAgent))
+        XCTAssertFalse(RuntimeSelectionStore.isCompatibleRuntime(root.appending(path: "grok"), for: .cursorAgent))
+        XCTAssertTrue(RuntimeSelectionStore.isCompatibleRuntime(root.appending(path: "cursor-agent-real"), for: .cursorAgent))
+        XCTAssertTrue(RuntimeSelectionStore.isCompatibleRuntime(cursorAlias, for: .grokBuild))
+    }
+
     func testConnectedDescriptorsContainOnlyExecutableSelections() throws {
         let fileManager = FileManager.default
         let root = fileManager.temporaryDirectory
@@ -68,12 +91,10 @@ final class RuntimeSelectionStoreTests: XCTestCase {
 
         try fileManager.removeItem(at: executable)
 
-        // What reads the runtime often does not look at the file; it follows a look away from the main thread.
         XCTAssertEqual(store.knownURL(for: .pi), executable.standardizedFileURL)
         try await waitUntil { store.knownURL(for: .pi) == nil }
         XCTAssertFalse(store.connectedDescriptors.contains { $0.id == .pi })
 
-        // Whatever starts the CLI looks at the file, and what the screens read follows it at once.
         XCTAssertTrue(fileManager.createFile(atPath: executable.path, contents: Data()))
         try fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
         XCTAssertEqual(store.selectedURL(for: .pi), executable.standardizedFileURL)
@@ -129,7 +150,6 @@ final class RuntimeSelectionStoreTests: XCTestCase {
         XCTAssertEqual(store.selectedURL(for: .antigravityCLI), agy.standardizedFileURL)
     }
 
-    /// A removed harness's saved runtime choice is forgotten; the other choices stay.
     func testRemovedHarnessRuntimeChoiceIsForgotten() throws {
         let defaults = try XCTUnwrap(
             UserDefaults(suiteName: testDefaultsSuite("NativeHarnessClientTests"))
@@ -147,9 +167,6 @@ final class RuntimeSelectionStoreTests: XCTestCase {
         XCTAssertEqual(store.selectedURL(for: .pi), URL(filePath: "/usr/bin/true"))
     }
 
-    /// With no runtime chosen, a harness uses its newest install: before the versions are read,
-    /// the first in order; after, the newest, also at the next launch without running anything.
-    /// A file that changed is read again, and nothing is saved as the person's choice.
     func testAHarnessWithNoChosenRuntimeUsesItsNewestInstall() async throws {
         let root = try temporaryFolder("nhc-newest-runtime")
         let homebrew = try versionScript(root.appending(path: "opt/homebrew/bin/codex"), "codex-cli 0.163.0")
@@ -178,15 +195,12 @@ final class RuntimeSelectionStoreTests: XCTestCase {
         await next.findNewest()
         XCTAssertEqual(reads.count, 2)
 
-        // Homebrew moves past the app's bundle: only that file runs `--version` again.
         try versionScript(homebrew, "codex-cli 0.170.12")
         await next.findNewest()
         XCTAssertEqual(next.selectedURL(for: .codex), homebrew.standardizedFileURL)
         XCTAssertEqual(reads.urls.dropFirst(2), [homebrew.standardizedFileURL])
     }
 
-    /// A runtime the person chose stays when a newer install appears elsewhere. The newer one is
-    /// offered (an older one is not), and using it drops the choice.
     func testAChosenRuntimeStaysAndANewerInstallIsOffered() async throws {
         let root = try temporaryFolder("nhc-chosen-runtime")
         let local = try versionScript(root.appending(path: ".local/bin/codex"), "codex-cli 0.150.0")
@@ -210,9 +224,6 @@ final class RuntimeSelectionStoreTests: XCTestCase {
         XCTAssertNil(defaults.string(forKey: "runtime.codex.executablePath"))
     }
 
-    /// The order breaks a tie between equal versions (product document 13.100). A GUI launch's
-    /// `PATH` has only the system's folders, so an install a package manager put elsewhere (npm
-    /// under nvm, Volta, pnpm) is looked for where the person's shell would find it.
     func testCodexCandidatesListUserManagedInstallsBeforeChatGPTBundle() throws {
         let home = FileManager.default.temporaryDirectory
             .appending(path: "nhc-codex-candidates-\(UUID().uuidString)", directoryHint: .isDirectory)
@@ -232,12 +243,10 @@ final class RuntimeSelectionStoreTests: XCTestCase {
             home.appending(path: "Library/pnpm/codex"),
             URL(filePath: "/opt/homebrew/bin/codex"),
             URL(filePath: "/usr/local/bin/codex"),
-            // nvm's newest Node first.
             nvm.appending(path: "v22.11.0/bin/codex"),
             nvm.appending(path: "v9.11.2/bin/codex"),
             URL(filePath: "/custom/bin/codex"),
             URL(filePath: "/usr/bin/codex"),
-            // ChatGPT moved its bundled runtime in September 2026; the older layout stays last.
             URL(filePath: "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"),
             URL(filePath: "/Applications/ChatGPT.app/Contents/Resources/codex")
         ].map { $0.path(percentEncoded: false) }
@@ -290,6 +299,30 @@ final class RuntimeSelectionStoreTests: XCTestCase {
         )
     }
 
+    func testAnEarlierScanThatEndsLateKeepsTheLaterScansInstalls() async throws {
+        let root = try temporaryFolder("nhc-late-scan")
+        let first = try versionScript(root.appending(path: "a/claude"), "2.1.80")
+        let second = try versionScript(root.appending(path: "b/claude"), "2.1.90")
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: testDefaultsSuite("NativeHarnessClientTests")))
+        defaults.set(first.path(percentEncoded: false), forKey: "runtime.claude-code.executablePath")
+        let scans = HeldScan(first)
+        let store = RuntimeSelectionStore(defaults: defaults, candidates: { scans.urls(for: $0) },
+                                          versions: RuntimeVersionCache(defaults: defaults))
+
+        XCTAssertEqual(store.discoveredInstalls(for: .claudeCode), [])
+        try await waitUntil { scans.isHolding }
+        scans.add(second)
+        await store.findNewest()
+        let both = [first, second].map(\.standardizedFileURL)
+        XCTAssertEqual(store.discoveredInstalls(for: .claudeCode), both)
+
+        scans.release()
+        try await waitUntil { scans.wasReleased }
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(store.discoveredInstalls(for: .claudeCode), both)
+        XCTAssertEqual(scans.count, 2)
+    }
+
     private func temporaryFolder(_ name: String) throws -> URL {
         let root = FileManager.default.temporaryDirectory
             .appending(path: "\(name)-\(UUID().uuidString)", directoryHint: .isDirectory)
@@ -298,7 +331,6 @@ final class RuntimeSelectionStoreTests: XCTestCase {
         return root
     }
 
-    /// An executable that prints `version` for `--version`, as a harness CLI does.
     @discardableResult
     private func versionScript(_ url: URL, _ version: String) throws -> URL {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -308,7 +340,6 @@ final class RuntimeSelectionStoreTests: XCTestCase {
     }
 }
 
-/// The runtimes a version cache ran `--version` on, in order.
 private final class ReadLog: @unchecked Sendable {
     private let lock = NSLock()
     private var all: [URL] = []
@@ -316,4 +347,34 @@ private final class ReadLog: @unchecked Sendable {
     func add(_ url: URL) { lock.withLock { all.append(url.standardizedFileURL) } }
     var urls: [URL] { lock.withLock { all } }
     var count: Int { urls.count }
+}
+
+private final class HeldScan: @unchecked Sendable {
+    private let lock = NSLock()
+    private let gate = DispatchSemaphore(value: 0)
+    private var claude: [URL]
+    private var calls = 0
+    private var holding = false
+    private var released = false
+
+    init(_ url: URL) { claude = [url] }
+    func add(_ url: URL) { lock.withLock { claude.append(url) } }
+    var isHolding: Bool { lock.withLock { holding } }
+    var wasReleased: Bool { lock.withLock { released } }
+    var count: Int { lock.withLock { calls } }
+
+    func release() { gate.signal() }
+
+    func urls(for harness: HarnessKind) -> [URL] {
+        guard harness == .claudeCode else { return [] }
+        let (call, urls) = lock.withLock {
+            calls += 1
+            return (calls, claude)
+        }
+        guard call == 1 else { return urls }
+        lock.withLock { holding = true }
+        gate.wait()
+        lock.withLock { released = true }
+        return urls
+    }
 }

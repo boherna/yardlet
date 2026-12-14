@@ -11,9 +11,9 @@ share an email or a provider.
   to show an existing sign-in.
 - The **Harnesses** section of Settings covers install state and executable settings. Whether an account is signed in
   does not decide whether a harness is installed. The account list can be narrowed with a harness filter and search. At
-  first only **Harnesses in use** show (harnesses that have tasks or saved accounts, that an agent ran a subagent on
-  with `run_agent` in the last 30 days, or that were chosen for new tasks, or all of them if there are none), and **All
-  harnesses** or a single harness is picked in the same filter. For the subagents, Yardlet keeps one preference,
+  first only harnesses **In use** show (harnesses that have tasks or saved accounts, that an agent ran a subagent on
+  with `run_agent` in the last 30 days, or that were chosen for new tasks, or all of them if there are none).
+  Below the search field, choose **All** or select a harness by its logo. For the subagents, Yardlet keeps one preference,
   `Yardlet.subagentHarnessUse`, with each harness's name and the time of its last subagent and nothing else; an entry
   older than 30 days is dropped when a subagent starts or Yardlet launches, and the preference goes once none is left.
   Yardlet's own evaluation judges are not counted.
@@ -21,9 +21,15 @@ share an email or a provider.
   ago", and Yardlet looks them up again in the background and updates each one as its answer arrives. A signed-out
   account shows as signed out, and a lookup that could not finish shows "Couldn't refresh · updated N min. ago". Every
   harness uses the same rows, limits and wording.
+- In a Claude Code or Codex task, **Choose account…** opens the account sheet from the task title menu or the sidebar row's
+  context menu. Both menus offer it in a remote Mac window when the host supports task actions.
+  The same choices appear in the session rail under **Settings › Account**. Claude accounts need shared
+  history. For a saved native Codex thread, choosing a different signed-in home copies the conversation
+  there and resumes the same thread. Choosing the default login again brings the latest copy back. The
+  previous home retains its copy. A pending choice can be cancelled while the current turn finishes.
 - There is one account list (`AccountList`), and it shows in four places with the same rows, update wording and
   refresh position: the popover of the new task's account chip (that harness's default sign-in and
-  saved accounts), a task's **Choose account** sheet (only accounts that share that task's history, most remaining limit
+  saved accounts), a task's **Choose account** sheet (eligible accounts, most remaining limit
   first), the limit card's **Continue with another account** popover (the same list) and Settings › Harness Accounts (harness
   filter and search, grouped by account). Where an account is chosen for a task, its limits are bars with their reset
   times. Settings › Harness Accounts is about the accounts themselves (sign-in, which account new tasks use, adding and
@@ -39,14 +45,25 @@ share an email or a provider.
 - The account is chosen next to the project and harness in the new task composer. The picker shows the default
   connection and additional accounts together, and **Add another account** and **Manage accounts** open directly for
   that harness.
-- Adding an account keeps the harness context and leads into sign-in. The account name and folder choice are advanced
-  settings. An account added without a name is saved under its harness's name and never shows a number. Rows name an
-  account by the address it signed in to, with its organization after it ("jordan@example.com (Example Team)", or
-  "(Personal)" for the address's own), and its harness and plan on the line under it; a saved account's folder keeps
-  that address after a sign-out. Until an account says which account it is, it reads as its harness and its folder.
+- Adding an account keeps the harness context and leads into sign-in. When no harness has been chosen, select it
+  by logo and name from the installed harnesses that support separate account folders. The account name and folder
+  choice are advanced settings. An account added without a name is saved under its harness's name and never shows a
+  number. Rows name an account by the address it signed in to, with its organization after it ("jordan@example.com (Example Team)", or
+  "(Personal)" for the address's own), and its harness and plan on the line under it. A saved account and a default
+  login keep the address and organization they last signed in to after a sign-out, an expired sign-in or a missing
+  folder, and signing in again fills in that address; a Claude Code login Yardlet never read signed in takes them from
+  its `.claude.json`, which holds no credential. Until an account says which account it is, it reads as its harness
+  and its folder.
   A name the person gave stays, and earlier versions' numbered names ("Claude Code account 6") read as the address.
-  Messages that name a saved account (removing it, moving its tasks, a task's menu) use the same words, with the
-  folder when two folders of one account would read the same. Pi picks the provider first. Sign-in for each provider
+  When several connections are one account, the account header names the harness ("Claude Code · Claude Max plan")
+  when they all belong to one harness, followed by the provider when it is not that harness's own ("OpenCode ·
+  Anthropic"), and names only the provider ("Anthropic") when different harnesses share the account. Each
+  connection row under it is titled by its harness or the name the person gave it, and says the address on the line
+  under it. When two rows would read the same, the default login reads as "Claude Code · Default login" and a saved
+  connection as its saved name, numbered names included ("Claude Code account 4"); the folder is named only when the
+  saved names are the same too. Messages that name a saved account (removing it, moving its tasks, a task's menu) use
+  the address, followed by the same saved name or folder when two connections of one account would read the same.
+  Pi picks the provider first. Sign-in for each provider
   and API-key entry belong to the CLI.
 - In Settings › Harness Accounts, a signed-in account's menu has **Sign In Again…**, which opens the harness's sign-in
   for the same folder, so the account keeps its conversations; Claude Code's sign-in page gets the account's address
@@ -66,6 +83,20 @@ share an email or a provider.
   says when the CLI refuses it. A Codex thread needs no login, so an existing Codex task stops at its next turn.
 - Harnesses that do not support a new account environment get no add button that would not work. The account, session ID
   and draft of existing tasks do not change with this selection UI change.
+
+## Sending at 100% usage
+
+When a local send would use an exhausted plan, the new-task or task composer keeps the draft and attachments.
+A notice above the input names the account, says the plan is 100% used, gives the reset time when available
+and warns that sending now could cost extra. **Switch account** is available when another usable account
+has room. Claude Code requires shared history. A saved native Codex task can switch to a different signed-in
+home, including the default login. Switching leaves the draft for review. With a Codex switch pending, a
+normal send waits in the queue and the account that delivers it is checked then. Sending directly into
+the running turn still checks the current account.
+
+**Send anyway** submits the current draft once. The host checks the account, model and exhausted window again
+at delivery. The confirmation belongs to this call alone. It is never saved, attached to a queued message,
+or used by an automatic continuation. Sending normally after the reset needs no confirmation.
 
 ## Flows to check
 

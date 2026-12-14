@@ -1,15 +1,10 @@
 import AppKit
 import SwiftUI
 
-/// Settings → Connectors → Add connector → Mail (IMAP): a mail account without an API, over IMAP and SMTP
-/// with an app password (docs/MAILBOX.md, "Mail accounts over IMAP"). The address picks the service;
-/// its steps say what to turn on at the service first, with a link to where. Yardlet signs in once to
-/// check, keeps the password in the keychain, and lists the account in the mailbox and as a connector.
 struct MailAccountSetupPage: View {
     let center: ConnectorCenter
     @State private var address: String
     @State private var password = ""
-    /// The service chosen by hand; nil follows the address.
     @State private var chosenPreset: String?
     @State private var custom: MailServerSettings
     @State private var busy = false
@@ -17,7 +12,6 @@ struct MailAccountSetupPage: View {
     @FocusState private var isAddressFocused: Bool
     @AppStorage(ConnectorSetupProgress.key) private var openedSteps = ""
 
-    /// The "Other IMAP server" choice, which shows the server fields.
     static let otherID = "other"
 
     init(center: ConnectorCenter, address: String = "", password: String = "", preset: String? = nil) {
@@ -31,7 +25,6 @@ struct MailAccountSetupPage: View {
 
     private var trimmedAddress: String { address.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    /// The service chosen, else the one the address is at, else other servers once an address is typed.
     private var presetID: String? {
         chosenPreset ?? MailServerPreset.matching(trimmedAddress)?.id
             ?? (trimmedAddress.contains("@") && MailServerPreset.connectorService(for: trimmedAddress) == nil ? Self.otherID : nil)
@@ -57,11 +50,9 @@ struct MailAccountSetupPage: View {
             && MailServerPreset.connectorService(for: trimmedAddress) == nil
     }
 
-    private var assistant: ConnectorSetupAssistant {
-        .mail(preset, opened: ConnectorSetupProgress.decode(openedSteps), accountEntered: canConnect)
-    }
-
     var body: some View {
+        let assistant = ConnectorSetupAssistant.mail(preset, address: trimmedAddress, opened: ConnectorSetupProgress.decode(openedSteps),
+                                                    accountEntered: canConnect)
         VStack(alignment: .leading, spacing: 14) {
             Label {
                 Text(L10n.string("Yardlet signs in to your mail server itself with an app password, which stays in your keychain. Mail is read from the server and kept in memory only."))
@@ -109,11 +100,9 @@ struct MailAccountSetupPage: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        // Another service has other steps, so the website steps ticked for the last one start over.
         .onChange(of: presetID) { forgetServiceSteps() }
     }
 
-    /// The service, which the address picks; a menu to choose another or type a server.
     private var serviceRow: some View {
         HStack(spacing: 8) {
             Text(L10n.string("Mail service")).font(.callout.weight(.medium))
@@ -135,11 +124,8 @@ struct MailAccountSetupPage: View {
         VStack(alignment: .leading, spacing: 8) {
             field(L10n.string("Email address"), text: $address, prompt: "name@example.com", focus: $isAddressFocused)
                 .modalInitialFocus($isAddressFocused)
-            HStack(spacing: 8) {
-                Text(L10n.string("App password")).font(.caption).foregroundStyle(.secondary).frame(width: 110, alignment: .leading)
+            MailAppPasswordField(url: preset?.appPasswordURL(for: trimmedAddress), onOpen: markAppPasswordStep) {
                 SecureField("", text: $password)
-                    .textFieldStyle(.roundedBorder)
-                    .accessibilityLabel(L10n.string("App password"))
             }
             if let preset, preset.id == "gmail" {
                 Text(verbatim: "\(preset.imap.host):\(preset.imap.port) · \(preset.smtp.host):\(preset.smtp.port)")
@@ -152,7 +138,6 @@ struct MailAccountSetupPage: View {
         .padding(.top, 2)
     }
 
-    /// An IMAP server the presets do not know: its incoming and outgoing servers and the user name.
     private var serverFields: some View {
         VStack(alignment: .leading, spacing: 8) {
             field(L10n.string("IMAP server"), text: $custom.imapHost, prompt: "imap.example.com")
@@ -214,7 +199,6 @@ struct MailAccountSetupPage: View {
         .padding(.top, 2)
     }
 
-    /// The mail accounts added already, each with its state.
     private var accountList: some View {
         VStack(spacing: 0) {
             ForEach(Array(accounts.enumerated()), id: \.element.id) { index, record in
@@ -260,7 +244,6 @@ struct MailAccountSetupPage: View {
         }
     }
 
-    /// What a failed check means for the person: a refused sign-in names what the service needs first.
     static func explanation(for error: Error, preset: MailServerPreset?) -> String {
         let reason = error.localizedDescription
         if (error as? MailFailure)?.kind == .signInRequired {
@@ -277,6 +260,12 @@ struct MailAccountSetupPage: View {
         openedSteps = ConnectorSetupProgress.encode(opened)
     }
 
+    private func markAppPasswordStep() {
+        if let index = preset?.appPasswordStepIndex, ConnectorSetupAssistant.mailServiceSteps.indices.contains(index) {
+            mark(ConnectorSetupAssistant.mailServiceSteps[index])
+        }
+    }
+
     private func mark(_ step: ConnectorSetupAssistant.StepID) {
         var opened = ConnectorSetupProgress.decode(openedSteps)
         opened.insert(step)
@@ -287,5 +276,33 @@ struct MailAccountSetupPage: View {
         var opened = ConnectorSetupProgress.decode(openedSteps)
         if opened.contains(step) { opened.remove(step) } else { opened.insert(step) }
         openedSteps = ConnectorSetupProgress.encode(opened)
+    }
+}
+
+struct MailAppPasswordField<Field: View>: View {
+    let url: URL?
+    var onOpen: () -> Void = {}
+    @ViewBuilder var field: () -> Field
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(L10n.string("App password"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(width: 110, alignment: .leading)
+            VStack(alignment: .leading, spacing: 6) {
+                field()
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel(L10n.string("App password"))
+                if let url {
+                    Button {
+                        if OutsideBrowser.open(url) { onOpen() }
+                    } label: {
+                        Label(L10n.string("Create app password"), systemImage: "arrow.up.right")
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+        }
     }
 }

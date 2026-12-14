@@ -2,26 +2,79 @@ import Foundation
 import YardletRemote
 
 extension RemoteHostModel {
-    /// Opens the host's Settings sheet in this remote window, optionally on `section`.
     func openSettings(section: String? = nil) {
         guard offersHostSettings else { return }
         requestedSettingsSection = section
         showsSettings = true
+        hostSummaryRead?.cancel()
+        hostSummaryRead = nil
         Task { await readHostSettings(watching: true) }
     }
 
-    /// Closes the host's Settings sheet and stops following host settings changes.
     func closeSettings() {
         instructionsSaveTask?.cancel()
         instructionsSaveTask = nil
         showsSettings = false
         requestedSettingsSection = nil
-        if offersHostSettings, isConnected {
+        if offersHostSettings, isConnected, hostSummaryFollowers == 0 {
             requestInOrder(.hostSettings(watching: false))
         }
     }
 
-    /// Reads the host's Settings values and watches for changes while the sheet is open.
+    static let hostSummaryReadDelay: Duration = .seconds(30)
+
+    func followHostSummary() {
+        hostSummaryFollowers += 1
+        guard hostSummaryFollowers == 1 else { return }
+        watchingHostAccountsCount += 1
+        hostSummaryFollowTask = Task { [weak self] in
+            await self?.loadHostAccounts()
+            guard let self, !Task.isCancelled, hostSummaryFollowers > 0 else { return }
+            await readHostSettings(watching: true)
+        }
+    }
+
+    func unfollowHostSummary() {
+        guard hostSummaryFollowers > 0 else { return }
+        hostSummaryFollowers -= 1
+        guard hostSummaryFollowers == 0 else { return }
+        cancelHostSummaryReads()
+        unwatchHostAccounts()
+        if offersHostSettings, isConnected, !showsSettings {
+            requestInOrder(.hostSettings(watching: false))
+        }
+    }
+
+    func cancelHostSummaryReads() {
+        hostSummaryFollowTask?.cancel()
+        hostSummaryFollowTask = nil
+        hostSummaryRead?.cancel()
+        hostSummaryRead = nil
+    }
+
+    func readHostSummaryLater() {
+        guard hostSummaryRead == nil else { return }
+        hostSummaryRead = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: Self.hostSummaryReadDelay)
+            guard let self, !Task.isCancelled, hostSummaryFollowers > 0 else { return }
+            hostSummaryRead = nil
+            await readHostSettings(watching: true)
+        }
+    }
+
+    var hostUsageOverview: TokenUsageOverview? {
+        hostSettings?.usage.map { RemoteHostSettingsProjection.tokenUsageOverview($0) }
+    }
+
+    var hostUsageToday: String? {
+        hostUsageOverview?.days.last.map { TokenUsageFormat.today($0.amount) }
+    }
+
+    var hostSettingsSections: [SettingsSection] {
+        guard offersHostSettings else { return [] }
+        return RemoteHostSettingsProjection.availableSections(hostSettings, offersAccounts: offersHostAccounts)
+    }
+
     func readHostSettings(watching: Bool = true) async {
         guard offersHostSettings, isConnected else { return }
         guard !readingHostSettings else {
@@ -124,7 +177,6 @@ enum RemoteHostSettingsProjection {
         var id: String { settingID + ":" + value }
     }
 
-    /// With `hostAccounts` (§15.37) the host's Accounts, Harnesses and Connectors sections show too.
     static func availableSections(_ settings: RemoteHostSettings?, offersAccounts: Bool = false) -> [SettingsSection] {
         SettingsSection.available(
             hasAccounts: offersAccounts,
@@ -137,8 +189,6 @@ enum RemoteHostSettingsProjection {
         ).filter { $0 != .appearance && $0 != .keyboardShortcuts && $0 != .notifications }
     }
 
-    /// The rows of General or Browser the host sent values for, less the ones another row draws under itself. The
-    /// section is this Mac's: a host that keeps a setting in another section sends it by its id all the same.
     static func rows(in section: SettingsSection, _ settings: RemoteHostSettings?) -> [YardletSetting] {
         YardletSettingCatalog.all.filter { setting in
             setting.section == section

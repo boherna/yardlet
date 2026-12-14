@@ -1,7 +1,6 @@
 import Foundation
 import Observation
 
-/// The connected accounts a feature last saw, including while its screen is disabled.
 struct ConnectorAccountWatch {
     var isObserving = false
     var accountIDs: Set<UUID>?
@@ -13,40 +12,22 @@ final class AppModel {
     let store: SessionStore
     let runtimeSelections: RuntimeSelectionStore
     let connections: ProviderConnectionStore
-    /// Model lists and settings defaults, so composers name a task's model before it connects.
     let modelCatalogs: HarnessModelCatalogStore
     let composerDrafts: ComposerDrafts
     let taskWorkspaces: TaskWorkspaceStore
-    /// Window-layer arrangement. The focused pane owns which task the shell shows.
     let splits: SplitStore
-    /// Yardlet-owned projects: a name, several root folders, and one primary folder each.
     let projects: ProjectStore
     let codexEnvironmentManager: CodexEnvironmentManager?
-    /// Makes the worktrees new tasks can start in, and tidies them when their tasks are archived.
     let worktrees: TaskWorktreeService
-    /// How much CPU and memory each task's processes use. The app starts it after restoring the
-    /// index; tests and visual fixtures leave it stopped.
     let resourceMonitor = TaskResourceMonitor(table: LiveProcessTable())
-    /// The pull request each task on screen made. The app starts its lookups after restoring the
-    /// index (`startPullRequestLookups`); tests and visual fixtures leave it without sources.
     let pullRequests = TaskPullRequestMonitor()
-    /// The full status of the pull requests the session rails show, and auto-fix. Started with the
-    /// lookups; tests and visual fixtures leave it without a client, so nothing asks `gh`.
     let pullRequestDetails: PullRequestDetailCenter
-    /// The session rail's card preferences, the same in every window.
     let sessionRailPreferences: SessionRailPreferenceStore
-    /// The person's scheduled tasks and the loop that runs them while Yardlet is open
-    /// (`AppModel+ScheduledTasks`). The app starts the loop after restoring the index; tests and
-    /// visual fixtures drive it themselves.
     let scheduledTasks: ScheduledTaskCenter
 
-    /// Each task's transcript and Codex timeline state. A view reads one task's value at a time,
-    /// so a task streaming in the background does not invalidate the view showing another.
     var transcriptBySessionID: TaskStateReader<[TranscriptEntry]> { transcripts.reader }
     let transcripts = TaskStateTable<[TranscriptEntry]>()
-    /// The turns of the transcripts the window draws, kept between publications (`transcript(for:)`).
     private let transcriptTurns = TranscriptTurnsCache()
-    /// The windows' sidebar searches, told whose conversation was set (`conversationSearch()`).
     @ObservationIgnored private var conversationSearches: [WeakConversationSearch] = []
     private struct WeakConversationSearch {
         weak var search: ConversationSearchMemo?
@@ -54,207 +35,111 @@ final class AppModel {
     var errorBySessionID: [UUID: String] = [:]
     var codexPresentationBySessionID: TaskStateReader<CodexTaskState> { codexPresentations.reader }
     let codexPresentations = TaskStateTable<CodexTaskState>()
-    /// What the session rail reads of each task's Codex state (`CodexRailStates`), set only when that
-    /// changed: the rail is not drawn again for words streaming into the conversation.
     var codexRailStateBySessionID: TaskStateReader<CodexTaskState> { codexRailStates.reader }
     private let codexRailStates = TaskStateTable<CodexTaskState>()
     private let codexRailReads = CodexRailStates()
-    /// What each task's tools reported making that its transcript does not carry, newest first
-    /// (`refreshGeneratedFiles`).
     var generatedFilesBySessionID: TaskStateReader<[SessionRailContent.Output]> { generatedFiles.reader }
     private let generatedFiles = TaskStateTable<[SessionRailContent.Output]>()
-    /// How many reads of each task's saved conversation from the provider's own history are under
-    /// way (`isReadingSavedConversation`).
     private let savedConversationReads = TaskStateTable<Int>()
-    /// Each detached task's saved-conversation read in flight, by harness and task, which a second
-    /// asker waits for rather than reading again or skipping it (`readSavedConversationOnce`).
     @ObservationIgnored private var savedConversationReadTasks: [String: Task<Void, Never>] = [:]
-    /// What each task's latest turn waits on and how it ended, for the sidebar's row states, the
-    /// activity view and `⌥⌘A`. Read from the transcript and Codex timeline when either is set,
-    /// and published only when it changes, so streaming does not redraw the sidebar. Tasks with
-    /// nothing to say are absent.
     private(set) var taskAttentionDetails: [UUID: TaskAttentionDetail] = [:]
-    /// The browser tabs each task's agent handed to the person and still waits on (`browser_handoff`),
-    /// oldest first, which the phone remote shows as a wait (REMOTE_PROTOCOL §15.18).
     var browserHandoffWaits: [UUID: [BrowserHandoffWait]] = [:]
-    /// Each task's latest finished message's first line (`TaskAttentionDetail.answerLine`), which the
-    /// home shows under a finished task. One task at a time, so a running turn's messages redraw only
-    /// what reads that task's line.
     var answerLineBySessionID: TaskStateReader<String> { answerLines.reader }
     private let answerLines = TaskStateTable<String>()
-    /// The message each task's answer line was read from, and the lines read (`refreshAttentionDetail`).
     @ObservationIgnored private var answerLineReads: [UUID: [AnswerLineSource: String?]] = [:]
     private struct AnswerLineSource: Hashable {
         let messageID: String
         let length: Int
         let hash: Int
     }
-    /// When each task's latest turn started and the tasks it suggested (`TaskLatestTurn`), which the
-    /// home shows. One task at a time, so a turn starting or a saved conversation read for the first
-    /// time redraws only what reads that task's turn, not the window.
     var latestTurnBySessionID: TaskStateReader<TaskLatestTurn> { latestTurns.reader }
     private let latestTurns = TaskStateTable<TaskLatestTurn>()
-    /// How much of each Claude task's saved transcript its reads take, and whether the file holds
-    /// earlier turns than they reached, which the conversation offers as it scrolls up.
     var claudeTranscriptTailBySessionID: TaskStateReader<ClaudeTranscriptTail> { claudeTranscriptTails.reader }
     private let claudeTranscriptTails = TaskStateTable<ClaudeTranscriptTail>()
     private(set) var codexHistorySelectionBySessionID: [UUID: CodexHistorySearchSelection] = [:]
-    /// A place in a task's conversation something outside it asked to show: a file's related task's call
-    /// (`revealCall`), which the task's conversation scrolls to once it holds the call.
     var conversationPlaceRequests: [UUID: ConversationPlaceRequest] = [:]
-    /// Every task's follow-up queue (plan B1): messages sent while a turn runs or queued on
-    /// purpose. A pending one waits in Yardlet; a sent one sits in Claude Code's own queue under
-    /// `providerMessageID` until the CLI reports taking it, when it becomes a chat bubble. The
-    /// composer acts on it through `submitFollowUp` and the queue actions below.
     let followUps: FollowUpQueueStore
-    /// The Codex history a visual fixture's import list shows without a provider.
     @ObservationIgnored var visualFixtureCodexHistory: [CodexThreadSummary] = []
-    /// Claude bash-mode (`!`) commands Yardlet has run this launch, by their conversation entry.
     private(set) var shellRunsByEntryID: [UUID: ClaudeShellCommandRun] = [:]
-    /// The one command each Claude task is running, by task.
     private(set) var runningShellCommandBySessionID: [UUID: UUID] = [:]
-    /// Finished commands whose message waits for the task to be idle, oldest first, by task. Saved
-    /// with the task's queued follow-ups, so output not yet sent survives quitting.
     @ObservationIgnored private(set) var pendingShellDeliveries: [UUID: [ClaudeShellDelivery]] = [:]
     @ObservationIgnored private var shellProcesses: [UUID: any ShellCommandRunning] = [:]
     @ObservationIgnored private var shellDeliveryTasks: [UUID: Task<Void, Never>] = [:]
-    /// Each Claude task's bash-mode shell, kept between its commands.
     @ObservationIgnored let taskShells = TaskShells(launch: .userLoginShell()) {
         TaskShellProcess(workingDirectory: $0, launch: $1)
     }
-    /// The shell bash mode runs commands in. Tests substitute one without the user's startup files.
     var shellCommandLaunch: ShellLaunchEnvironment {
         get { taskShells.launch }
         set { taskShells.launch = newValue }
     }
     private(set) var codexCapabilitiesBySessionID: [UUID: CodexCapabilityState] = [:]
-    /// Codex tasks whose `/status` panel is open, with their account's rate limits as last read.
-    /// Kept in memory only, as the Codex app keeps it in its composer.
     private(set) var codexStatusBySessionID: [UUID: CodexStatusReading] = [:]
     private(set) var providerCapabilitiesBySessionID: [UUID: ProviderCapabilityState] = [:]
-    /// What each task's harness settings sheet read for its switches (`loadHarnessSwitches`). The
-    /// harness keeps the values; this is only the last reading, in memory.
     private(set) var harnessSwitchesBySessionID: [UUID: HarnessSwitchState] = [:]
     private(set) var providerUsageBySessionID: [UUID: HarnessProtocolUsage] = [:]
-    /// Codex token usage for a task whose thread has reported none this run: what the index kept,
-    /// then the rollout's latest `token_count`. The thread's own turns win whenever they have it.
     private(set) var restoredCodexTokenUsageBySessionID: [UUID: CodexThreadTokenUsage] = [:]
-    /// What each task's context usage was last kept as in the index: a save happens only on a
-    /// change, and a saved conversation read later is shown only when it went on after this.
     @ObservationIgnored private var savedContextUsage: [UUID: TaskContextUsageSnapshot] = [:]
     @ObservationIgnored private var contextUsageSaves: [UUID: Task<Void, Never>] = [:]
-    /// Tasks whose harness reported their context this run. History read for them is not shown.
     @ObservationIgnored private var liveContextUsageSessionIDs = Set<UUID>()
-    /// What a running task's provider is retrying, for its running status line.
     private(set) var providerRetryBySessionID: [UUID: HarnessProviderRetry] = [:]
-    /// A plan limit the provider warned a task is close to, for the line above its composer.
     private(set) var rateLimitWarningBySessionID: [UUID: HarnessRateLimit] = [:]
-    /// What continues a task's work that a lost connection, a restart, a usage limit, a sign-in or
-    /// a context limit cut off or put off, and the account a working task moves to after its turn,
-    /// with everything it keeps for each task (`TaskContinuationCoordinator`).
     let continuations = TaskContinuationCoordinator()
-    /// The session jobs each Claude Code task's CLI holds (`ClaudeSessionJobs.held`), read from its saved
-    /// conversation when it starts and after a turn that made, ended or listed one (`sessionJobs(of:)`).
     private(set) var sessionJobsBySessionID: [UUID: [ClaudeSessionJob]] = [:]
-    /// When each task's runtime started, for the wakeups it armed since.
     @ObservationIgnored private var runtimeStartedAt: [UUID: Date] = [:]
-    /// The memory saver for harness runtimes (`HarnessMemorySaver`): when each task was last on screen, the tasks on
-    /// screen at the last look, and its last sweep for memory pressure.
     @ObservationIgnored private var lastOnScreen: [UUID: Date] = [:]
     @ObservationIgnored private var memorySaverOnScreen = Set<UUID>()
-    @ObservationIgnored private var lastMemoryPressureSweep: Date?
-    /// Next-message suggestions for the tasks the person looks at (`NextMessageSuggestionPreference`): the tasks
-    /// whose runtime start now asks for them though off screen (the person's own message, `restartToSuggest`), the
-    /// Claude Code runtimes that started without them while the setting was on, and those of them waiting to start
-    /// again with them once nothing keeps them busy.
+    @ObservationIgnored private var memorySaverState = HarnessMemorySaver.State()
     @ObservationIgnored private var startsAskingForSuggestions = Set<UUID>()
     @ObservationIgnored private var runtimesWithoutSuggestions = Set<UUID>()
     @ObservationIgnored private var suggestionRestarts = Set<UUID>()
     @ObservationIgnored private var harnessMemorySaverTask: Task<Void, Never>?
     @ObservationIgnored private var memoryPressureSource: AnyObject?
-    /// The close under way of the runtime last taken off each task (`detachRuntime`); the task's next
-    /// start waits for it to finish.
     @ObservationIgnored private var runtimeClosings: [UUID: Task<Void, Never>] = [:]
-    /// What Yardlet decided about tasks' runtimes, kept on this Mac (`TaskCoordinationLog`).
     @ObservationIgnored let coordinationLog = TaskCoordinationLog()
-    /// The runtime start under way for each task (`attach`); another start of the task waits for it.
     @ObservationIgnored private var runtimeStarts: [UUID: Task<Void, Error>] = [:]
     @ObservationIgnored var harnessMemorySaverTiming = HarnessMemorySaver.Timing()
-    /// The tasks the phone shows now (`AppModelRemoteBridge`), which the memory saver counts as on screen.
     @ObservationIgnored var remoteWatchedTaskIDs = Set<UUID>()
     @ObservationIgnored private var sessionJobReads: [UUID: Task<Void, Never>] = [:]
-    /// What waits for something that holds a task to let it go (`taskMayHaveSettled`): account moves, `wait_tasks`
-    /// and the message that a child task has ended.
     @ObservationIgnored let taskWaits = TaskWaits()
     @ObservationIgnored var taskWaitTiming = TaskWaitTiming()
-    /// Accounts whose tasks are being moved now, by connection ID.
     @ObservationIgnored private var movingAccounts = Set<String>()
-    /// Instruction files the provider itself reported for a task. Harnesses that report nothing
-    /// stay absent here and fall back to a plain existence check.
     private(set) var instructionSourcesBySessionID: [UUID: [String]] = [:]
     private(set) var openingSideChats = Set<UUID>()
     private var forkingSessions = Set<UUID>()
     private var restartingSessions = Set<UUID>()
-    /// Codex tasks whose link to the task they were started from is being saved.
     @ObservationIgnored private var linkingCodexParents = Set<UUID>()
-    /// Each runtime's native branch method, once its adapter has been asked (`canBranch`).
     private var branchMethodsByRuntime: [HarnessRegistry.Key: HarnessSessionBranchMethod?] = [:]
     @ObservationIgnored private var resolvingBranchMethods = Set<HarnessRegistry.Key>()
     private(set) var sessionMutations = Set<UUID>()
     private var reviewedFileRewinds: [UUID: FileRewindPreview] = [:]
     var pendingCodexReview: CodexReviewRequest?
     private(set) var switchingAccounts = Set<UUID>()
-    /// How long a new task waits for the first reading of its login; tests give their own.
     @ObservationIgnored var firstReadingWait: Duration = .seconds(3)
-    /// The next look for tasks to move, at the moment one could (`lookForAccountMoves`).
     @ObservationIgnored var accountMoveLook: (at: Date, task: Task<Void, Never>)?
     @ObservationIgnored var isLookingForAccountMoves = false
     @ObservationIgnored var looksForAccountMovesAgain = false
-    /// The Claude Code accounts with room at the last reading, so a look follows only a change.
     @ObservationIgnored var claudeAccountsWithRoom: Set<String>?
     @ObservationIgnored var accountMovePreferenceObserver: (any NSObjectProtocol)?
-    /// The setting as followed from launch (`startAccountMoves`); nil until then.
     @ObservationIgnored var followedAccountMovePreference: Bool?
-    /// Settings' context limit for Claude Code tasks, which a task's Default stands for, as followed
-    /// from launch (`followClaudeContextLimit`); nil for Claude Code's own.
     var claudeDefaultContextLimit: UInt64?
     @ObservationIgnored var claudeContextLimitObserver: (any NSObjectProtocol)?
     private(set) var sideChatErrors: [UUID: String] = [:]
     private(set) var bootstrapError: String?
-    /// Why this run keeps no tasks, when the task index could not be opened at launch
-    /// (`AppModel.storageUnavailable`). Unlike `bootstrapError`, nothing done later clears it.
     var storageFailure: String?
-    /// Archived tasks being restored, and the last restore or listing failure, for the archived list.
     private(set) var unarchivingSessionIDs = Set<UUID>()
-    /// Tasks being renamed from their recent conversation, which their row shows at work.
     private(set) var renamingFromConversationIDs = Set<UUID>()
     private(set) var archivedTaskError: String?
-    /// What archiving or unarchiving did with a task's worktree when it is worth saying: a
-    /// worktree kept because work in it would be lost, or one that could not be put back.
     private(set) var worktreeNotice: String?
-    /// The tasks whose folder was found gone (`TaskFolderMissing`), which their composer says above it:
-    /// looked at when a task is shown and when the app comes to the front, before anything is sent or
-    /// started in a task, and after its worktree is made again.
     private(set) var missingTaskFolders: [UUID: TaskFolderMissing] = [:]
-    /// Tasks whose worktree is being made again from their branch.
-    private(set) var recreatingTaskWorktrees = Set<UUID>()
+    private(set) var recoveringTaskFolders = Set<UUID>()
     private(set) var isRestoringIndex: Bool
-    /// Optional DEBUG fixture launch surface. Live app instances keep this nil so task routing
-    /// remains user-driven.
     let initialTaskSurface: String?
-    /// Optional DEBUG fixture capability-sheet section. Live app instances keep these nil so
-    /// opening Codex features/history remains user-driven.
     let initialCodexCapabilitySection: String?
     let initialCodexHistoryQuery: String?
-    /// Optional DEBUG fixture Settings section. Live app instances keep this nil so Settings
-    /// remains user-driven and no fixture route can affect production launches.
     let initialSettingsSection: String?
 
     @ObservationIgnored private(set) var publicationCounts = AppModelPublicationCounts()
     @ObservationIgnored private(set) var eventsBySessionID: [UUID: [HarnessEventEnvelope]] = [:]
-    /// When each task's provider last did something for its conversation: a message, a call, a
-    /// Codex item. A turn's status moves the task's recency only as it starts, waits and ends, so a
-    /// long turn (one resumed after a restart included) would otherwise read as active at its start.
     @ObservationIgnored private(set) var providerActivityBySessionID: [UUID: Date] = [:]
     @ObservationIgnored private var transcriptBuilders: [UUID: TranscriptBuilder] = [:]
     @ObservationIgnored private var pendingTranscriptDeltas: [UUID: [PendingTranscriptDelta]] = [:]
@@ -263,162 +148,82 @@ final class AppModel {
     @ObservationIgnored private var savedCodexRequests: [UUID: [CodexPendingServerRequest]] = [:]
     @ObservationIgnored private var modelRestoreErrors: [UUID: String] = [:]
     @ObservationIgnored private var savedCodexItems: [UUID: [CodexPersistedTimelineItem]] = [:]
-    /// Each Codex task's saved cards and settled turns, reused while their items stay the same.
     @ObservationIgnored private var codexPersistedTimelines: [UUID: CodexPersistedTimeline] = [:]
     @ObservationIgnored private var codexSettledTurns: [UUID: CodexSettledTurns] = [:]
-    /// Saves of Codex cards whose only change is streamed content, waiting to be written.
     @ObservationIgnored private var codexItemSaveTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var implementingCodexPlans = Set<UUID>()
     @ObservationIgnored private var preparingCodexCommands = Set<UUID>()
-    /// When a send last marked each task running. A "ready" the provider emitted before then, such
-    /// as the one from attaching a new task, is older than the send and must not end the turn.
     @ObservationIgnored var submissionStartedAt: [UUID: Date] = [:]
-    /// Each Claude Code task's idle-compaction timer (`armIdleCompaction`), one at most.
     @ObservationIgnored var idleCompactionTimers: [UUID: Task<Void, Never>] = [:]
-    /// The tasks Yardlet compacted while they were idle, from the compaction's start until the next
-    /// turn starts (`IdleCompactionRun`).
     @ObservationIgnored var idleCompactionRuns: [UUID: IdleCompactionRun] = [:]
     @ObservationIgnored private var codexPresentationTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var sessionTitleResolutionTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var sessionTitleRefreshes: [UUID: UUID] = [:]
-    /// Each task's send of its next queued message once its turn ends.
     @ObservationIgnored private var followUpDrainTasks: [UUID: Task<Void, Never>] = [:]
-    /// Turn-by-turn tasks whose running turn is being stopped for a queued message (`stopAndSendAfterTurn`).
     @ObservationIgnored private var stoppingAfterTurnSessionIDs = Set<UUID>()
-    /// Queued item pinned to start next after a turn-by-turn `Stop and send`, even if another item
-    /// is reordered ahead of it while waiting for the cancelled turn to settle.
     @ObservationIgnored private var pendingStopAndSendItemBySessionID: [UUID: UUID] = [:]
     @ObservationIgnored private var codexTurnPageLoads = Set<UUID>()
-    /// Claude tasks reading earlier turns of their saved transcript.
     @ObservationIgnored private var claudeEarlierHistoryReads = Set<UUID>()
-    /// Detached Codex tasks whose saved thread is being read for display (`thread/read`).
     @ObservationIgnored private var codexThreadReads = Set<UUID>()
-    /// The rollout file a detached Codex task's last `thread/read` named, which following the
-    /// task while it is shown watches for another app's writes.
     @ObservationIgnored private var codexRolloutPathBySessionID: [UUID: String] = [:]
-    /// How often a shown detached task looks for another app's writes to its conversation.
     @ObservationIgnored var detachedFollowInterval: Duration = .seconds(2)
-    /// Where the Claude desktop app keeps its Code sessions, for importing the ones it has open.
     @ObservationIgnored var claudeDesktopSessionsRoot = ClaudeDesktopSessionCatalog.defaultRoot()
-    /// Hardened fork: the Claude app's scheduled tasks and their runs (`groupScheduledRunsFromTheClaudeApp`), which the
-    /// Scheduled tasks list shows by project and the task list leaves out.
     var claudeAppSchedules = ClaudeAppSchedules()
-    /// Hardened fork: what the Claude app's list marks for the sessions it runs (`refreshClaudeAppActivity`).
     @ObservationIgnored var claudeAppActivity = ClaudeAppActivityFollow()
-    /// When the next pass following the Claude app's and Codex's lists may run (`SessionListFollow`).
     @ObservationIgnored var sessionListFollowSchedule = SessionListFollow.Schedule()
-    /// Set once the index is restored: a pass compares the sources with the tasks Yardlet has.
     @ObservationIgnored var sessionListFollowIsReady = false
-    /// A pass over the Claude app's and Codex's lists is running (the refresh item says so).
     private(set) var isFollowingSessionLists = false
-    /// The person's Codex Cloud tasks as the last pass read them, newest first: listed beside the
-    /// tasks, never in the index (`refreshCodexCloudTasks`).
-    var codexCloudTasks: [CodexCloudTask] = [] { didSet { updateCloudItems() } }
-    /// The Codex tasks the person's dots started, as the app's watch on the dots last read them
-    /// (`refreshPersonalAgentCloudTasks`).
-    var personalAgentCloudTasks: [PersonalAgentCloudTask] = [] { didSet { updateCloudItems() } }
-    /// Both as the sidebar's Cloud section lists them, newest first.
-    private(set) var cloudItems: [SidebarCloudItem] = []
-    /// Runs the Codex CLI's cloud listing; tests answer it.
-    @ObservationIgnored var codexCloudCommand: @Sendable (CLICommand) async -> CLICommandResult = {
-        await CLIProcess.run($0)
-    }
-    /// Folders whose conversations a pass leaves alone; tests follow their temporary folders.
     @ObservationIgnored var sessionListFollowSkipsFolder: (URL) -> Bool = SessionListFollow.isTemporaryFolder
-    /// Antigravity CLI's conversation index and logs, for importing and reading its conversations.
     @ObservationIgnored var antigravityConversationStore = AntigravityConversationStore.live
-    /// Detached Antigravity tasks whose log is being read, and the log each last showed: the
-    /// stamp read, and whether the conversation shown is that log (rather than Yardlet's own cache).
     @ObservationIgnored private var antigravityHistoryReads = Set<UUID>()
     @ObservationIgnored private var antigravityHistoryShown: [UUID: AntigravityHistoryShown] = [:]
-    /// The other ACP agents' saved conversations, listed and replayed over a connection of each read's
-    /// own (`ACPSessionHistory`).
     @ObservationIgnored var acpSessionHistory = ACPSessionHistory.live
-    /// Detached ACP tasks whose conversation the agent replayed this launch, by the provider session
-    /// replayed: an agent process starts once per conversation that has nothing to show.
     @ObservationIgnored private var acpConversationsReplayed: [UUID: String] = [:]
     @ObservationIgnored private var codexItemPageLoads = Set<String>()
     let isVisualFixture: Bool
-    /// A DEBUG fixture whose tasks talk to a fake CLI through the real adapters (`--ui-fixture=lifecycle`, and
-    /// the performance bench's `--ui-fixture=perf`), unlike the others, which have no provider at all.
     private static let fixtureRunsProviders = ["--ui-fixture=lifecycle", "--ui-fixture=perf"]
         .contains(where: CommandLine.arguments.contains)
     var usesVisualFixture: Bool { isVisualFixture }
     let registry: HarnessRegistry
-    /// App preferences read at the moment they apply, such as the Codex follow-up mode.
     let preferences: UserDefaults
     private let codexPendingRequestRepository: any CodexPendingServerRequestRepository
     private let codexTimelineItemRepository: CachedCodexTimelineItemRepository
-    /// The files each task read and edited, for a file's related tasks (`AppModel+FileTasks`). Nil in
-    /// tests and visual fixtures, which have no tasks of the person's to read.
     let fileTaskIndex: FileTaskIndex?
     private let codexHistorySelectionRepository: any CodexHistorySelectionRepository
     private let transcriptRepository: any TranscriptRepository
-    /// Writes detached-reading snapshots of `transcriptRepository` off the main thread. Reading
-    /// through it waits for the writes already queued, as reading the repository directly does not.
     let transcriptSnapshots: TranscriptSnapshotWriter
-    /// Reads the title a `ProviderTitleSource.pull` harness stored for a session.
     private let sessionTitleResolver: @Sendable (SessionRecord) -> String?
     private let sessionTitleRetryCount: Int
     private let sessionTitleRetryInterval: Duration
     let systemNotificationCenter: any SystemNotificationCenter
-    /// The Dock and app activation; nil in tests and fixtures, which never touch either.
     @ObservationIgnored let applicationAttention: (any ApplicationAttention)?
-    /// The Dock badge and bounce for tasks that need the person (`AppModel+SystemNotifications`).
     @ObservationIgnored let dockAttention: DockAttention?
-    /// Notification clicks that arrived before the task index was read at launch.
     @ObservationIgnored var pendingNotificationResponses: [SystemNotificationResponse] = []
-    /// Links other apps opened with Yardlet before the task index was read at launch (`AppModel+ExternalLinks`).
     @ObservationIgnored var pendingExternalLinks: [(urls: [URL], elsewhere: @MainActor (URL) -> Void)] = []
-    /// Each task's delivered approval notifications, by the request each asks about ("" for one
-    /// that names no request), withdrawn once the request is answered.
     @ObservationIgnored var approvalNotificationIDs: [UUID: [String: String]] = [:]
-    /// The browser whose tabs' waits on the person the tasks show (`followBrowserWaits(of:)`), and each task's wait.
     @ObservationIgnored weak var browserWaitSource: BrowserHostClient?
     @ObservationIgnored var browserWaits: [UUID: BrowserTaskWait] = [:]
-    /// Downloads the agent's acts started that wait on the person's answer, or that they declined (`noteBrowserDownload`).
     @ObservationIgnored let agentDownloadChecks = AgentDownloadChecks()
 #if DEBUG
-    /// The browser waits announced, by their notification's identifier, for QA (notifications are not delivered there).
     @ObservationIgnored var browserWaitAnnouncements: [String] = []
 #endif
-    /// Asks the window to show archived tasks: a notification led to a task that was archived.
     var archivedTasksRevealRequest = 0
-    /// ⌘, from a window that has no Settings of its own (another Mac's window): the main window that comes forward
-    /// shows them and clears it.
     var isSettingsRequested = false
-    /// An explicit navigation outside the main window asks it to reveal Tasks.
-    /// Background index selection changes do not send this request.
     var taskSurfaceRevealRequest = 0
-    /// A dot's notification asks a window to show Personal agents with that dot chosen. The window
-    /// that takes it clears it; nothing in the background sets it.
     var personalAgentReveal: PersonalAgentReveal?
-    /// A new mail's notification asks a window to show that thread in the mailbox; the window that takes
-    /// it clears it.
     var mailReveal: MailThreadKey?
-    /// The app's watch on the dots the person last opened (`AppModel+PersonalAgentNotifications`).
     @ObservationIgnored let personalAgentWatch = PersonalAgentWatch()
-    /// What the windows last read of each account's dots, shared by them and, in the app, kept in the
-    /// user's Caches for the next launch (`PersonalAgentReadings`).
     @ObservationIgnored var personalAgentReadings = PersonalAgentReadings()
     @ObservationIgnored var personalAgentPreferenceObserver: (any NSObjectProtocol)?
-    /// The setting and account the watch last followed, so an unrelated setting changes nothing.
     @ObservationIgnored var personalAgentPreferenceState: [String?] = []
-    /// The app's one mailbox, while Settings › Mailbox has it on.
     @ObservationIgnored let mailbox = MailboxCenter()
-    /// Token counts from the harnesses' transcripts, while Settings › Usage counts them.
     @ObservationIgnored var tokenUsage = TokenUsageCenter(directory: TokenUsageCenter.defaultDirectory)
     @ObservationIgnored var tokenUsagePreferenceObserver: (any NSObjectProtocol)?
     @ObservationIgnored var mailboxPreferenceObserver: (any NSObjectProtocol)?
-    /// Whether a change to the connectors will have the mailbox follow them again.
     @ObservationIgnored var mailboxAccountWatch = ConnectorAccountWatch()
-    /// The app's one calendar, while Settings › Calendar has it on.
     @ObservationIgnored let calendar = CalendarCenter()
     @ObservationIgnored var calendarPreferenceObserver: (any NSObjectProtocol)?
-    /// Whether a change to the connectors will have the calendar follow them again.
     @ObservationIgnored var calendarAccountWatch = ConnectorAccountWatch()
-    /// The main windows that show Tasks rather than another sidebar section. With none, no task
-    /// counts as seen, so its updates stay unread and are announced.
     private(set) var taskWindowIDs = Set<UUID>()
     private let restoresIndexOnLaunch: Bool
     @ObservationIgnored private let legacyFolderPreferences: LegacyProjectFolderPreferences
@@ -426,88 +231,39 @@ final class AppModel {
     private(set) var adaptersBySessionID: [UUID: any HarnessAdapter] = [:]
     private(set) var handlesBySessionID: [UUID: HarnessSessionHandle] = [:]
     private var eventTasksBySessionID: [UUID: Task<Void, Never>] = [:]
-    /// Issues the Yardlet MCP server (agent browser tools) for a task's next start. The platform
-    /// layer sets it; nil, as in tests and fixtures, starts every session without it.
     @ObservationIgnored var agentTools: (any AgentToolLaunchProviding)?
-    /// Yardlet's connectors, which composers list beside each session's MCP servers. The platform
-    /// layer sets it with `agentTools`; nil in tests and fixtures.
     var connectorCenter: ConnectorCenter?
-    /// What each task's harness was found to load itself when the task was last injected, so its
-    /// composer can say which of Yardlet's connectors the harness's own server stands in for.
     private(set) var connectorScopeBySessionID: [UUID: ConnectorTaskScope] = [:]
-    /// Each task's way to its connectors' views (`connectorViewHost(for:)`), kept so its conversation keeps one.
     @ObservationIgnored var connectorViewHosts: [UUID: ConnectorViewHost] = [:]
-    /// The phone remote (Settings › Remote, docs/REMOTE_PROTOCOL.md). The app sets it after restoring
-    /// the index; nil in tests and fixtures.
     var remoteControl: RemoteControlService?
-    /// Other Macs this one pairs with (`RemoteHostDirectory`), for the Dock badge, menu bar and
-    /// notifications while their windows are open (`AppModel+RemoteHostNotifications`).
     var remoteHosts: RemoteHostDirectory?
-    /// Opens a task of another Mac this one follows (`RemoteHostDirectory`), for a click on its notification:
-    /// the host's ID and the task's. Nil in tests and fixtures.
     @ObservationIgnored var openRemoteTask: ((String, String) -> Void)?
-    /// "Allow once" from a host task's notification, by the host, task and request; whether the host took it.
     @ObservationIgnored var allowRemoteOnce: ((String, String, String) async -> Bool)?
-    /// The latest notification generation for each `(hostID, taskID)`, whether it was withdrawn, and any
-    /// in-flight delivery task, so a withdrawal or state change cancels or removes a notification whose
-    /// authorization or delivery was awaiting.
     @ObservationIgnored var remoteNotificationGenerations: [String: UInt64] = [:]
     @ObservationIgnored var remoteNotificationWithdrawn = Set<String>()
     @ObservationIgnored var remoteNotificationTasks: [String: Task<Void, Never>] = [:]
-    /// The display is kept on while tasks work ("Keep the screen unlocked while tasks work"), which
-    /// the menu bar menu says (`RunningWorkActivity`).
     @ObservationIgnored var keepsScreenAwake = false
-    /// The setting wants the display on, but a battery under 20% lets the screen lock (`RunningWorkActivity`).
     @ObservationIgnored var screenAwakePausedForBattery = false
-    /// The lid helper keeps the Mac awake with its lid closed while tasks work ("Keep tasks working
-    /// with the lid closed"), which the menu bar menu says (`RunningWorkActivity`).
     @ObservationIgnored var keepsAwakeWithLidClosed = false
-    /// The lid setting wants the Mac awake, but the battery or the heat lets it sleep (`RunningWorkActivity`).
     @ObservationIgnored var lidAwakePause: LidAwakePause?
-    /// Yardlet's lid helper, for Settings › General. The app sets it; nil in tests and fixtures,
-    /// where the setting is left out.
     var lidSleepHelper: LidSleepHelper?
-    /// Settings › General › "Launch at login"; nil in a fixture, a test or a copy that cannot be a login item.
     var launchAtLogin: LaunchAtLogin?
-    /// The vault for agents, as Settings binds it, for the agent's settings tools (`settingsContext`). The app sets
-    /// it; nil in tests and fixtures, where those settings are left out.
     @ObservationIgnored var settingsVault: VaultCenter?
-    /// Harness CLI update checks (Settings › CLI Updates). The app sets it after restoring the index;
-    /// nil in tests and fixtures.
     var cliUpdates: CLIUpdateCenter?
-    /// Yardlet instructions (Settings › Yardlet Instructions), handed to every task's launch through its
-    /// harness's own route. The app sets it before restoring the index; nil sends nothing.
     var yardletInstructions: YardletInstructionsStore?
-    /// The routing evaluation's switch and ledger (Settings). The app sets it
-    /// before restoring the index; nil records nothing.
     var routingEvaluation: RoutingEvaluationStore?
     @ObservationIgnored var routingEvaluationLoop: Task<Void, Never>?
     @ObservationIgnored var routingEvaluationIsRunning = false
-    /// What became of each task's suggested tasks (`spawn_task` chips), kept with the task.
     let taskSuggestions: TaskSuggestionStore
-    /// What the session tools wait on and run: their approvals, subagents and nesting depth
-    /// (`AppModel+SessionTools`). Tests give it volatile defaults.
     var sessionTools = SessionToolCenter() { didSet { watchSessionTools() } }
-    /// Which account each task an agent started runs on, and why (`AppModel+AccountRouting`). The
-    /// app keeps it in a file; tests and fixtures in memory.
     var accountAssignments = AccountAssignmentLog()
-    /// The simulator panel's and tools' devices (`SimulatorCenter`). The Mac app hands in its iOS simulators; tests and
-    /// other platforms keep one with no platform, and none runs anything until the Simulator switch turns it on.
     var simulators = SimulatorCenter() { didSet { wireSimulators() } }
-    /// Follows Settings › General › Simulator once the app has started (`startSimulators`).
     @ObservationIgnored var simulatorPreferenceObserver: (any NSObjectProtocol)?
-    /// The switch's value the center last followed.
     @ObservationIgnored var followedSimulatorPreference: Bool?
-    /// Ends what shows the devices' screens, when the switch turns off: the Mac's simulator host.
     @ObservationIgnored var endSimulatorScreens: @MainActor () -> Void = {}
-    /// The agents' simulator tools, over `simulators` (`AppModel+Simulators`).
     @ObservationIgnored lazy var simulatorTools: SimulatorAgentTools = makeSimulatorTools()
-    /// What the Simulator tab's Install gets, and what Yardlet installed (`SimulatorInstalls`). The Mac app hands in
-    /// its iOS runtime installer; elsewhere nothing is offered.
     var simulatorInstalls = SimulatorInstalls()
-    /// Asks whether to remove what Yardlet installed for the simulators, as the switch turns off; no by default.
     @ObservationIgnored var askToRemoveSimulatorInstalls: @MainActor ([SimulatorInstalledItem]) async -> Bool = { _ in false }
-    /// Says what could not be removed, and why.
     @ObservationIgnored var reportSimulatorRemovalFailures: @MainActor ([(SimulatorInstalledItem, String)]) -> Void = { _ in }
 
     init(
@@ -544,8 +300,6 @@ final class AppModel {
         sessionTitleResolver: @escaping @Sendable (SessionRecord) -> String? = {
             ProviderSessionTitleResolver.title(for: $0)
         },
-        // About ten seconds after the first turn: Claude writes its generated title a few seconds
-        // after the first request, and Codex names a thread after a separate short turn.
         sessionTitleRetryCount: Int = 40,
         sessionTitleRetryInterval: Duration = .milliseconds(250),
         systemNotificationCenter: any SystemNotificationCenter = LocalSystemNotificationCenter(),
@@ -556,7 +310,6 @@ final class AppModel {
         initialCodexCapabilitySection: String? = nil,
         initialCodexHistoryQuery: String? = nil,
         initialSettingsSection: String? = nil,
-        /// The browser engine, which the platform's app hands in when its build has one.
         browserClient: @escaping @MainActor () -> BrowserHostClient? = { nil }
     ) {
         self.store = store
@@ -564,12 +317,10 @@ final class AppModel {
         self.connections = connections ?? ProviderConnectionStore()
         self.modelCatalogs = modelCatalogs ?? HarnessModelCatalogStore()
         self.composerDrafts = ComposerDrafts(repository: composerDraftRepository)
-        // Each task's side-panel browser tabs open in the browser engine, when the build has one.
         browserClient()?.currentTask = { [weak store] in store?.selectedSessionID }
         self.taskWorkspaces = TaskWorkspaceStore(repository: taskWorkspaceRepository, browserClient: browserClient)
         self.taskSuggestions = TaskSuggestionStore(repository: taskSuggestionRepository)
         self.splits = SplitStore(repository: splitRepository)
-        // A visual fixture's new chats get folders of their own, never in the person's Documents.
         self.projects = ProjectStore(
             repository: projectRepository,
             chatWorkspaceHome: chatWorkspaceHome ?? (isVisualFixture
@@ -587,7 +338,6 @@ final class AppModel {
         self.sessionRailPreferences = SessionRailPreferenceStore(defaults: preferences)
         self.pullRequestDetails = PullRequestDetailCenter(autoFix: PullRequestAutoFixStore(defaults: preferences))
         self.scheduledTasks = ScheduledTaskCenter(repository: scheduleRepository)
-        // Streaming Codex tasks merge these into every timeline state; keep them in memory.
         self.codexPendingRequestRepository = CachedCodexPendingServerRequestRepository(codexPendingRequestRepository)
         self.codexTimelineItemRepository = CachedCodexTimelineItemRepository(codexTimelineItemRepository)
         self.fileTaskIndex = fileTaskIndex
@@ -624,8 +374,6 @@ final class AppModel {
             let change = self.transcriptTurns.transcriptChanged(id)
             for entry in self.conversationSearches { entry.search?.transcriptChanged(id, change: change) }
             self.refreshAttentionDetail(for: id)
-            // Its background work or a request may have ended. A running turn holds whatever waits on the task, and
-            // wakes it when it ends.
             if self.taskWaits.isWaiting(on: id), !self.isRunning(id) { self.taskMayHaveSettled(id, urgent: false) }
         }
         codexPresentations.didSet = { [weak self] id in
@@ -640,12 +388,8 @@ final class AppModel {
         errorBySessionID = initialErrors
         for (id, state) in initialCodexPresentation { codexPresentations[id] = state }
         followUps.seed(initialCodexQueues)
-        // A finished bash command waits behind queued messages; with none left it may go.
         followUps.queueDidEmpty = { [weak self] sessionID in self?.scheduleShellDelivery(for: sessionID) }
-        // A message that left the queue may have let the task go; one sent starts a turn, whose start wakes it at once.
         followUps.queueDidChange = { [weak self] sessionID in self?.taskMayHaveSettled(sessionID, urgent: false) }
-        // With the person's last queued message gone, what other tasks sent goes as after Resume; a
-        // running turn sends it when it ends.
         followUps.pauseDidEnd = { [weak self] sessionID in
             guard let self, !self.isRunning(sessionID) else { return }
             self.scheduleFollowUpDrain(for: sessionID)
@@ -653,7 +397,6 @@ final class AppModel {
         codexCapabilitiesBySessionID = initialCodexCapabilities
         providerCapabilitiesBySessionID = initialProviderCapabilities
         providerUsageBySessionID = initialProviderUsage
-        // Codex's default login is read in the environment the app's Codex tasks run in.
         if self.connections.codexEnvironmentManager == nil {
             self.connections.codexEnvironmentManager = codexEnvironmentManager
         }
@@ -661,7 +404,6 @@ final class AppModel {
         self.connections.onSelectionChange = { [weak composerDrafts] selection in
             composerDrafts?.home.connectionSelection = selection
         }
-        // A Codex account that leaves Yardlet takes what was kept of its dots with it.
         self.connections.onRemove = { [weak self] connection in
             guard let self, connection.harness == .codex else { return }
             let home = connection.homePath ?? self.codexEnvironmentManager?.paths.nativeHomeURL.path()
@@ -670,8 +412,6 @@ final class AppModel {
         }
         if !restoresIndexOnLaunch {
             taskWorkspaces.restoreSelection(in: store)
-            // Converted once, from the tasks there are: a launch that restores the index converts
-            // after reading it (`restoreIndex`).
             importFolderPreferencesIfNeeded(legacyProjectFolderPreferences)
         }
         splits.adopt(
@@ -698,7 +438,6 @@ final class AppModel {
         }
         resourceMonitor.request = { [weak self] in self?.taskResourceRequest() ?? TaskResourceRequest() }
         resourceMonitor.describe = { [weak self] in self?.taskResourceDescription($0) }
-        // A schedule's card names the task its runs continue (`ScheduleToolApproval.continuedTask`).
         ScheduleNameDirectory.shared.describeTask = { [weak self] id in await self?.scheduleCardTask(id) }
         systemNotificationCenter.setResponseHandler { [weak self] response in
             Task { await self?.handleNotificationResponse(response) }
@@ -707,12 +446,7 @@ final class AppModel {
         wireScheduledTasks()
     }
 
-    /// Converts the folder-path keyed sidebar settings and every existing task's folder into
-    /// one-folder projects, once (`ProjectStore.importFolderPreferences`). It only reads the old settings.
     private func importFolderPreferencesIfNeeded(_ preferences: LegacyProjectFolderPreferences? = nil) {
-        // A task a project already shows (by its ID, its folder or its worktree's origin) needs no
-        // project of its own folder, and one the person moved to Chats gives none; neither does a
-        // chat's folder (`ProjectStore.importFolderPreferences`).
         projects.importFolderPreferences(
             preferences ?? legacyFolderPreferences,
             sessionWorkspaceURLs: store.sessions
@@ -721,13 +455,10 @@ final class AppModel {
         )
     }
 
-    /// The project a task belongs to, matched by stored ID or, for tasks written before projects
-    /// existed, by its folder.
     func project(for session: SessionRecord) -> Project? {
         projects.project(for: session)
     }
 
-    /// What the task information surface may say about instruction files for this task.
     func instructionSources(for session: SessionRecord) -> TaskInstructionSources {
         InstructionSourceProjection.sources(
             providerReported: instructionSourcesBySessionID[session.id],
@@ -736,15 +467,8 @@ final class AppModel {
         )
     }
 
-    /// The saved tasks are loaded: what keeps a task's data (its browser profile) can be told from what
-    /// was archived or deleted.
     private(set) var hasRestoredIndex = false
 
-    /// Reads the index at launch, when a turn it shows running is one the last run cut off
-    /// (`SessionStore.restore`). Once it has loaded, the tasks are the store's: read again, it would take
-    /// every turn running now for one cut off and put the saved transcripts over the live ones.
-    /// The list shows once what is kept beside the index is read; it returns once the titles the
-    /// harnesses stored are read too.
     func restoreIndex() async {
         guard restoresIndexOnLaunch, !hasRestoredIndex else { return }
         isRestoringIndex = true
@@ -774,54 +498,53 @@ final class AppModel {
         isRestoringIndex = false
         handlePendingNotificationResponses()
         handlePendingExternalLinks()
-        // The list shows the titles the index keeps; those the harnesses stored are read after it,
-        // one task at a time off the main thread, which on a busy Mac took seconds for a hundred tasks.
         if hasRestoredIndex { await reconcilePersistedProviderTitles() }
     }
 
-    /// The project a task about to start in this folder belongs to. The stored choice wins, then
-    /// the project that owns the folder itself, then (for a linked worktree) the project that owns
-    /// the repository it came from. When `registersProject` is true — a task the person starts in
-    /// a chosen folder, or an imported or followed conversation — an unregistered real folder (or
-    /// its linked worktree's repository root) is registered as a project. Chat folders
-    /// (`ChatWorkspaces.isChat`) never become projects, and a project the person hid stays hidden
-    /// (`startsInChats(in:)`), even when a child, a suggestion or a schedule names it.
-    func projectForNewTask(workspaceURL: URL, projectID: UUID?, registersProject: Bool = false) -> Project? {
+    func projectForNewTask(workspaceURL: URL, projectID: UUID?, registersProject: Bool = false) async -> Project? {
         if let chosen = projects.project(id: projectID) {
             return chosen.isHidden ? nil : chosen
         }
-        if let owner = folderProject(of: workspaceURL) {
+        if let owner = projects.project(containingRoot: workspaceURL) {
+            return owner.isHidden ? nil : owner
+        }
+        let originRoot = await store.resolvedWorkspaceOrigin(for: workspaceURL).originWorkspaceURL
+        if let chosen = projects.project(id: projectID) {
+            return chosen.isHidden ? nil : chosen
+        }
+        if let owner = projects.project(containingRoot: workspaceURL)
+            ?? originRoot.flatMap({ projects.project(containingRoot: $0) }) {
             return owner.isHidden ? nil : owner
         }
         guard registersProject, !projects.isChatFolder(workspaceURL) else { return nil }
-        let root = store.workspaceOrigin(for: workspaceURL).originWorkspaceURL ?? workspaceURL
+        let root = originRoot ?? workspaceURL
         guard !projects.isChatFolder(root) else { return nil }
         return projects.ensureProject(forRoot: root)
     }
 
-    /// The project that owns `folder`, or, for a linked worktree, the repository it came from.
-    private func folderProject(of folder: URL) -> Project? {
-        projects.project(containingRoot: folder)
-            ?? store.workspaceOrigin(for: folder).originWorkspaceURL.flatMap { projects.project(containingRoot: $0) }
+    private func folderProject(of folder: URL) async -> Project? {
+        if let owner = projects.project(containingRoot: folder) { return owner }
+        return await store.resolvedWorkspaceOrigin(for: folder).originWorkspaceURL
+            .flatMap { projects.project(containingRoot: $0) }
     }
 
-    /// Whether a task that starts or comes in with no project in `folder` is kept in Chats
-    /// (`SessionRecord.isMovedToChats`): its folder belongs to a project the person hid. Listed by
-    /// its folder, it would go under that project, out of sight, and the project stays hidden.
-    func startsInChats(in folder: URL) -> Bool {
-        folderProject(of: folder)?.isHidden == true
+    func startsInChats(in folder: URL) async -> Bool {
+        await folderProject(of: folder)?.isHidden == true
     }
 
-    /// Starts a task from the new-task composer. A task that runs in a new worktree gets the
-    /// worktree first, from the chosen folder's repository, and joins the chosen folder's
-    /// project. When Git cannot make the worktree nothing is created and the error is thrown for
-    /// the composer to show beside the draft. A chat gets a new folder of its own when it starts
-    /// (`ChatWorkspaces.makeFolder`), as the Codex app makes one, and no project.
     func createTask(_ submission: NewTaskDraft.Submission) async throws -> SessionRecord? {
-        // Said where the task would start, with its draft still there, rather than as its failure.
+        if submission.connection != nil {
+            await connections.inspectRegistrations(for: submission.harness, runtimeSelections: runtimeSelections, useRecent: true)
+        }
         let connection = connections.startConnection(submission.connection)
         await waitForFirstReading(of: submission.harness, connection: connection)
+        if connections.snapshot(for: submission.harness, connection: connection)?.state == .paymentRequired {
+            throw ProviderConnectionError.paymentRequired
+        }
         if await isSignedOut(submission.harness, connection: connection) { throw HarnessSignInRequired() }
+        let model = Self.modelOption(submission.providerOptions, harness: submission.harness)
+        if let limit = PlanLimit(accountChoice(harness: submission.harness, connection: connection), model: model),
+           !submission.sentByPerson || submission.approvedLimit != limit { throw limit }
         let created = try await createSession(for: submission)
         if let created, let assignment = submission.accountAssignment {
             accountAssignments.record(assignment, for: created.id)
@@ -834,7 +557,6 @@ final class AppModel {
 
     private func createSession(for submission: NewTaskDraft.Submission) async throws -> SessionRecord? {
         guard let folder = submission.workspaceURL else {
-            // A start that would fail anyway should not leave an empty folder behind first.
             try submission.connection?.validate(for: submission.harness)
             let chatFolder = try ChatWorkspaces.makeFolder(in: projects.chatRoot)
             let created = await createSession(
@@ -844,9 +566,8 @@ final class AppModel {
                 initialPrompt: submission.prompt, initialAttachments: submission.attachments,
                 connection: submission.connection, providerOptions: submission.providerOptions,
                 selectsSession: submission.selectsTask, parentTaskID: submission.parentTaskID,
-                takesDraftWorkspace: submission.takesDraftWorkspace, sentByPerson: submission.sentByPerson
+                takesDraftWorkspace: submission.takesDraftWorkspace, sentByPerson: submission.sentByPerson, approvedLimit: submission.approvedLimit
             )
-            // A chat that never came to exist takes its still empty folder with it.
             if created == nil, !store.sessions.contains(where: { Project.isSamePath($0.workspaceURL, chatFolder) }),
                (try? FileManager.default.contentsOfDirectory(atPath: chatFolder.path(percentEncoded: false)))?
                    .isEmpty == true {
@@ -863,11 +584,10 @@ final class AppModel {
                 connection: submission.connection, projectID: submission.projectID,
                 providerOptions: submission.providerOptions,
                 selectsSession: submission.selectsTask, parentTaskID: submission.parentTaskID,
-                takesDraftWorkspace: submission.takesDraftWorkspace, sentByPerson: submission.sentByPerson,
+                takesDraftWorkspace: submission.takesDraftWorkspace, sentByPerson: submission.sentByPerson, approvedLimit: submission.approvedLimit,
                 registersProject: submission.registersProject
             )
         }
-        // A start that would fail anyway should not leave a worktree or project behind first.
         try submission.connection?.validate(for: submission.harness)
         let worktree = try await worktrees.create(from: folder, prompt: submission.prompt)
         let created = await createSession(
@@ -878,11 +598,9 @@ final class AppModel {
             connection: submission.connection, projectID: submission.projectID,
             sourceFolder: folder, providerOptions: submission.providerOptions,
             selectsSession: submission.selectsTask, parentTaskID: submission.parentTaskID,
-            takesDraftWorkspace: submission.takesDraftWorkspace, sentByPerson: submission.sentByPerson,
+            takesDraftWorkspace: submission.takesDraftWorkspace, sentByPerson: submission.sentByPerson, approvedLimit: submission.approvedLimit,
             registersProject: submission.registersProject
         )
-        // A task that started but then failed keeps its worktree, like any failed task keeps its
-        // folder. One that never came to exist takes its worktree with it.
         if created == nil,
            !store.sessions.contains(where: { Project.isSamePath($0.workspaceURL, worktree.workspaceURL) }) {
             await worktrees.discard(worktree)
@@ -893,12 +611,6 @@ final class AppModel {
         return created
     }
 
-    /// `sourceFolder` is the folder a task in a new worktree was started from: the project's
-    /// other roots still come along, and the worktree stands in for that one. `initialPromptSender`
-    /// is the task that wrote `initialPrompt` (`create_task`): the prompt reaches the new task as
-    /// that task's message, in Yardlet's envelope with the parent's sentence on every harness
-    /// (`TaskMessage`), not as the person's. `holdsInitialPrompt` makes the task and stops there: no
-    /// runtime attaches and nothing is sent until `startHeldTask` (a child that waits for room).
     @discardableResult
     func createSession(
         id: UUID = UUID(),
@@ -920,36 +632,29 @@ final class AppModel {
         holdsInitialPrompt: Bool = false,
         isMovedToChats: Bool = false,
         sentByPerson: Bool = false,
+        approvedLimit: PlanLimit? = nil,
         registersProject: Bool = false
     ) async -> SessionRecord? {
-        // The task records its runtime; the harness's runtime stays the person's choice or the
-        // newest install (`RuntimeSelectionStore`), not whichever runtime the last task started with.
-        // A folder chosen directly joins the project that owns it, or — when `registersProject` is
-        // true — registers a real non-chat, non-hidden folder (or its linked worktree's repository
-        // root) as a project. The chosen folder stays the task's cwd either way. A chat gets no
-        // other roots; a task started beside one the person moved to Chats (`isMovedToChats`) stays
-        // there with it, and so does one in a hidden project's folder.
         let primaryFolder = sourceFolder ?? workspaceURL
         var createdSessionID: UUID?
-        // The first message as it goes to the harness: from another task, in Yardlet's envelope.
         let firstMessage = initialPrompt.map { prompt in
             initialPromptSender.map {
                 TaskMessage(senderID: $0.id.uuidString, senderName: $0.title, body: prompt,
                             relation: .parent, quotes: $0.quotes).text(in: .yardlet)
             } ?? prompt
         }
-        // An account whose tasks are moving away takes no new one; it starts on the folder they move to.
+        if connection != nil { await connections.inspectRegistrations(for: harness, runtimeSelections: runtimeSelections, useRecent: true) }
         let connection = connections.startConnection(connection)
         do {
             try connection?.validate(for: harness)
             let project = isMovedToChats
                 ? nil
-                : projectForNewTask(workspaceURL: primaryFolder, projectID: projectID, registersProject: registersProject)
-            let staysInChats = isMovedToChats || (project == nil && startsInChats(in: primaryFolder))
+                : await projectForNewTask(workspaceURL: primaryFolder, projectID: projectID, registersProject: registersProject)
+            let staysInChats = if isMovedToChats { true } else if project == nil { await startsInChats(in: primaryFolder) } else { false }
             let matchedRoot: URL = if let project, project.contains(root: primaryFolder) {
                 primaryFolder
             } else {
-                store.workspaceOrigin(for: primaryFolder).originWorkspaceURL ?? primaryFolder
+                await store.resolvedWorkspaceOrigin(for: primaryFolder).originWorkspaceURL ?? primaryFolder
             }
             let additionalRoots = project.map { project in
                 project.contains(root: matchedRoot)
@@ -976,14 +681,12 @@ final class AppModel {
                 parentTaskID: parentTaskID
             )
             createdSessionID = session.id
-            // The person's own first message asks for next-message suggestions though the task starts off screen.
             let marked = sentByPerson && startsAskingForSuggestions.insert(session.id).inserted
             defer { if marked { startsAskingForSuggestions.remove(session.id) } }
-            // Before anything waits, so the window shows the task with the new-task screen's panels.
             if takesDraftWorkspace { handOffDraftWorkspace(to: session.id) }
             if holdsInitialPrompt { return store.sessions.first(where: { $0.id == session.id }) ?? session }
             try await startCreatedSession(session, initialPrompt: initialPrompt, text: firstMessage,
-                                          initialAttachments: initialAttachments)
+                                          initialAttachments: initialAttachments, allowing: sentByPerson ? approvedLimit : nil)
             return store.sessions.first(where: { $0.id == session.id }) ?? session
         } catch {
             if let id = createdSessionID {
@@ -999,9 +702,6 @@ final class AppModel {
         }
     }
 
-    /// Starts a task `createSession(holdsInitialPrompt:)` made, as it would have started then: it
-    /// attaches and `text` goes as its first message. One that cannot start is marked failed with the
-    /// reason, as a new task that fails to start is; false then.
     @discardableResult
     func startHeldTask(_ session: SessionRecord, text: String) async -> Bool {
         do {
@@ -1016,12 +716,6 @@ final class AppModel {
         }
     }
 
-    /// A task that came to exist but whose harness did not start keeps what was asked and why in its
-    /// conversation, as a message that could not be sent does (`send`), there again after Yardlet opens: the
-    /// reason is otherwise only in memory. A failure after the message reached `send` is that path's own.
-    /// A Codex conversation is drawn from its thread once one starts, and that thread never had the message,
-    /// so the message also waits in the task's queue, failed with the reason, as one `submitCodex` could not
-    /// send does: the next message starts the thread without erasing it, and Retry sends it there.
     private func recordUnstartedMessage(_ text: String?, attachments: [CodexUserInput], error: String,
                                         for sessionID: UUID) {
         if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1037,36 +731,28 @@ final class AppModel {
         recordLocalError(error, for: sessionID)
     }
 
-    /// A new task's start: its runtime attaches and its first message goes, `text` alone, or with
-    /// attachments the typed way the task composer sends them.
     private func startCreatedSession(_ session: SessionRecord, initialPrompt: String?, text: String?,
-                                     initialAttachments: [CodexUserInput]) async throws {
+                                     initialAttachments: [CodexUserInput], allowing approval: PlanLimit? = nil) async throws {
         let sends = initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-        if sends { await markSubmissionStarted(for: session.id) }
+        if sends {
+            try checkPlanLimit(session, allowing: approval)
+            await markSubmissionStarted(for: session.id)
+        }
         try await attach(session, resumesExistingSession: false)
         guard sends, let initialPrompt else { return }
+        try checkPlanLimit(session, allowing: approval)
         if initialAttachments.isEmpty {
-            await send(text ?? initialPrompt, to: session)
+            await send(HarnessUserInput(text: text ?? initialPrompt), to: session, allowing: approval)
         } else {
-            // The first message takes the same typed path as the task composer's send.
             let draft = CodexComposerDraft(inputs: [.text(initialPrompt)] + initialAttachments)
             if session.harness == .codex {
-                await submitCodex(draft, action: .automatic, to: session)
+                await submitCodex(draft, action: .automatic, to: session, allowing: approval)
             } else {
-                await send(HarnessUserInput.projecting(draft).input, to: session)
+                await send(HarnessUserInput.projecting(draft).input, to: session, allowing: approval)
             }
         }
     }
 
-    // MARK: - Branching: fork, side chat, new chat
-
-    /// The one entry point for a conversation made from a task: the palette's Fork task, Codex
-    /// `/fork` and New chat, Claude `/clear`, a turn's fork, the capability sheet's fork, and the
-    /// side chat. `at` is how much of the source it carries; `placement` is its own selected task
-    /// in the sidebar, or the parent's side chat. A fork needs the native method of the task's
-    /// adapter (`HarnessSessionBranching`); only a side chat falls back to a reading snapshot,
-    /// and it always carries the whole conversation. The child keeps the source's
-    /// account, storage scope, runtime and project, and gets its own provider session.
     @discardableResult
     func branch(
         _ session: SessionRecord,
@@ -1087,39 +773,43 @@ final class AppModel {
         }
     }
 
-    /// Whether the task can be forked into a task of its own, read from its adapter without
-    /// attaching or probing it. A runtime's first question is answered after one hop to the
-    /// registry; until then this says no, and the answer then updates observers.
     func canBranch(_ session: SessionRecord) -> Bool {
+        let method: HarnessSessionBranchMethod?
         if let adapter = adaptersBySessionID[session.id] {
-            return (adapter as? any HarnessSessionBranching)?.sessionBranchMethod != nil
+            method = (adapter as? any HarnessSessionBranching)?.sessionBranchMethod
+        } else {
+            let key = branchKey(of: session)
+            guard let known = branchMethodsByRuntime[key] else {
+                if resolvingBranchMethods.insert(key).inserted {
+                    Task { _ = await branchMethod(for: session) }
+                }
+                return false
+            }
+            method = known
         }
-        let key = recordedRuntimeKey(of: session)
-        if let known = branchMethodsByRuntime[key] { return known != nil }
-        if resolvingBranchMethods.insert(key).inserted {
-            Task { _ = await branchMethod(for: session) }
-        }
-        return false
+        if method == .agentSession { return session.providerSessionID != nil }
+        return method != nil
     }
 
-    /// The task's attached adapter, or the one the registry would attach it with. Asking does not
-    /// start the runtime.
     private func branchMethod(for session: SessionRecord) async -> HarnessSessionBranchMethod? {
-        let key = recordedRuntimeKey(of: session)
+        let key = branchKey(of: session)
         let adapter: any HarnessAdapter
         if let attached = adaptersBySessionID[session.id] {
             adapter = attached
         } else {
             adapter = await registryAdapter(for: session)
         }
-        let method = (adapter as? any HarnessSessionBranching)?.sessionBranchMethod
-        branchMethodsByRuntime[key] = .some(method)
-        resolvingBranchMethods.remove(key)
+        defer { resolvingBranchMethods.remove(key) }
+        let branching = adapter as? any HarnessSessionBranching
+        let method = branching?.sessionBranchMethod
+        guard branching?.knowsSessionBranchMethod != false else {
+            if branchMethodsByRuntime[key] == nil { branchMethodsByRuntime[key] = .some(nil) }
+            return branchMethodsByRuntime[key] ?? nil
+        }
+        if branchMethodsByRuntime[key] != .some(method) { branchMethodsByRuntime[key] = .some(method) }
         return method
     }
 
-    /// A fork into a task of its own, which is selected unless `selects` is false. Only an attached
-    /// provider forks through a turn; an adapter without a native method has no fork.
     private func forkTask(_ session: SessionRecord, throughTurnID: String?, selects: Bool) async -> SessionRecord? {
         switch await branchMethod(for: session) {
         case .savedConversation? where throughTurnID == nil:
@@ -1127,16 +817,13 @@ final class AppModel {
         case .attachedSession?:
             return await forkAttachedSession(session, selectsSession: true, inBackground: !selects,
                                              throughTurnID: throughTurnID)
-        case .savedConversation?, nil:
+        case .agentSession? where throughTurnID == nil:
+            return await forkAgentSession(session, selectsSession: true, inBackground: !selects)
+        case .savedConversation?, .agentSession?, nil:
             return nil
         }
     }
 
-    /// Side chats retain the source conversation, but own their input and subsequent turns.
-    /// An adapter with a native method forks; any other receives a fixed context on first send.
-    /// A side chat is temporary, as the Codex app's: the index never holds it, its harness keeps
-    /// none of it where it can (`HarnessHistoryFreeSessionConfiguring`), and it ends when its tab
-    /// closes or Yardlet quits (`endSideChat`).
     private func prepareSideChat(for parent: SessionRecord) async -> SessionRecord? {
         guard store.sessions.contains(where: { $0.id == parent.id }) else { return nil }
         let workspace = taskWorkspaces.state(for: parent.id)
@@ -1157,6 +844,13 @@ final class AppModel {
         if method == .attachedSession, parent.providerSessionID != nil,
            !isVisualFixture || Self.fixtureRunsProviders {
             guard let child = await forkAttachedSession(parent, selectsSession: false) else { return nil }
+            workspace.sideChatSessionID = child.id
+            taskWorkspaces.persistNow()
+            return child
+        }
+        if method == .agentSession, parent.providerSessionID != nil,
+           !isVisualFixture || Self.fixtureRunsProviders {
+            guard let child = await forkAgentSession(parent, selectsSession: false) else { return nil }
             workspace.sideChatSessionID = child.id
             taskWorkspaces.persistNow()
             return child
@@ -1194,9 +888,6 @@ final class AppModel {
         }
     }
 
-    /// Ends the task's side chat when its tab closes, as closing the Codex app's side chat does:
-    /// its runtime closes and nothing of it stays in Yardlet. A side chat from before side chats
-    /// were temporary is a task in the index, and stays one.
     func endSideChat(of parentID: UUID) {
         guard let workspace = taskWorkspaces.loadedState(for: parentID), let id = workspace.sideChatSessionID else { return }
         workspace.sideChatSessionID = nil
@@ -1205,8 +896,6 @@ final class AppModel {
         Task { await removeSessionState(for: child, removal: .discard) }
     }
 
-    /// Quitting ends every side chat and closes its tab, as the Codex app's side chats are gone
-    /// after a restart; this runs before the drafts and panels are saved.
     private func endSideChatsForQuit() async {
         for parent in store.sessions {
             guard let workspace = taskWorkspaces.loadedState(for: parent.id),
@@ -1219,7 +908,6 @@ final class AppModel {
         }
     }
 
-    /// A main window reports whether it shows Tasks, and stops showing them when it closes.
     func setShowsTasks(_ shows: Bool, inWindow windowID: UUID) {
         guard taskWindowIDs.contains(windowID) != shows else { return }
         if shows { taskWindowIDs.insert(windowID) } else { taskWindowIDs.remove(windowID) }
@@ -1232,10 +920,6 @@ final class AppModel {
         return workspace.panels.trailingSurfaceID == "sideChat" && workspace.sideChatSessionID == id
     }
 
-    /// Whether a window draws the task: the one it shows, the side chat beside it, or another pane of the split it
-    /// shows. A pane beside the chosen one is not visible (`isSessionVisible`), so a request it waits on notifies, but
-    /// the request is in sight. While the split shows the chosen pane alone (`SplitStore.maximizedPane`), the window
-    /// draws none of the others.
     func isSessionDrawn(_ id: UUID) -> Bool {
         isSessionVisible(id) || (!taskWindowIDs.isEmpty && splits.maximizedPane == nil
             && splits.activeSplit?.sessionIDs.contains(id) == true)
@@ -1264,7 +948,6 @@ final class AppModel {
         do {
             await refreshNativeClaudeConversation(for: session)
             await refreshNativeAntigravityConversation(for: session)
-            // The replay's own agent process ends before the task's loads the same conversation.
             await replayACPConversation(for: session)
             guard matchingSession(session) != nil else { return }
             try await attach(session, resumesExistingSession: session.providerSessionID != nil)
@@ -1284,15 +967,13 @@ final class AppModel {
         await send(HarnessUserInput(text: prompt), to: session)
     }
 
-    /// Sends what the task's draft holds, its attachments with it, as the Mac's composer sends it
-    /// (`TaskComposerDraft.takeMessage`): as any message (`.automatic`), or queued or steered while a turn runs. The
-    /// draft empties as the message goes, unless it holds a command the harness runs from the draft
-    /// (`ComposerDraftRetention`), and a message the task does not take comes back to it with why (`keepUnsent`).
-    /// The Windows app's composer sends through this, showing the draft, so nothing it sends is lost on the way. It
-    /// goes as the person's message (`sendPersonsMessage`, `sendPersonsCodexDraft`), which answers what the task waits
-    /// on as the Mac's composer does. The draft empties before this returns; the returned task is the send.
     @discardableResult
-    func sendDraft(of session: SessionRecord, action: CodexComposerAction = .automatic) -> Task<Void, Never>? {
+    func sendDraft(of session: SessionRecord, action: CodexComposerAction = .automatic,
+                   allowing approval: PlanLimit? = nil) -> Task<Void, Never>? {
+        if action != .queue, let limit = planLimit(for: session, action: action), limit != approval {
+            composerDrafts.tasks.draft(for: session.id).blockedAction = action
+            return nil
+        }
         let wiring = ComposerSessionOptionsProjection.wiring(for: session.harness)
         let options = AppModelRemoteBridge.composerOptions(of: session, in: self)
         guard let message = composerDrafts.tasks.draft(for: session.id).takeMessage(
@@ -1300,52 +981,66 @@ final class AppModel {
             submitsFollowUp: wiring.followUpQueue != nil) else { return nil }
         return Task {
             switch message {
-            case let .codexDraft(draft, action): await sendPersonsCodexDraft(draft, action: action, to: session)
-            case let .input(input, action): await sendPersonsMessage(input, action: action, to: session)
+            case let .codexDraft(draft, action): await sendPersonsCodexDraft(draft, action: action, to: session, allowing: approval)
+            case let .input(input, action): await sendPersonsMessage(input, action: action, to: session, allowing: approval)
             }
         }
     }
 
-    /// A message the person wrote, in a task's composer on the Mac or the phone: sent as `send` sends, or
-    /// queued or steered as `submitFollowUp` does when the person chose which; then what the task waited on
-    /// is answered (`answerWaits(_:forPersonsMessageIn:)`). A runtime it starts asks for next-message
-    /// suggestions though the task is off screen.
     func sendPersonsMessage(_ input: HarnessUserInput, action: CodexComposerAction = .automatic,
-                            to session: SessionRecord) async {
+                            to session: SessionRecord, allowing approval: PlanLimit? = nil, fromRemote: Bool = false) async {
+        if action != .queue || fromRemote, let limit = planLimit(for: session, action: action), limit != approval {
+            if fromRemote {
+                reportTaskError(limit.message, in: session.id)
+            } else {
+                restoreBlocked(Self.codexDraft(from: input), action: action, for: session)
+            }
+            return
+        }
         let marked = startsAskingForSuggestions.insert(session.id).inserted
         defer { if marked { startsAskingForSuggestions.remove(session.id) } }
         let waits = waitsForPersonsMessage(input.text, in: session.id)
         if action == .automatic {
-            await send(input, to: session)
+            await send(input, to: session, allowing: approval)
         } else {
-            await submitFollowUp(input, action: action, to: session)
+            await submitFollowUp(input, action: action, to: session, allowing: approval)
         }
         if let waits { await answerWaits(waits, forPersonsMessageIn: session.id) }
     }
 
-    /// The person's Codex draft from the task's composer, sent as `submitCodex` sends it, after which it answers
-    /// what the task waited on (`answerWaits(_:forPersonsMessageIn:)`).
-    func sendPersonsCodexDraft(_ draft: CodexComposerDraft, action: CodexComposerAction, to session: SessionRecord) async {
+    func sendPersonsCodexDraft(_ draft: CodexComposerDraft, action: CodexComposerAction, to session: SessionRecord,
+                               allowing approval: PlanLimit? = nil) async {
+        if action != .queue, let limit = planLimit(for: session, action: action), limit != approval {
+            restoreBlocked(draft, action: action, for: session)
+            return
+        }
         let waits = draft.isEmpty ? nil : waitsForPersonsMessage(draft.text, in: session.id)
-        await submitCodex(draft, action: action, to: session)
+        await submitCodex(draft, action: action, to: session, allowing: approval)
         if let waits { await answerWaits(waits, forPersonsMessageIn: session.id) }
     }
 
-    /// The composer's submission, attachments included. Text-only input takes exactly the path
-    /// it always took; an attachment reaches the adapter as an attachment instead of being
-    /// dropped on the way to a text-only send.
-    func send(_ input: HarnessUserInput, to session: SessionRecord) async {
+    private func restoreBlocked(_ message: CodexComposerDraft, action: CodexComposerAction, for session: SessionRecord) {
+        let draft = composerDrafts.tasks.draft(for: session.id)
+        if draft.submission.isEmpty { draft.restoreUnsent(message) }
+        draft.blockedAction = action
+    }
+
+    func send(_ input: HarnessUserInput, to session: SessionRecord, allowing approval: PlanLimit? = nil) async {
+        if let limit = planLimit(for: session, action: .automatic), limit != approval {
+            reportTaskError(limit.message, in: session.id)
+            return
+        }
         if composerDrafts.tasks.draft(for: session.id).editState != nil {
             await submitConversationEdit(CodexComposerDraft(inputs: [.text(input.text)]
-                + input.images.map { .localImage($0.url, detail: .auto) }
-                + input.mentions.compactMap(CodexUserInput.localMention(for:))), to: session)
+                + input.images.map { $0.composerInput(detail: .auto) }
+                + input.mentions.compactMap(CodexUserInput.localMention(for:))
+                + input.media.compactMap(\.composerInput)), to: session, allowing: approval)
             return
         }
         guard !isHeld(session, by: TaskBlocker.holdingOffConversationUse) else {
             composerDrafts.tasks.draft(for: session.id).keepDiffComments(sentIn: input.text, images: input.images.map(\.url))
             return
         }
-        // Anything sent to the task takes over from a pending automatic continue.
         continuations.handOverUsageLimitAutoContinue(for: session.id)
         continuations.personActed(on: session.id)
         if continuations.usageLimitSwitchErrorBySessionID[session.id] != nil {
@@ -1377,7 +1072,7 @@ final class AppModel {
             guard let resetSource = matchingSession(session, allowingInitialAttachment: true) else { return }
             let commands = providerCapabilitiesBySessionID[session.id]?.composerCommands ?? []
             if ClaudeComposerCommands.isSessionReset(input.text, commands: commands) {
-                guard input.images.isEmpty, input.mentions.isEmpty,
+                guard input.images.isEmpty, input.media.isEmpty, input.mentions.isEmpty,
                       input.text.split(whereSeparator: \.isWhitespace).count == 1 else {
                     sourceDraft.notice = L10n.string("Start a new conversation without arguments or attachments.")
                     return
@@ -1388,40 +1083,28 @@ final class AppModel {
                    submittedDraft.attachments.isEmpty { sourceDraft.clear() }
                 return
             }
-            // A project command may own an alias. Consume only the submitted draft after the
-            // catalog resolves it; typing during the metadata read must survive.
             if sourceDraft.snapshot == submittedDraft,
                submittedDraft.text.trimmingCharacters(in: .whitespacesAndNewlines) == input.text {
                 sourceDraft.clear()
             }
         }
         if session.harness == .codex {
-            await submitCodex(Self.codexDraft(from: input), action: .automatic, to: session)
+            await submitCodex(Self.codexDraft(from: input), action: .automatic, to: session, allowing: approval)
             return
         }
-        // A conversation another app still holds is only followed here until that app lets it go, and
-        // a task whose folder is gone cannot start. Nothing is sent and the message stays in the composer.
         if let refusal = sendRefusal(for: session) {
             keepUnsent(Self.codexDraft(from: input), for: session.id, reason: refusal.message)
             return
         }
-        // A provider that takes messages while its turn runs queues this one instead.
         if await runningFollowUpTarget(for: session) != nil {
-            await submitFollowUp(input, action: .automatic, to: session)
+            await submitFollowUp(input, action: .automatic, to: session, allowing: approval)
             return
         }
-        // A task whose turn ended but that still waits to move to the account the person chose (its
-        // background work runs on) sends this after the move, on the new account. A move Yardlet chose
-        // itself never holds up the person: their message goes now, here, and the move is called off.
-        // Another task's, a schedule's or auto-fix's message waits for either move before it gets
-        // here (`holdUntilAccountMoves`).
         if continuations.accountSwitchesAfterTurn[session.id] != nil,
            !continuations.callOffAutomaticAccountMove(for: session.id) {
             followUps.append(QueuedFollowUp(draft: CodexComposerDraft(input)), to: session.id)
             return
         }
-        // Messages the provider lost unread with its last runtime were sent before this one: the
-        // first of them starts the turn, and the rest and this one follow it into that turn.
         if let first = followUps.queue(for: session.id).first, first.waitsToBeSteered {
             followUps.append(QueuedFollowUp(draft: CodexComposerDraft(input), steered: true), to: session.id)
             await startQueuedTurn(with: first.id, in: session, attaching: true)
@@ -1446,15 +1129,9 @@ final class AppModel {
             }
             await markSubmissionStarted(for: session.id)
             errorBySessionID.removeValue(forKey: session.id)
-            let submission = try contextualDraft(
-                CodexComposerDraft(inputs: [.text(input.promptText)]),
-                for: session.id
-            )
-            // Mentions are already projected into the contextual prompt; carrying them twice
-            // would repeat every path in the turn the provider receives.
             var outgoing = input
-            outgoing.text = submission.text
-            outgoing.mentions = []
+            outgoing.text = try contextualDraft(CodexComposerDraft(input.text), for: session.id).text
+            try checkPlanLimit(session, allowing: approval)
             try await adapter.send(outgoing, to: handle)
             try await contextWasDelivered(to: session.id)
         } catch {
@@ -1462,66 +1139,48 @@ final class AppModel {
             await turnEnded(session.id, as: .failed, cause: .notStarted, notificationDetail: error.localizedDescription)
             errorBySessionID[session.id] = error.localizedDescription
             recordLocalError(error.localizedDescription, for: session.id)
-            // The message stays in the conversation as sent; the diff comments it carried wait again.
             composerDrafts.tasks.draft(for: session.id).keepDiffComments(sentIn: input.text, images: input.images.map(\.url))
         }
     }
 
-    // MARK: - Follow-up queue (plan B1)
-    //
-    // One queue per task in `followUps`, the same seven actions for every provider that keeps one
-    // (`submitFollowUp`, `sendQueuedNow`, `removeQueued`, `editQueued`, `moveQueued`,
-    // `retryQueued`, `resumeQueue`), and the provider's own way of taking a message in its
-    // `FollowUpDelivery`. Codex's typed drafts enter through `submitCodex`, which queues and steers
-    // the same way.
-
-    /// A message for a task's follow-up queue: the composer's Queue and Steer, or one sent while
-    /// the task's turn runs (the send key follows the follow-up setting, the other key the other). Nothing
-    /// here stops the running turn (2026-10-16: a message sent while Claude wrote its answer cut the
-    /// answer off). Codex steers its active turn (`turn/steer`) or holds the message in Yardlet, as
-    /// its typed path `submitCodex` does. Claude Code is written a steered message to read at its
-    /// next step (`next`), or once the answer it is writing ends, and holds it until it does; a
-    /// queued one waits in Yardlet for the turn to end. A harness that takes nothing while its turn
-    /// runs holds both in Yardlet until then. Either way it shows as queued, not as a sent bubble,
-    /// until the provider has it. With no turn running, a steered message is sent as any other, and
-    /// a queued one waits for the queue's next send.
-    /// What Return does while a turn runs (Settings), which the phone remote starts its own choice from.
     var followUpMode: FollowUpMode { FollowUpMode.current(in: preferences) }
 
-    func submitFollowUp(_ input: HarnessUserInput, action: CodexComposerAction, to source: SessionRecord) async {
+    func submitFollowUp(_ input: HarnessUserInput, action: CodexComposerAction, to source: SessionRecord,
+                        allowing approval: PlanLimit? = nil) async {
         continuations.personActed(on: source.id)
         switch FollowUpPolicy(harness: source.harness) {
         case .codex?:
             var input = input
             input.text = input.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            await submitCodex(Self.codexDraft(from: input), action: action, to: source)
+            await submitCodex(Self.codexDraft(from: input), action: action, to: source, allowing: approval)
         case let policy?:
-            await submitHeldFollowUp(input, action: policy.steers ? action : .queue, to: source)
+            await submitHeldFollowUp(input, action: policy.steers ? action : .queue, to: source, allowing: approval)
         case nil:
             return
         }
     }
 
-    /// Codex keeps its own typed input envelopes, so attachments stay attachments instead of being
-    /// flattened into the prompt on the way to its composer path.
     private static func codexDraft(from input: HarnessUserInput) -> CodexComposerDraft {
         var inputs: [CodexUserInput] = input.text.isEmpty ? [] : [.text(input.text)]
         inputs += input.mentions.compactMap(CodexUserInput.localMention(for:))
-        inputs += input.images.map { .localImage($0.url, detail: .auto) }
+        inputs += input.media.compactMap(\.composerInput)
+        inputs += input.images.map { $0.composerInput(detail: .auto) }
         return CodexComposerDraft(inputs: inputs)
     }
 
-    /// Submit a structured Codex draft. Automatic submissions start a new turn when idle; while a
-    /// turn runs they steer it or enter the client-owned FIFO, as the follow-up setting says.
-    /// Explicit steer never gets silently flattened into a generic harness send.
     func submitCodex(
         _ draft: CodexComposerDraft,
         action: CodexComposerAction,
-        to session: SessionRecord
+        to session: SessionRecord,
+        allowing approval: PlanLimit? = nil
     ) async {
+        if action != .queue, let limit = planLimit(for: session, action: action), limit != approval {
+            reportTaskError(limit.message, in: session.id)
+            return
+        }
         continuations.personActed(on: session.id)
         if session.harness == .codex, CodexComposerCommands.isBuiltin(draft.text) {
-            await submitCodexCommand(draft, action: action, to: session)
+            await submitCodexCommand(draft, action: action, to: session, allowing: approval)
             return
         }
         if composerDrafts.tasks.draft(for: session.id).editState != nil {
@@ -1529,7 +1188,7 @@ final class AppModel {
                 composerDrafts.tasks.draft(for: session.id).notice = L10n.string("Edited messages cannot be queued or steered.")
                 return
             }
-            await submitConversationEdit(draft, to: session)
+            await submitConversationEdit(draft, to: session, allowing: approval)
             return
         }
         guard !isHeld(session, by: TaskBlocker.holdingOffConversationUse) else {
@@ -1539,9 +1198,12 @@ final class AppModel {
         guard session.harness == .codex,
               !draft.isEmpty,
               store.sessions.contains(where: { $0.id == session.id }) else { return }
-        // Holding a message in the queue starts nothing; sending or steering it would.
         if action != .queue, let refusal = sendRefusal(for: session) {
             keepUnsent(draft, for: session.id, reason: refusal.message)
+            return
+        }
+        if action == .automatic, continuations.accountSwitchesAfterTurn[session.id] != nil {
+            queueCodexDraft(draft, for: session)
             return
         }
         appendCodexDraftToTranscript(draft, for: session.id)
@@ -1552,10 +1214,6 @@ final class AppModel {
         }
         let followUpMode = FollowUpMode.current(in: preferences)
 
-        // The deterministic UI fixture owns a hydrated active turn but deliberately has no
-        // provider adapter. Preserve the same client-side queue/fail-closed contract that a
-        // disconnected packaged task would expose instead of probing its `/usr/bin/true`
-        // placeholder or inventing a provider turn/steer response.
         if isVisualFixture && !Self.fixtureRunsProviders {
             if action == .automatic, followUpMode == .queue,
                codexPresentationBySessionID[session.id]?.activeTurnID != nil {
@@ -1569,8 +1227,6 @@ final class AppModel {
             return
         }
 
-        // A follow-up to a running turn leaves the running state alone, which would otherwise also
-        // hide a pending approval.
         let followsRunningTurn = isRunning(session.id)
         if action == .automatic, !followsRunningTurn {
             await markSubmissionStarted(for: session.id)
@@ -1593,6 +1249,7 @@ final class AppModel {
                 throw HarnessAdapterError.capabilityUnavailable(message)
             }
             let runningTurn = await delivery.runningTurn(reportedRunning: followsRunningTurn)
+            try checkPlanLimit(session, allowing: approval)
             switch action {
             case .automatic:
                 if let runningTurn {
@@ -1603,9 +1260,9 @@ final class AppModel {
                     steersRunningTurn = true
                     try await delivery.steer(QueuedFollowUp(draft: draft), into: runningTurn, priority: .next)
                 } else {
-                    // Attaching reports the task ready; the new turn makes it running again.
                     startedTurn = true
                     await markSubmissionStarted(for: session.id)
+                    try checkPlanLimit(session, allowing: approval)
                     try await delivery.start(draft) { try contextualDraft($0, for: session.id) }
                 }
             case .steer:
@@ -1616,7 +1273,6 @@ final class AppModel {
                 }
                 try await delivery.steer(QueuedFollowUp(draft: draft), into: runningTurn, priority: .next)
             case .queue:
-                // Queue is handled before attachment above.
                 break
             }
             if startedTurn { try await contextWasDelivered(to: session.id) }
@@ -1624,7 +1280,6 @@ final class AppModel {
             errorBySessionID.removeValue(forKey: session.id)
         } catch {
             guard store.sessions.contains(where: { $0.id == session.id }) else { return }
-            // A rejected steer leaves the running turn as it was; the draft is kept below.
             if action == .automatic, !steersRunningTurn {
                 await turnEnded(session.id, as: .failed, cause: .notStarted, notificationDetail: error.localizedDescription)
             }
@@ -1634,22 +1289,17 @@ final class AppModel {
         }
     }
 
-    /// Holds a Codex draft in the queue, already in the conversation, or keeps one that could not
-    /// be sent there as failed.
     private func queueCodexDraft(_ draft: CodexComposerDraft, for session: SessionRecord, failureMessage: String? = nil) {
         guard store.sessions.contains(where: { $0.id == session.id }) else { return }
         followUps.append(QueuedFollowUp(draft: draft, state: failureMessage == nil ? .pending : .failed,
                                         failureMessage: failureMessage), to: session.id)
     }
 
-    /// `submitFollowUp` for a provider other than Codex. Steering writes the message to Claude Code
-    /// to read at its next step (`next`): the CLI queues it, hands it to the model at its next tool
-    /// boundary or once the answer it is writing ends, and never stops the turn for it. Queueing,
-    /// and every message to a harness that cannot steer, keeps it in Yardlet until the turn ends.
     private func submitHeldFollowUp(
         _ input: HarnessUserInput,
         action: CodexComposerAction,
-        to source: SessionRecord
+        to source: SessionRecord,
+        allowing approval: PlanLimit?
     ) async {
         guard let session = store.sessions.first(where: { $0.id == source.id }),
               !isHeld(session, by: TaskBlocker.holdingOffActions) else {
@@ -1668,7 +1318,6 @@ final class AppModel {
         continuations.handOverUsageLimitAutoContinue(for: session.id)
         let target = await runningFollowUpTarget(for: session)
         let mode: FollowUpMode = switch action {
-        // While the task waits to move to another account, what is sent goes after the move.
         case .automatic: continuations.accountSwitchesAfterTurn[session.id] == nil ? FollowUpMode.current(in: preferences) : .queue
         case .queue: .queue
         case .steer: .steer
@@ -1679,34 +1328,27 @@ final class AppModel {
             return
         }
         guard let target else {
-            await send(input, to: session)
+            await send(input, to: session, allowing: approval)
             return
         }
-        followUps.append(QueuedFollowUp(draft: CodexComposerDraft(input), steered: true), to: session.id)
-        await steerInOrder(into: target, in: session.id)
+        let item = QueuedFollowUp(draft: CodexComposerDraft(input), steered: true)
+        followUps.append(item, to: session.id)
+        await steerInOrder(into: target, in: session.id, approvedItem: item.id, allowing: approval)
     }
 
-    /// Writes into the running turn, in their order, the messages Yardlet holds on their way into it
-    /// (`QueuedFollowUp.waitsToBeSteered`): one just steered, and those the provider lost unread with
-    /// its last runtime, which go first. One that cannot go now (another action has it, or the
-    /// provider refused it) keeps the rest waiting behind it, so no message reaches the provider
-    /// before one sent earlier (2026-10-23: after an update restart, the message another task sent
-    /// before the quit reached its parent after one it sent after).
-    private func steerInOrder(into target: FollowUpTarget, in sessionID: UUID) async {
+    private func steerInOrder(into target: FollowUpTarget, in sessionID: UUID,
+                              approvedItem: UUID? = nil, allowing approval: PlanLimit? = nil) async {
         guard target.delivery.policy.steers else { return }
         while let next = followUps.queue(for: sessionID).first(where: \.waitsToBeSteered) {
             guard followUps.claim(next.id) else { return }
-            await steerFollowUp(next.id, priority: .next, into: target, in: sessionID)
+            await steerFollowUp(next.id, priority: .next, into: target, in: sessionID,
+                                allowing: next.id == approvedItem ? approval : nil)
             followUps.finish(next.id)
             guard followUps.item(next.id, in: sessionID)?.waitsToBeSteered != true,
                   followUps.item(next.id, in: sessionID)?.state != .failed else { return }
         }
     }
 
-    /// Sends one queued message without stopping the running turn: Codex's Steer adds it to the
-    /// turn, Claude Code reads it at its next step. A harness that cannot steer keeps it for the
-    /// turn's end. With no turn running, the message starts the next turn. The rest of the queue
-    /// keeps its order and any pause.
     func sendQueuedNow(_ itemID: UUID, for source: SessionRecord) async {
         guard let session = matchingSession(source, allowingInitialAttachment: true),
               let item = followUps.item(itemID, in: session.id),
@@ -1720,13 +1362,6 @@ final class AppModel {
         await steerFollowUp(itemID, priority: .next, into: target, in: session.id)
     }
 
-    /// Stop and send: the one queue action that stops the running turn for a message, Claude Code's
-    /// Send now. A Claude Code that reads Send now itself (`interrupt_send_now_v1`) is asked to read
-    /// the message at once: it moves a running command to the background so the turn takes the
-    /// message in, or stops the turn when it cannot; a message Yardlet holds is written to it first.
-    /// An older CLI gets the previous behavior: a message Yardlet holds is steered into the running
-    /// turn, and one the CLI holds is sent again with priority `now`, which ends the turn at its next
-    /// step. With no turn running, the message starts the next turn.
     func stopAndSendQueued(_ itemID: UUID, for source: SessionRecord) async {
         guard let session = matchingSession(source, allowingInitialAttachment: true),
               followUps.item(itemID, in: session.id) != nil,
@@ -1740,14 +1375,9 @@ final class AppModel {
         await sendFollowUpNow(itemID, into: target, in: session)
     }
 
-    /// `stopAndSendQueued` once a turn is running: the provider reads the message now, or for a
-    /// turn-by-turn harness (`FollowUpPolicy.afterTurn`), stops the running turn so the chosen
-    /// message starts the next turn as soon as the cancelled turn finishes.
     private func sendFollowUpNow(_ itemID: UUID, into target: FollowUpTarget, in session: SessionRecord) async {
         guard let item = followUps.item(itemID, in: session.id) else { return }
         if target.delivery.policy.stopsTurnToSendNow {
-            // What the hook still holds comes back first, this message and any other, so the turn being
-            // stopped does not read one of them at a last model call and the next turn read it again.
             await withdrawSentFollowUps(in: session)
             guard followUps.item(itemID, in: session.id)?.state != .sent else { return }
             await stopAndSendAfterTurn(itemID, in: session, policy: target.delivery.policy)
@@ -1759,15 +1389,13 @@ final class AppModel {
             markFollowUpFailed(itemID, message: message, in: session.id)
             return
         }
-        // Claude Code reads Send now only for a message it counts as the person's; another task's, sent
-        // `isSynthetic`, finds nothing there and goes again with priority `now`, as with an older CLI.
-        if !item.isFromAnotherTask, await target.delivery.canSendHeldNow() {
+        if !item.isNotFromPerson, await target.delivery.canSendHeldNow() {
             if item.state != .sent {
                 await steerFollowUp(itemID, priority: .next, into: target, in: session.id)
             }
             guard let sent = followUps.item(itemID, in: session.id), sent.state == .sent else { return }
             do {
-                // The read arrives as the message's `started`, which places its bubble.
+                try checkPlanLimit(session)
                 try await target.delivery.sendHeldNow(sent)
             } catch {
                 if store.sessions.contains(where: { $0.id == session.id }) {
@@ -1777,7 +1405,6 @@ final class AppModel {
             return
         }
         if item.state == .sent {
-            // Out of the provider's queue first, so the message is not read twice.
             guard await withdrawFollowUp(item, in: session) else { return }
             await steerFollowUp(itemID, priority: .now, into: target, in: session.id)
         } else {
@@ -1785,9 +1412,6 @@ final class AppModel {
         }
     }
 
-    /// Stops a turn-by-turn harness's running turn so a queued message starts the next turn at once.
-    /// Unlike `interrupt(_:)`, the queue stays unpaused and the chosen message moves to the front so
-    /// it starts as soon as the cancelled turn reports ready.
     private func stopAndSendAfterTurn(_ itemID: UUID, in session: SessionRecord, policy: FollowUpPolicy) async {
         guard let item = followUps.item(itemID, in: session.id), item.state == .pending,
               !followUps.isClaimed(itemID),
@@ -1840,8 +1464,6 @@ final class AppModel {
         }
     }
 
-    /// Remove from queue. A message the provider holds is withdrawn from it first; one it has
-    /// already taken stays until it shows in the conversation.
     func removeQueued(_ itemID: UUID, for source: SessionRecord) async {
         guard let session = matchingSession(source, allowingInitialAttachment: true),
               let item = followUps.item(itemID, in: session.id), followUps.claim(itemID) else { return }
@@ -1855,9 +1477,6 @@ final class AppModel {
         followUps.remove(itemID, from: session.id)
     }
 
-    /// Moves a queued message back into the composer to change it. One the provider holds is
-    /// withdrawn first and arrives in the composer once the provider lets it go. A draft already
-    /// in the composer is never replaced; the message then stays queued.
     @discardableResult
     func editQueued(_ itemID: UUID, for session: SessionRecord) -> CodexComposerDraft? {
         guard store.sessions.contains(where: { $0.id == session.id }),
@@ -1881,30 +1500,21 @@ final class AppModel {
         return item.draft
     }
 
-    /// Reorders the queue. Messages Claude Code holds stay ahead of the rest, in the order the
-    /// CLI reads them.
     func moveQueued(_ itemID: UUID, in session: SessionRecord, to index: Int) {
         guard let policy = FollowUpPolicy(harness: session.harness) else { return }
         followUps.move(itemID, in: session.id, to: index, policy: policy)
     }
 
-    /// A failed message waits to be sent again, and goes once no turn is running; a task with no runtime
-    /// gets one for it (`drainFollowUps`), so a task whose harness did not start sends the message it
-    /// was made with.
     func retryQueued(_ itemID: UUID, for session: SessionRecord) {
         guard followUps.retry(itemID, in: session.id) else { return }
         scheduleFollowUpDrain(for: session.id)
     }
 
-    /// Continues a queue paused by an interrupt. Its first message goes once no turn is running.
     func resumeQueue(for session: SessionRecord) {
         guard followUps.resume(session.id) else { return }
         scheduleFollowUpDrain(for: session.id)
     }
 
-    // MARK: Delivery
-
-    /// The provider side of a task's follow-up queue, when its runtime is attached.
     private func followUpDelivery(for session: SessionRecord) -> (any FollowUpDelivery)? {
         guard let policy = FollowUpPolicy(harness: session.harness),
               let adapter = adaptersBySessionID[session.id],
@@ -1912,8 +1522,6 @@ final class AppModel {
         return policy.delivery(adapter: adapter, handle: handle)
     }
 
-    /// The attached runtime of a task whose turn a follow-up can join now. A Claude Code turn takes
-    /// what is sent meanwhile into its own queue instead of starting a turn.
     private func runningFollowUpTarget(for session: SessionRecord) async -> FollowUpTarget? {
         guard let delivery = followUpDelivery(for: session),
               let turn = await delivery.runningTurn(reportedRunning: isRunning(session.id)) else { return nil }
@@ -1925,33 +1533,30 @@ final class AppModel {
         let turn: FollowUpTurn
     }
 
-    /// Whether the task's own status says a turn is running.
     func isRunning(_ sessionID: UUID) -> Bool {
         let status = store.sessions.first(where: { $0.id == sessionID })?.status
         return status == .running || status == .waitingForApproval
     }
 
-    /// Whether a task is in a turn, for the Yardlet MCP server's broker, which tells a task's
-    /// server about changed tools only between turns.
     func isInTurn(_ sessionID: UUID) -> Bool {
         isRunning(sessionID)
     }
 
-    /// A queued message joins the running turn. Codex has it at once, so it leaves the queue. Claude
-    /// Code holds it under a new message ID, placed where the CLI reads it (after the others it
-    /// holds, or first when it stops the turn for it), until it reports reading it. A refused one
-    /// stays queued as failed, with the reason.
     private func steerFollowUp(
         _ itemID: UUID,
         priority: HarnessFollowUpPriority,
         into target: FollowUpTarget,
-        in sessionID: UUID
+        in sessionID: UUID,
+        allowing approval: PlanLimit? = nil
     ) async {
+        guard let task = store.sessions.first(where: { $0.id == sessionID }) else { return }
+        if let limit = planLimit(for: task), limit != approval {
+            markFollowUpFailed(itemID, message: limit.message, in: sessionID)
+            return
+        }
         let holds = target.delivery.policy.holdsSentMessages
-        // Where it waited, for a message that ends up waiting again.
         let place = followUps.queue(for: sessionID).firstIndex { $0.id == itemID }
         if holds {
-            // Every write takes a new ID: the CLI drops a second message with an ID it has seen.
             followUps.markSent(itemID, messageID: UUID().uuidString.lowercased(), first: priority == .now, in: sessionID)
         }
         guard let item = followUps.item(itemID, in: sessionID) else { return }
@@ -1960,7 +1565,6 @@ final class AppModel {
             guard !holds, store.sessions.contains(where: { $0.id == sessionID }) else { return }
             followUps.remove(itemID, from: sessionID)
         } catch is HarnessFollowUpNotNow {
-            // It waits in Yardlet for the turn's end, as a queued message does.
             guard store.sessions.contains(where: { $0.id == sessionID }) else { return }
             followUps.hold(itemID, in: sessionID, at: place)
         } catch {
@@ -1969,15 +1573,19 @@ final class AppModel {
         }
     }
 
-    /// Starts the next turn with a message Yardlet holds, as a message typed into an idle task is
-    /// sent. Where the provider's conversation shows a message only once it has it (Claude Code),
-    /// its bubble appears now.
     private func startQueuedTurn(with itemID: UUID, in session: SessionRecord, attaching: Bool) async {
         guard let item = followUps.item(itemID, in: session.id), item.state != .sent,
               firstBlocker(of: session, among: TaskBlocker.holdingOffSends) == nil,
               attaching || handlesBySessionID[session.id] != nil,
               !Task.isCancelled, followUps.claim(itemID) else { return }
         defer { followUps.finish(itemID) }
+        if let limit = planLimit(for: session) {
+            if pendingStopAndSendItemBySessionID[session.id] == itemID {
+                pendingStopAndSendItemBySessionID.removeValue(forKey: session.id)
+            }
+            markFollowUpFailed(itemID, message: limit.message, in: session.id)
+            return
+        }
         do {
             if handlesBySessionID[session.id] == nil {
                 try await attach(session, resumesExistingSession: session.providerSessionID != nil)
@@ -1989,6 +1597,7 @@ final class AppModel {
                 throw HarnessAdapterError.capabilityUnavailable(message)
             }
             await markSubmissionStarted(for: session.id)
+            try checkPlanLimit(session)
             try await delivery.start(item.draft) { try contextualDraft($0, for: session.id) }
             guard store.sessions.contains(where: { $0.id == session.id }) else { return }
             if pendingStopAndSendItemBySessionID[session.id] == itemID {
@@ -2002,7 +1611,6 @@ final class AppModel {
                 }
             }
             try await contextWasDelivered(to: session.id)
-            // What was on its way into a running turn joins this one, in its order.
             if let target = await runningFollowUpTarget(for: session) {
                 await steerInOrder(into: target, in: session.id)
             }
@@ -2024,15 +1632,11 @@ final class AppModel {
         }
     }
 
-    /// Sends the first message Yardlet holds once no turn runs and nothing a send waits for holds the
-    /// task (`TaskBlocker.holdsOffSends`). While the provider still holds one (Claude Code), it starts
-    /// that turn itself, so the queue waits for it. A task with no runtime gets one for the message, as
-    /// Send now starts one: the runtime that held or would have sent it is gone (a quit, a CLI that
-    /// ended), and nothing else sends it, while the task reads as idle.
     private func drainFollowUps(for sessionID: UUID) async {
         guard let session = store.sessions.first(where: { $0.id == sessionID }), sendsQueueNext(sessionID),
               firstBlocker(of: session, among: TaskBlocker.holdingOffSends) == nil,
               let next = nextFollowUpToDrain(in: sessionID) else { return }
+        if planLimit(for: session) != nil, moveExhaustedTaskIfPossible(session) { return }
         guard handlesBySessionID[sessionID] != nil else {
             guard !isRunning(sessionID), !store.isTemporary(sessionID), sendRefusal(for: session) == nil else { return }
             await startQueuedTurn(with: next.id, in: session, attaching: true)
@@ -2043,16 +1647,11 @@ final class AppModel {
         await startQueuedTurn(with: next.id, in: session, attaching: false)
     }
 
-    /// Whether the task's queue sends its first message as the next turn once no turn runs: Yardlet
-    /// holds that message, and no pause or wait holds it back (a move to another account, a limit's
-    /// reset).
     func sendsQueueNext(_ id: UUID) -> Bool {
         nextFollowUpToDrain(in: id)?.state == .pending && !followUps.isPaused(id)
             && continuations.accountSwitchesAfterTurn[id] == nil && continuations.usageLimitHold(of: id) == nil
     }
 
-    /// The queued item that drains next: an item pinned by a turn-by-turn `Stop and send` while its
-    /// cancelled turn winds down, or otherwise the front of the queue.
     private func nextFollowUpToDrain(in sessionID: UUID) -> QueuedFollowUp? {
         let queue = followUps.queue(for: sessionID)
         if let pinnedID = pendingStopAndSendItemBySessionID[sessionID] {
@@ -2062,8 +1661,6 @@ final class AppModel {
         return queue.first
     }
 
-    // MARK: Messages the provider holds
-
     private func editHeldFollowUp(_ itemID: UUID, for session: SessionRecord) async {
         guard let item = followUps.item(itemID, in: session.id), item.state == .sent,
               followUps.claim(itemID) else { return }
@@ -2071,7 +1668,6 @@ final class AppModel {
         guard await withdrawFollowUp(item, in: session) else { return }
         let composer = composerDrafts.tasks.draft(for: session.id)
         guard composer.editState == nil, composer.isMessageEmpty else {
-            // Something was typed while the provider answered; the message waits in Yardlet instead.
             followUps.hold(itemID, in: session.id)
             composer.notice = L10n.string("Send or clear the current draft before editing a queued message.")
             return
@@ -2081,8 +1677,6 @@ final class AppModel {
         composerDrafts.persistNow()
     }
 
-    /// Takes a sent follow-up back out of the provider's queue. False when the provider already
-    /// took it or could not answer; its refusal shows on the composer.
     private func withdrawFollowUp(_ item: QueuedFollowUp, in session: SessionRecord) async -> Bool {
         guard item.providerMessageID != nil, let delivery = followUpDelivery(for: session) else { return true }
         do {
@@ -2095,8 +1689,6 @@ final class AppModel {
         }
     }
 
-    /// Takes back every message the provider still holds before an interrupt, which it would
-    /// otherwise run next. Each waits in Yardlet with the rest of the paused queue.
     private func withdrawSentFollowUps(in session: SessionRecord) async {
         for item in followUps.queue(for: session.id) where item.state == .sent {
             guard followUps.claim(item.id) else { continue }
@@ -2107,9 +1699,6 @@ final class AppModel {
         }
     }
 
-    /// What the harness predicts the person sends next, a moment after its turn ended. It waits in
-    /// the task's draft for the composer, which shows it while nothing is typed. One that arrives
-    /// after the next turn began (the person sent first) is dropped; it is never sent or kept.
     private func acceptNextMessageSuggestion(_ text: String, for sessionID: UUID) {
         guard let session = store.sessions.first(where: { $0.id == sessionID }),
               session.status != .running, session.status != .waitingForApproval,
@@ -2117,9 +1706,6 @@ final class AppModel {
         composerDrafts.tasks.draft(for: sessionID).nextMessageSuggestion = suggestion
     }
 
-    /// The provider took a follow-up into a turn, here in the stream, so its bubble goes here — inside
-    /// the running turn when the provider read it there (D13); or it let one go unread, which stays
-    /// in the queue as failed so it can be sent again.
     private func acceptFollowUpDelivery(_ delivery: HarnessFollowUpDelivery, for sessionID: UUID) {
         guard let policy = store.sessions.first(where: { $0.id == sessionID }).flatMap({ FollowUpPolicy(harness: $0.harness) }),
               let item = followUps.sentItem(messageID: delivery.messageID, in: sessionID) else { return }
@@ -2136,21 +1722,10 @@ final class AppModel {
         case .dropped:
             markFollowUpFailed(item.id, message: policy.droppedMessage, in: sessionID)
         case .returned:
-            // The turn ended before reading it: once it has, the message starts the next turn, ahead of
-            // the rest (the turn's end drains the queue).
             followUps.holdAgain(item.id, in: sessionID)
         }
     }
 
-    /// A turn Claude Code started with a command it queued itself opens here, so what Claude answered
-    /// before stays that turn's answer (2026-10-22: a check-in's work had folded into the turn before
-    /// as its commentary; 2026-10-24: so had a final report, under the answer to a background agent's
-    /// notice). Its request is read from the CLI's saved record once the CLI has written it — 2.1.299
-    /// writes its transcript every 100 ms, and the stream carries no `user` frame for it — under
-    /// `messageID`, or as the newest request when the command had no uuid (a background task's notice),
-    /// and reads as the saved conversation reads it: a schedule's prompt as the schedule's, a
-    /// background task's notice as the notice, another session's message as sent. Until then, or when
-    /// it is never found, the turn shows no request.
     private func openProviderTurn(_ messageID: String?, for sessionID: UUID) {
         guard let session = store.sessions.first(where: { $0.id == sessionID }), session.harness == .claudeCode
         else { return }
@@ -2178,8 +1753,6 @@ final class AppModel {
         }
     }
 
-    /// When a provider-started turn's saved request is looked for: from just after the CLI's first
-    /// write (100 ms) until about ten seconds on.
     static let providerTurnRequestReadDelays: [Duration] = [.milliseconds(150), .milliseconds(300),
         .milliseconds(600), .milliseconds(1_200), .milliseconds(2_400), .milliseconds(4_800)]
 
@@ -2188,13 +1761,10 @@ final class AppModel {
         reportTaskError(message, in: sessionID)
     }
 
-    /// Says in the task's conversation, as an error it can go on from, what Yardlet did not do for it.
     func reportTaskError(_ message: String, in sessionID: UUID) {
         errorBySessionID[sessionID] = message
         recordLocalError(message, for: sessionID)
     }
-
-    // MARK: Claude bash mode
 
     func shellCommandRun(entryID: UUID) -> ClaudeShellCommandRun? {
         shellRunsByEntryID[entryID]
@@ -2204,15 +1774,10 @@ final class AppModel {
         runningShellCommandBySessionID[session.id] != nil
     }
 
-    /// Tasks running a bash-mode command. They show as running in the sidebar and keep the Mac
-    /// awake, while their provider status stays what the provider says.
     var shellBusySessionIDs: Set<UUID> {
         Set(runningShellCommandBySessionID.keys)
     }
 
-    /// A Codex task whose thread says it was forked from, or is a subagent of, a thread another
-    /// Yardlet task continues is linked to that task the first time its thread is read
-    /// (`TaskLineage`), so tasks imported or opened before links were kept nest too.
     private func linkCodexParentIfNeeded(for id: UUID) {
         guard let thread = codexPresentations[id]?.thread,
               let parentThread = TaskLineage.codexParentThreadID(forkedFromID: thread.forkedFromID,
@@ -2229,12 +1794,7 @@ final class AppModel {
         }
     }
 
-    /// Rereads one task's `TaskAttentionDetail`, answer line and latest turn after its transcript or
-    /// Codex timeline was set. `sessionToolWaits` is `sessionToolWaitsForPerson(in:)` when the caller
-    /// just read it.
     func refreshAttentionDetail(for id: UUID, sessionToolWaits: Bool? = nil) {
-        // Asked on every state and publication, while the message it reads seldom changed: each
-        // message's line is read once and kept while the message is the same.
         let known = answerLineReads[id] ?? [:]
         var read: [AnswerLineSource: String?] = [:]
         func line(_ messageID: String, _ text: String) -> String? {
@@ -2253,13 +1813,11 @@ final class AppModel {
         if latestTurns[id] != latestTurn { latestTurns[id] = latestTurn }
         let transcript = transcripts[id].map(TaskAttentionDetail.reading) ?? .none
         var detail = codexPresentations[id].map { TaskAttentionDetail.reading($0).merged(over: transcript) } ?? transcript
-        // A session tool's own approval, or one its subagent waits on, is an approval the task waits on.
         if sessionToolWaits ?? sessionToolWaitsForPerson(in: id) { detail.pendingRequest = .approval }
         if continuations.asksRestartQuestion(in: id) { detail.idleRequest = .input }
         if continuations.connectionResumes[id]?.isWaiting == true { detail.isReconnecting = true }
         if let wait = browserWaits[id] { detail.browserWait = wait.wait }
         applyClaudeAppActivity(to: &detail, of: id)
-        // A question asked while a Codex turn runs leaves its status as it was.
         if taskAttentionDetails[id]?.pendingRequest != detail.pendingRequest { continuations.restartRecordMayHaveChanged() }
         if detail == .none {
             if taskAttentionDetails[id] != nil { taskAttentionDetails.removeValue(forKey: id) }
@@ -2268,13 +1826,10 @@ final class AppModel {
         }
     }
 
-    /// A provider turn or a bash-mode command is running somewhere: the Mac stays awake.
     var hasRunningWork: Bool {
         !runningShellCommandBySessionID.isEmpty || store.sessions.contains { $0.status == .running }
     }
 
-    /// Running work keeps the Mac awake. With the remote on and a phone paired, a task waiting on
-    /// an approval does too, so the phone can still reach the Mac to answer it.
     var keepsMacAwake: Bool {
         let remote = remoteControl
         return Self.keepsMacAwake(
@@ -2287,12 +1842,6 @@ final class AppModel {
         hasRunningWork || (phoneCanAnswer && sessions.contains { $0.status == .waitingForApproval })
     }
 
-    /// Bash mode (`!`) of a Claude task, as the Claude app's Code tab has it: the command runs in
-    /// the task's own login shell, which stays open in the task's folder between commands, and the
-    /// conversation shows it with its output as the output arrives. When it ends, the command and
-    /// its output go to Claude as one message, which Claude answers; while a turn runs, or messages
-    /// wait in the queue, it goes once the task is idle, as the Claude app waits. A stopped command
-    /// is not sent. One command runs at a time.
     func runShellCommand(_ command: String, in source: SessionRecord) {
         guard let session = store.sessions.first(where: { $0.id == source.id }), session.harness == .claudeCode,
               !isHeld(session, by: TaskBlocker.holdingOffActions) else { return }
@@ -2302,7 +1851,6 @@ final class AppModel {
             composerDrafts.tasks.draft(for: session.id).notice = L10n.string("A shell command is already running")
             return
         }
-        // Anything sent to the task takes over from a pending automatic continue.
         continuations.cancelUsageLimitAutoContinue(for: session.id)
         continuations.personActed(on: session.id)
         var entryID = UUID()
@@ -2319,7 +1867,6 @@ final class AppModel {
         process.start()
     }
 
-    /// Stops the task's running command: Control-C first, then its process tree.
     func stopShellCommand(in source: SessionRecord) {
         guard let entryID = runningShellCommandBySessionID[source.id] else { return }
         shellProcesses[entryID]?.stop()
@@ -2337,7 +1884,6 @@ final class AppModel {
         run.exitCode = result.exitCode
         let text: String
         if let error = result.launchError {
-            // The Claude app still sends a command that could not run, with the reason as stderr.
             run.state = .failed(error)
             text = ClaudeBashMessage.text(command: run.command, stdout: "", stderr: error)
         } else {
@@ -2364,10 +1910,6 @@ final class AppModel {
         }
     }
 
-    /// Sends the oldest finished command once the task is idle and holds no queued message, as
-    /// the Claude app waits for the turn and for messages ahead of it, and once nothing else a send
-    /// waits for holds it (`TaskBlocker.holdsOffSends`), a message being edited among them. Its
-    /// message starts a turn, and the next one waits for that turn to end.
     private func deliverShellCommand(for sessionID: UUID) async {
         guard let session = store.sessions.first(where: { $0.id == sessionID }), session.harness == .claudeCode,
               !Self.isWorking(session), firstBlocker(of: session, among: TaskBlocker.holdingOffSends) == nil,
@@ -2384,12 +1926,12 @@ final class AppModel {
             guard let adapter = adaptersBySessionID[sessionID], let handle = handlesBySessionID[sessionID] else {
                 throw HarnessAdapterError.invalidProviderEvent(L10n.string("Task did not attach to its harness"))
             }
-            // Output saved before quitting: its row is gone if the conversation was read again.
             if !(transcriptBySessionID[sessionID] ?? []).contains(where: { $0.id == delivery.entryID }) {
                 mutateTranscript(for: sessionID, publishImmediately: true) { $0.appendUser(delivery.text) }
             }
             await markSubmissionStarted(for: sessionID)
             let submission = try contextualDraft(CodexComposerDraft(inputs: [.text(delivery.text)]), for: sessionID)
+            try checkPlanLimit(session)
             try await adapter.send(HarnessUserInput(text: submission.text), to: handle)
             try await contextWasDelivered(to: sessionID)
         } catch {
@@ -2400,8 +1942,6 @@ final class AppModel {
         }
     }
 
-    /// A task that goes away, or the app quitting, ends the task's shell and the command running
-    /// in it. Unsent output stays saved: the next launch sends it, unless the task went away.
     private func discardShellCommands(for sessionID: UUID) {
         if let entryID = runningShellCommandBySessionID.removeValue(forKey: sessionID) {
             shellProcesses.removeValue(forKey: entryID)?.terminate()
@@ -2412,10 +1952,6 @@ final class AppModel {
         shellRunsByEntryID = shellRunsByEntryID.filter { $0.value.sessionID != sessionID }
     }
 
-    /// Load the next provider-owned turn page without replacing the reducer state. The provider
-    /// remains authoritative for cursor semantics; the adapter merges the page by stable turn ID
-    /// and republishes it through the existing presentation stream. A detached task reads the page
-    /// read-only instead (`loadEarlierDetachedCodexTurns`): asking for history never attaches it.
     func loadMoreCodexTurns(for session: SessionRecord) async {
         guard session.harness == .codex,
               store.sessions.contains(where: { $0.id == session.id }),
@@ -2438,8 +1974,6 @@ final class AppModel {
                 )
             }
             _ = try await provider.loadTurns(for: handle, cursor: cursor, limit: CodexThreadPaging.earlierTurns)
-            // The page is merged by the adapter's presentation stream. Do not treat a page that
-            // completed after deletion as an action owned by the removed task.
             guard store.sessions.contains(where: { $0.id == session.id }) else { return }
         } catch {
             guard store.sessions.contains(where: { $0.id == session.id }) else { return }
@@ -2447,9 +1981,6 @@ final class AppModel {
         }
     }
 
-    /// Load the next provider-owned item page for one hydrated turn. Item cursors are scoped to
-    /// both the local task and turn so independent turns can paginate without suppressing one
-    /// another, while repeated taps on the same turn remain idempotent until the request exits.
     func loadMoreCodexItems(for session: SessionRecord, turnID: String) async {
         guard session.harness == .codex,
               store.sessions.contains(where: { $0.id == session.id }),
@@ -2478,8 +2009,6 @@ final class AppModel {
                 cursor: cursor,
                 limit: 100
             )
-            // Item pages are merged by the adapter's presentation stream. A page that completes
-            // after deletion must not be considered a live action for the removed task.
             guard store.sessions.contains(where: { $0.id == session.id }) else { return }
         } catch {
             guard store.sessions.contains(where: { $0.id == session.id }) else { return }
@@ -2487,10 +2016,9 @@ final class AppModel {
         }
     }
 
-    /// Retries the latest turn an error that can pass ended (`ConversationTurnActions.canRetry`), the
-    /// way the task's own app does: Codex continues its thread with an empty turn, Claude Code is sent
-    /// the Claude app's retry message.
     func retryTurn(_ turnID: String, in session: SessionRecord) async {
+        guard continuations.retryingSessionIDs.insert(session.id).inserted else { return }
+        defer { continuations.retryingSessionIDs.remove(session.id) }
         if session.harness == .codex {
             await retryCodexTurn(turnID, in: session)
         } else {
@@ -2498,11 +2026,14 @@ final class AppModel {
         }
     }
 
-    /// Capacity recovery sends no user input and preserves both the retained native history
-    /// and the current composer. It is never queued or steered into a different active turn.
     private func retryCodexTurn(_ turnID: String, in session: SessionRecord) async {
-        guard canRetryCodexTurn(turnID, in: session),
-              beginConversationChange(of: session.id) else { return }
+        guard canRetryCodexTurn(turnID, in: session) else { return }
+        guard let state = codexPresentationBySessionID[session.id],
+              CodexTurnRecoveryProjection.canRetryNatively(turnID, in: state) else {
+            await send(HarnessUserInput(text: RestartContinuation.claudeRetry), to: session)
+            return
+        }
+        guard beginConversationChange(of: session.id) else { return }
         defer { endConversationChange(of: session.id) }
         do {
             let (adapter, _, handle) = try await codexProvider(for: session)
@@ -2515,6 +2046,7 @@ final class AppModel {
             }
             await markSubmissionStarted(for: session.id)
             guard matchingSession(session) != nil else { return }
+            try checkPlanLimit(session)
             try await recovery.retryFailedTurn(turnID, in: handle)
         } catch {
             guard matchingSession(session) != nil else { return }
@@ -2526,14 +2058,13 @@ final class AppModel {
         }
     }
 
-    /// The Claude app's retry of a turn an error ended (`retryLastTurn`): its retry message, sent as the
-    /// person's, which leaves the composer as it is. It goes only to the task as the card left it: idle,
-    /// the transient error still its last entry, no message being edited, none queued.
     private func retryTranscriptTurn(in source: SessionRecord) async {
         flushTranscriptDeltas(for: source.id)
         guard let session = matchingSession(source),
               session.status == .ready || session.status == .failed,
-              case .error(_, _, true?)? = transcriptBuilders[session.id]?.entries.last?.content,
+              let entries = transcriptBuilders[session.id]?.entries, let last = entries.last,
+              TranscriptRecoveryProjection.offersRetry(last.content, harness: session.harness),
+              entries.contains(where: { if case .user = $0.content { true } else { false } }),
               composerDrafts.tasks.draft(for: session.id).editState == nil,
               followUps.queue(for: session.id).isEmpty,
               !isHeld(session, by: TaskBlocker.holdingOffActions) else { return }
@@ -2552,7 +2083,8 @@ final class AppModel {
             && CodexTurnRecoveryProjection.canRetry(turnID, in: state)
     }
 
-    private func submitCodexCommand(_ input: CodexComposerDraft, action: CodexComposerAction, to source: SessionRecord) async {
+    private func submitCodexCommand(_ input: CodexComposerDraft, action: CodexComposerAction, to source: SessionRecord,
+                                    allowing approval: PlanLimit?) async {
         let draft = composerDrafts.tasks.draft(for: source.id)
         guard let session = matchingSession(source) else { return }
         let command = input.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2572,6 +2104,7 @@ final class AppModel {
         do {
             let (_, provider, handle) = try await codexProvider(for: session)
             guard matchingSession(session, allowingInitialAttachment: true) != nil else { return }
+            try checkPlanLimit(session, allowing: approval)
             try await provider.compactConversation(in: handle)
             if matchingSession(session, allowingInitialAttachment: true) != nil, draft.snapshot == snapshot { draft.clear() }
         } catch {
@@ -2579,17 +2112,12 @@ final class AppModel {
         }
     }
 
-    /// Runs one of the Codex app's slash commands chosen from the composer list. The list has
-    /// already removed the typed `/name`; nothing here sends or clears the rest of the draft.
-    /// Window surfaces (rename, side chat) and composer surfaces (model picker, skills) are
-    /// handled by the views that own them.
     func runCodexComposerCommand(_ command: CodexComposerCommand, in source: SessionRecord) async {
         guard source.harness == .codex, let session = matchingSession(source) else { return }
         let draft = composerDrafts.tasks.draft(for: session.id)
         let isRunning = session.status == .running || session.status == .waitingForApproval
         switch command {
         case .compact:
-            // The Codex app keeps Compact in the list and explains why it does nothing mid-turn.
             guard !isRunning else {
                 draft.notice = L10n.string("Compact is disabled while a chat is in progress")
                 return
@@ -2603,6 +2131,7 @@ final class AppModel {
             do {
                 let (_, provider, handle) = try await codexProvider(for: session)
                 guard matchingSession(session, allowingInitialAttachment: true) != nil else { return }
+                try checkPlanLimit(session)
                 try await provider.compactConversation(in: handle)
             } catch {
                 if matchingSession(session, allowingInitialAttachment: true) != nil { draft.notice = error.localizedDescription }
@@ -2631,8 +2160,6 @@ final class AppModel {
         case .planMode:
             var state = codexCapabilitiesBySessionID[session.id] ?? .empty
             if state.modes.isEmpty {
-                // A restored task shows its saved mode before the runtime lists its presets; the
-                // toggle reads them now so it leaves or enters the mode the composer shows.
                 do {
                     let (_, provider, _) = try await codexProvider(for: session)
                     let modes = try await provider.collaborationModes()
@@ -2648,7 +2175,6 @@ final class AppModel {
                 }
             }
             let isPlan = state.modes.first { $0.id == state.selectedModeID }?.mode == "plan"
-            // Leaving Plan returns to the provider's Default preset, or to no preset without one.
             let preset = isPlan ? state.modes.first { $0.mode == "default" } : state.modes.first { $0.mode == "plan" }
             guard isPlan || preset != nil else { return }
             do { try await applyCodexMode(preset, for: session) }
@@ -2668,16 +2194,11 @@ final class AppModel {
         }
     }
 
-    /// Opens the task's status panel and reads the rate limits of the account it runs under. The
-    /// read goes to the App Server the task already uses, or to the one its account would use, so
-    /// a task that has not started its thread does not start one. No turn starts either way.
     func openCodexStatus(for source: SessionRecord) async {
         guard source.harness == .codex, let session = matchingSession(source) else { return }
         let previous = codexStatusBySessionID[session.id]?.rateLimits
         codexStatusBySessionID[session.id] = CodexStatusReading(rateLimits: previous, isReading: true)
         let limits = await readCodexRateLimits(for: session)
-        // Closed while reading: the panel stays closed. A reading of an account the task has
-        // since left is not shown; the thread starting meanwhile changes nothing.
         guard codexStatusBySessionID[session.id] != nil else { return }
         let sameAccount = store.sessions.contains {
             $0.id == session.id && $0.connection == session.connection && $0.environmentScope == session.environmentScope
@@ -2706,9 +2227,6 @@ final class AppModel {
         return try? await provider.accountRateLimits()
     }
 
-    /// Reads what the Codex command list shows beyond its fixed commands: the model catalog (Fast,
-    /// reasoning), collaboration modes (Plan mode) and skills. No turn starts. A task without a
-    /// Codex thread is not attached for this, so opening the list never creates a thread.
     func prepareCodexComposerCommands(for source: SessionRecord) async {
         guard source.harness == .codex, !isVisualFixture, let session = matchingSession(source),
               handlesBySessionID[session.id] != nil || session.providerSessionID != nil,
@@ -2759,6 +2277,7 @@ final class AppModel {
         continuations.stoppedByPerson.remove(sessionID)
         continuations.unseenRestartResumes.removeValue(forKey: sessionID)
         idleCompactionTurnStarted(sessionID)
+        endBrowserHandoffsAfterTurn(in: sessionID)
         submissionStartedAt[sessionID] = Date()
         errorBySessionID.removeValue(forKey: sessionID)
         composerDrafts.tasks.existingDraft(for: sessionID)?.nextMessageSuggestion = nil
@@ -2770,20 +2289,15 @@ final class AppModel {
     }
 
     func interrupt(_ session: SessionRecord) async {
-        // Stopping a turn stops its subagents and refuses what its session tools wait on.
         await stopSessionToolWork(for: session.id)
         guard let current = store.sessions.first(where: { $0.id == session.id }),
               let adapter = adaptersBySessionID[session.id],
               let handle = handlesBySessionID[session.id] else { return }
         continuations.personActed(on: session.id)
-        // As in the Codex app, stopping a turn also holds what is queued behind it until Resume.
-        // The pause is in place before the interrupt so the turn's end cannot send the next one.
         let isRunning = current.status == .running || current.status == .waitingForApproval
         if isRunning { continuations.stoppedByPerson.insert(session.id) }
         pendingStopAndSendItemBySessionID.removeValue(forKey: session.id)
         let pausesQueue = isRunning && followUps.pause(session.id)
-        // Claude Code keeps what it holds through an interrupt and runs it next, so those messages
-        // come back first and wait with the rest.
         if isRunning { await withdrawSentFollowUps(in: current) }
         do {
             try await adapter.interrupt(handle)
@@ -2802,8 +2316,6 @@ final class AppModel {
         await respond(to: permissionRequestID, action: nil, decision: decision, in: session)
     }
 
-    /// Answers with the provider's own approval option. The adapter receives the option the
-    /// provider defined instead of a plain allow or deny it would have to map itself.
     func respond(
         to permissionRequestID: String,
         action: PermissionRequestAction,
@@ -2817,9 +2329,6 @@ final class AppModel {
         )
     }
 
-    /// Answers a request whose provider asked a question or submitted a plan. The answer is the
-    /// provider's own content coming back, so it reaches the adapter as an answer rather than as
-    /// an allow that would discard what the user chose.
     func respond(
         to permissionRequestID: String,
         answer: PermissionStructuredAnswer,
@@ -2841,7 +2350,6 @@ final class AppModel {
         decision: PermissionDecision,
         in session: SessionRecord
     ) async {
-        // A session tool's own approval, or a request its subagent waits on, is answered there.
         if await answerSessionToolRequest(permissionRequestID, action: action, answer: answer, decision: decision,
                                           in: session.id) { return }
         if await continuations.answerRestartQuestion(permissionRequestID, answer: answer, in: session) { return }
@@ -2893,7 +2401,6 @@ final class AppModel {
         response: CodexServerRequestResponse,
         in session: SessionRecord
     ) async {
-        // A Codex subagent's request is answered in its own thread.
         if await answerSessionToolCodexRequest(serverRequestID, response: response, in: session.id) { return }
         if await continuations.answerRestartQuestion(serverRequestID, codexResponse: response, in: session) { return }
         guard session.harness == .codex,
@@ -2913,8 +2420,6 @@ final class AppModel {
         do {
             try await provider.respond(to: serverRequestID, response: response, in: handle)
             guard store.sessions.contains(where: { $0.id == session.id }) else { return }
-            // The card shows the answer before the provider's state does. A second answer to a card
-            // already answered reached nothing, so the card keeps the first.
             if var state = codexPresentationBySessionID[session.id],
                let request = state.serverRequestsByID[serverRequestID],
                request.resolution == .pending,
@@ -2963,17 +2468,24 @@ final class AppModel {
         await cleanUpWorktree(afterArchiving: archived)
     }
 
-    /// The task as it was archived, or nil when it was not.
     @discardableResult
-    private func archiveTask(_ session: SessionRecord) async -> SessionRecord? {
+    private func archiveTask(
+        _ session: SessionRecord, ifStillEligible: ((SessionRecord) -> Bool)? = nil
+    ) async -> SessionRecord? {
         guard let session = store.sessions.first(where: { $0.id == session.id }) else { return nil }
         bootstrapError = nil
         var archivedInProvider = false
+        var heldForArchive = false
+        defer { if heldForArchive { endConversationChange(of: session.id) } }
         do {
-            // A task whose provider keeps its own sessions is archived there before its local record
-            // is removed, attached or not, so the provider's own apps list it archived too.
-            if let (provider, providerSessionID) = try await providerSessionLifecycle(for: session) {
-                guard store.sessions.contains(where: { $0.id == session.id }) else { return nil }
+            let lifecycle = try await providerSessionLifecycle(for: session)
+            guard let current = store.sessions.first(where: { $0.id == session.id }) else { return nil }
+            if let ifStillEligible {
+                guard current.providerSessionID == session.providerSessionID, current.connection == session.connection,
+                      ifStillEligible(current), beginConversationChange(of: current.id) else { return nil }
+                heldForArchive = true
+            }
+            if let (provider, providerSessionID) = lifecycle {
                 try await provider.archiveProviderSession(providerSessionID: providerSessionID)
                 archivedInProvider = true
                 guard store.sessions.contains(where: { $0.id == session.id }) else { return nil }
@@ -2988,10 +2500,6 @@ final class AppModel {
         return store.sessions.contains(where: { $0.id == session.id }) ? nil : session
     }
 
-    /// Archiving the last task in one of Yardlet's worktrees removes the worktree when nothing in
-    /// it would be lost, and otherwise keeps it and says why. While another task still works in
-    /// it, it is left for that task's own archive. Its branch always stays. Returns what the
-    /// notice says about this task's worktree, if anything.
     @discardableResult
     private func cleanUpWorktree(afterArchiving session: SessionRecord) async -> String? {
         let layout = worktrees.layout
@@ -3019,9 +2527,6 @@ final class AppModel {
         return message
     }
 
-    /// An unarchived task whose worktree was removed gets it back from its branch, in the same
-    /// place, so its provider session finds the folder it ran in: its Yardlet worktree on its own, and
-    /// any worktree it recorded (`worktreeName`) when the person asks (`recreateTaskWorktree`).
     private func restoreWorktree(for session: SessionRecord, worktreeName: String? = nil) async {
         guard !isVisualFixture else { return }
         let message: String? = switch await worktrees.restore(
@@ -3053,62 +2558,173 @@ final class AppModel {
         worktreeNotice = nil
     }
 
-    // MARK: - A task whose folder is gone
-
-    /// Whether this window's harnesses need each task's folder: they start in it.
     private var checksTaskFolders: Bool { !isVisualFixture && registry.startsHarnessesInTaskFolders }
 
-    /// The task's folder, when it is gone, which the composer then says; a folder that is back is
-    /// forgotten. What was learned of its worktree stays until it is looked at again.
     @discardableResult
     func taskFolderMissing(_ session: SessionRecord) -> TaskFolderMissing? {
         guard checksTaskFolders, var missing = TaskFolderMissing(workspaceURL: session.workspaceURL) else {
-            if missingTaskFolders[session.id] != nil { missingTaskFolders.removeValue(forKey: session.id) }
+            if let previous = missingTaskFolders[session.id] {
+                missingTaskFolders.removeValue(forKey: session.id)
+                if let draft = composerDrafts.tasks.existingDraft(for: session.id),
+                   draft.notice == previous.localizedDescription {
+                    draft.notice = nil
+                }
+            }
             return nil
         }
-        missing.worktreeBranch = missingTaskFolders[session.id]?.worktreeBranch
+        if let previous = missingTaskFolders[session.id], previous.path == missing.path {
+            missing = previous
+        }
         if missingTaskFolders[session.id] != missing { missingTaskFolders[session.id] = missing }
         return missing
     }
 
-    /// Looks at a task's folder and, when it is gone, at whether its worktree can be made again from
-    /// its branch in the same place.
     func refreshTaskFolder(_ id: UUID) async {
         guard let session = store.sessions.first(where: { $0.id == id }), taskFolderMissing(session) != nil
         else { return }
-        let branch = await worktrees.restorableBranch(
+        let recovery = await worktrees.folderRecovery(
             workspaceURL: session.workspaceURL, repositoryURL: session.originWorkspaceURL, branch: session.branch,
             worktreeName: session.worktreeName
         )
-        guard let session = store.sessions.first(where: { $0.id == id }), var missing = taskFolderMissing(session)
-        else { return }
-        missing.worktreeBranch = branch
+        guard matchingSession(session) != nil, var missing = taskFolderMissing(session) else { return }
+        missing.worktreeBranch = if case let .worktree(branch) = recovery { branch } else { nil }
+        missing.canRecreateEmptyFolder = recovery == .emptyFolder && MissingTaskDirectory.canCreate(session.workspaceURL)
+        missing.availableOrigin = session.originWorkspaceURL.flatMap { origin in
+            var isDirectory: ObjCBool = false
+            return FileManager.default.fileExists(atPath: origin.nativePath, isDirectory: &isDirectory)
+                && isDirectory.boolValue ? origin : nil
+        }
         if missingTaskFolders[id] != missing { missingTaskFolders[id] = missing }
     }
 
-    /// Makes the task's worktree again in its folder from its branch, as the Codex app restores a
-    /// worktree it cleaned up. The window's worktree notice says how that went; the provider session
-    /// and storage scope are untouched.
     func recreateTaskWorktree(_ id: UUID) async {
-        guard !recreatingTaskWorktrees.contains(id), let session = store.sessions.first(where: { $0.id == id })
-        else { return }
-        recreatingTaskWorktrees.insert(id)
-        await restoreWorktree(for: session, worktreeName: session.worktreeName)
-        recreatingTaskWorktrees.remove(id)
-        taskMayHaveSettled(id)
+        await recreateTaskFolder(id, fromBranch: true)
+    }
+
+    func recreateMissingFolder(_ id: UUID) async {
+        await recreateTaskFolder(id, fromBranch: false)
+    }
+
+    private func recreateTaskFolder(_ id: UUID, fromBranch: Bool) async {
+        guard let session = store.sessions.first(where: { $0.id == id }), !isHeld(session, by: [.change]),
+              taskFolderMissing(session) != nil else { return }
+        recoveringTaskFolders.insert(id)
+        defer { recoveringTaskFolders.remove(id); taskMayHaveSettled(id) }
+
+        func canProceed() async -> Bool {
+            await refreshTaskFolder(id)
+            guard let current = matchingSession(session), let missing = missingTaskFolders[id],
+                  fromBranch ? missing.worktreeBranch != nil : missing.canRecreateEmptyFolder else { return false }
+            let handle = attachedRuntime(for: id)?.handle
+            let terminalsIdle = await hasNoCodexBackgroundTerminals(current)
+            guard let latest = matchingSession(current), attachedRuntime(for: id)?.handle == handle,
+                  taskFolderMissing(latest) != nil else { return false }
+            let blockers = TaskBlocker.keepingRuntime.filter { $0 != .change && $0 != .queuedMessages }
+            guard terminalsIdle, !isHeld(latest, by: blockers) else {
+                addWorktreeNotice(L10n.string("Finish active work before recreating the task folder."))
+                return false
+            }
+            return true
+        }
+
+        guard await canProceed() else { return }
+        if isAttached(id) {
+            await detachRuntime(of: id, reason: .workspaceRecovery)?.value
+            guard await canProceed() else { return }
+        }
+        if fromBranch {
+            await restoreWorktree(for: session, worktreeName: session.worktreeName)
+        } else {
+            do { try MissingTaskDirectory.create(session.workspaceURL) }
+            catch { addWorktreeNotice(error.localizedDescription) }
+        }
         await refreshTaskFolder(id)
     }
 
-    /// Why a message for the task waits instead of going to it: another app's process holds its Claude
-    /// conversation, or the task's folder is gone. Every way a message reaches a task asks this first —
-    /// the composer, Codex's composer, another task's message, the phone — and starting the task's
-    /// harness refuses the same (`attach`).
+    @discardableResult
+    func continueInAnotherFolder(_ id: UUID, to folder: URL) async -> SessionRecord? {
+        guard let source = store.sessions.first(where: { $0.id == id }), !store.isTemporary(id),
+              !isHeld(source, by: [.change, .accountSwitch, .conversationChange]),
+              taskFolderMissing(source) != nil, recoveringTaskFolders.insert(id).inserted else { return nil }
+        defer { recoveringTaskFolders.remove(id); taskMayHaveSettled(id) }
+        let selection = store.selectedSessionID
+        func destinationExists() -> Bool {
+            var directory: ObjCBool = false
+            return folder.isFileURL && FileManager.default.fileExists(atPath: folder.nativePath, isDirectory: &directory)
+                && directory.boolValue
+        }
+        do {
+            guard destinationExists() else { throw CocoaError(.fileReadNoSuchFile) }
+            if source.harness == .codex, let moved = try await continueCodexInFolder(source, to: folder) {
+                return moved
+            }
+            guard matchingSession(source) != nil, taskFolderMissing(source) != nil else { return nil }
+            if transcriptBySessionID[id]?.isEmpty != false, codexPresentationBySessionID[id]?.thread == nil {
+                switch source.harness {
+                case .claudeCode: await refreshNativeClaudeConversation(for: source)
+                case .antigravityCLI: await refreshNativeAntigravityConversation(for: source)
+                case .codex: await readDetachedCodexThread(for: source)
+                default: await replayACPConversation(for: source)
+                }
+            }
+            guard let current = matchingSession(source), taskFolderMissing(current) != nil else { return nil }
+            guard destinationExists() else { throw CocoaError(.fileReadNoSuchFile) }
+            flushTranscriptDeltas(for: id)
+            var entries = transcriptBuilders[id]?.entries ?? []
+            if let state = codexPresentationBySessionID[id], state.thread?.turns.isEmpty == false {
+                entries = CodexTranscriptSnapshotProjection.entries(from: state)
+            }
+            let context = SideChatContext(source: current, entries: entries)
+            let project = current.isMovedToChats ? nil : await projectForNewTask(workspaceURL: folder, projectID: nil)
+            let origin = await store.resolvedWorkspaceOrigin(for: folder)
+            let staysInChats = if current.isMovedToChats { true } else { await startsInChats(in: folder) }
+            let child = try await store.createSession(
+                harness: current.harness, workspaceURL: folder, runtimeExecutableURL: runtime(of: current),
+                title: L10n.format("Continuation of %@", current.title), titleOrigin: .automatic,
+                environmentScope: current.environmentScope, selectsSession: false,
+                inheritedContext: context.messages.isEmpty ? nil : context,
+                providerOptions: Self.inheritedOptions(current.providerOptions, harness: current.harness, chosen: [:]),
+                connection: current.connection, projectID: project?.id,
+                additionalRoots: TaskProjectMove.additionalRoots(for: folder, origin: origin.originWorkspaceURL, in: project),
+                isMovedToChats: staysInChats, parentTaskID: id)
+            guard matchingSession(current) != nil else {
+                try await discardSession(id: child.id)
+                return nil
+            }
+            if !context.messages.isEmpty {
+                transcriptBuilders[child.id] = TranscriptBuilder(entries: context.readingEntries)
+                publishTranscript(for: child.id)
+            }
+            if let draft = composerDrafts.tasks.existingDraft(for: id) {
+                let next = composerDrafts.tasks.draft(for: child.id)
+                next.text = draft.text
+                next.attachments = draft.attachments
+            }
+            if store.selectedSessionID == selection { store.selectedSessionID = child.id }
+            return child
+        } catch {
+            if store.sessions.contains(where: { $0.id == id }) {
+                composerDrafts.tasks.draft(for: id).notice = error.localizedDescription
+            }
+            return nil
+        }
+    }
+
+    func archiveTaskWithMissingFolder(_ id: UUID) async {
+        guard let task = store.listedSessions.first(where: { $0.id == id }), !Self.isWorking(task),
+              taskFolderMissing(task) != nil, recoveringTaskFolders.insert(id).inserted else { return }
+        defer { recoveringTaskFolders.remove(id); taskMayHaveSettled(id) }
+        await archiveTask(task, ifStillEligible: { current in
+            current.workspaceURL == task.workspaceURL && !Self.isWorking(current)
+                && self.taskFolderMissing(current) != nil
+        })
+    }
+
     func sendRefusal(for session: SessionRecord) -> TaskSendRefusal? {
         if isHeldElsewhere(session) { return .heldElsewhere }
         return taskFolderMissing(session).map(TaskSendRefusal.folderMissing)
     }
 
-    /// Keeps a message the task did not take in its composer, with the reason as the composer's notice.
     private func keepUnsent(_ unsent: CodexComposerDraft, for sessionID: UUID, reason: String) {
         let draft = composerDrafts.tasks.draft(for: sessionID)
         if draft.text.isEmpty, draft.attachments.isEmpty, draft.editState == nil {
@@ -3128,13 +2744,6 @@ final class AppModel {
         }
     }
 
-    /// Brings an archived task back to the sidebar with its provider session ID, account binding,
-    /// storage scope, and project unchanged. A session Yardlet archived in the provider (a Codex
-    /// thread) is unarchived there first, through the same provider side as archiving
-    /// (`providerSessionLifecycle`); one Yardlet never archived there is left alone. A Yardlet
-    /// worktree that archiving removed is checked out again from its branch, or the notice says
-    /// why it could not be; the task comes back either way. Nothing is resumed and no turn
-    /// starts: the task attaches the next time it is opened.
     func unarchive(_ archived: ArchivedSessionRecord) async {
         let session = archived.session
         guard !store.sessions.contains(where: { $0.id == session.id }),
@@ -3147,16 +2756,11 @@ final class AppModel {
                let (provider, providerSessionID) = try await providerSessionLifecycle(for: session) {
                 try await provider.unarchiveProviderSession(providerSessionID: providerSessionID)
             }
-            // The folder comes back first, while the row still shows it is being restored, so the
-            // task is never listed without the worktree it runs in.
             await restoreWorktree(for: session)
             guard let restored = try await store.unarchiveSession(id: session.id) else { return }
-            // The person's choice: following the other app's list does not archive it again while
-            // that app still has it archived.
             if [.claudeCode, .codex].contains(restored.harness), restored.providerSessionID != nil {
                 keepListedWhileSourceArchives(restored.id)
             }
-            // A task from a project that was later hidden would otherwise come back out of sight.
             if let project = projects.project(for: restored), project.isHidden {
                 projects.reveal(project.id)
             }
@@ -3165,8 +2769,6 @@ final class AppModel {
         }
     }
 
-    /// What archiving one task in a batch came to: archived, or not and why, and what the worktree
-    /// notice says about its worktree. `archive_task` reports it task by task.
     struct TaskArchiveOutcome: Equatable {
         let sessionID: UUID
         var failure: String?
@@ -3193,10 +2795,7 @@ final class AppModel {
             }
             if firstFailure == nil { firstFailure = bootstrapError }
         }
-        // A later successful removal must not hide an earlier failure in the same project.
         if let firstFailure { bootstrapError = firstFailure }
-        // Every task leaves the list before any worktree is looked at, so a large batch is not
-        // held up by Git, and a worktree several of them shared is judged once they all left.
         for session in archived {
             let notice = await cleanUpWorktree(afterArchiving: session)
             if let index = outcomes.firstIndex(where: { $0.sessionID == session.id }) {
@@ -3206,29 +2805,96 @@ final class AppModel {
         return outcomes
     }
 
-    /// Whether something holds the task back from being archived now (`archiveRefusal(for:)`); a task
-    /// no longer listed is held too.
     func isArchiveHeld(_ taskID: UUID) -> Bool {
         guard let session = store.sessions.first(where: { $0.id == taskID }) else { return true }
         return archiveRefusal(for: session) != nil
     }
 
-    /// Archives the tasks "Archive N tasks with merged pull requests…" asked about, checking each again
-    /// as `archive_task` does (`archiveRefusal(for:)`, then a Codex thread's background terminals): one
-    /// may have started a turn or gained a draft while the confirmation was open, and it stays.
     func archiveUnlessHeld(_ sessions: [SessionRecord]) async {
         var free: [SessionRecord] = []
         for session in sessions {
             guard let listed = store.sessions.first(where: { $0.id == session.id }),
                   archiveRefusal(for: listed) == nil,
                   await codexBackgroundTerminals(of: listed)?.isEmpty != false,
-                  // Asking Codex took a moment: look again at the task as it is now.
                   let current = store.sessions.first(where: { $0.id == session.id }),
                   archiveRefusal(for: current) == nil else { continue }
             free.append(current)
         }
         guard !free.isEmpty else { return }
         await archive(free)
+    }
+
+    struct MissingFolderArchivePlan {
+        var tasks: [SessionRecord] = []
+        var skipped = 0
+    }
+
+    private nonisolated static func folderIsAbsent(_ url: URL) -> Bool {
+        guard url.isFileURL else { return false }
+        do {
+            _ = try FileManager.default.attributesOfItem(atPath: url.nativePath)
+            return false
+        } catch CocoaError.fileReadNoSuchFile {
+            return !MissingTaskDirectory.isOnUnmountedVolume(url)
+        } catch {
+            return false
+        }
+    }
+
+    private func canArchiveMissingFolderTask(_ task: SessionRecord) -> Bool {
+        guard scheduledTasks.schedules(continuing: task.id).isEmpty,
+              !scheduledTasks.schedules.contains(where: {
+                  $0.destination.mode == .newTask && $0.destination.parentTaskID == task.id
+              }),
+              !scheduledTasks.isRunningScheduledTurn(in: task.id),
+              !store.isTemporary(task.id),
+              taskWorkspaces.loadedState(for: task.id)?.sideChatSessionID == nil,
+              !isHeld(task, by: [.codexTurn, .runtimeStarting, .change, .startingAsChild, .sessionJobs,
+                                 .sessionJobRelaunch, .cutOffTurn, .limitContinue, .shellOutput, .processes]),
+              archiveRefusal(for: task) == nil else { return false }
+        return !isHeldElsewhere(task)
+    }
+
+    func missingFolderArchivePlan(in sessions: [SessionRecord]) async -> MissingFolderArchivePlan {
+        var plan = MissingFolderArchivePlan()
+        guard checksTaskFolders else { return plan }
+        let paths = Set(sessions.map(\.workspaceURL))
+        let missing = await Task.detached(priority: .userInitiated) {
+            paths.filter(Self.folderIsAbsent)
+        }.value
+        for task in sessions where missing.contains(task.workspaceURL) {
+            guard let current = store.sessions.first(where: { $0.id == task.id }),
+                  current.workspaceURL == task.workspaceURL, current.projectID == task.projectID,
+                  canArchiveMissingFolderTask(current),
+                  await hasNoCodexBackgroundTerminals(current) else {
+                plan.skipped += 1
+                continue
+            }
+            plan.tasks.append(current)
+        }
+        return plan
+    }
+
+    func archiveMissingFolderTasks(_ plan: MissingFolderArchivePlan) async {
+        var archived = 0
+        var firstFailure: String?
+        for task in plan.tasks {
+            guard let current = store.sessions.first(where: { $0.id == task.id }),
+                  current.workspaceURL == task.workspaceURL, current.projectID == task.projectID,
+                  Self.folderIsAbsent(current.workspaceURL), canArchiveMissingFolderTask(current),
+                  await hasNoCodexBackgroundTerminals(current) else { continue }
+            if await archiveTask(current, ifStillEligible: { listed in
+                listed.workspaceURL == task.workspaceURL && listed.projectID == task.projectID
+                    && Self.folderIsAbsent(listed.workspaceURL) && self.canArchiveMissingFolderTask(listed)
+            }) != nil {
+                archived += 1
+            } else if firstFailure == nil {
+                firstFailure = bootstrapError
+            }
+        }
+        if let firstFailure { bootstrapError = firstFailure }
+        worktreeNotice = L10n.format("Archived %lld tasks. Skipped %lld.", Int64(archived),
+                                     Int64(plan.skipped + plan.tasks.count - archived))
     }
 
     func togglePinned(_ session: SessionRecord) async {
@@ -3239,18 +2905,10 @@ final class AppModel {
         }
     }
 
-    /// "Detach to top level" on a task listed under the task it was started from: only Yardlet's
-    /// index changes (`SessionStore.detachFromParent`); the provider's history and the other app's
-    /// files stay as they are.
     func detachFromParent(_ session: SessionRecord) async {
         await nest(session.id, under: nil)
     }
 
-    /// Moves a task in the sidebar's families, under `parent` or to the top level (nil), from a row's
-    /// menu or a drop (`TaskNesting`). Only Yardlet's index changes (`SessionStore.nest`); the
-    /// provider's history, other apps' files and what the task runs with stay as they are. The tasks
-    /// under it that would sit deeper than the sidebar draws go flat under the task they are drawn
-    /// under, and a move under a task at the deepest level is refused (`TaskNesting.flattening`).
     func nest(_ taskID: UUID, under parent: UUID?) async {
         guard let flattening = TaskNesting.flattening(moving: taskID, under: parent, in: sidebarLists) else { return }
         do {
@@ -3260,22 +2918,13 @@ final class AppModel {
         }
     }
 
-    /// The moves a task's menus offer (`TaskProjectMove`): the projects in `visibleProjects`, the
-    /// sidebar's in its order, and Chats when the task is in a project.
     func projectMoveOptions(for session: SessionRecord, visibleProjects: [Project]) -> TaskProjectMove.Options {
         TaskProjectMove.options(for: session, visibleProjects: visibleProjects, projects: projects.projects)
     }
 
-    /// Moves a task to `project`, or out of its project to Chats (nil), as the Codex app's sidebar
-    /// does. Only the task's project and the roots that come along change; its folder, provider
-    /// session, storage scope, account, history, draft and pin stay as they are, and nothing is
-    /// written to the provider. A running task moves too, as in the Codex app: the move is where
-    /// the task is listed, its turn and attached session go on untouched, and the new roots reach
-    /// the harness the next time it starts or resumes the session.
     @discardableResult
     func moveTask(_ session: SessionRecord, to project: Project?) async -> SessionRecord? {
         guard let current = store.sessions.first(where: { $0.id == session.id }) else { return nil }
-        // The project as it is now, so the roots that come along are its current ones.
         let target = project.flatMap { projects.project(id: $0.id) }
         guard project == nil || target != nil else { return nil }
         let options = projectMoveOptions(for: current, visibleProjects: projects.projects)
@@ -3290,11 +2939,6 @@ final class AppModel {
         }
     }
 
-    /// What the New project sheet offers for a chat made a project of its own folder: a hidden
-    /// project of the folder's own name and folders, which it is shown again with, so the sheet shows
-    /// what Create brings back; else the chat's folder alone, named after the chat's title for a chat's
-    /// folder a harness app made (`ChatWorkspaces`), whose name says nothing
-    /// (`TaskProjectMove.projectName(for:)`), or after the folder, as Add project names one.
     func newProjectRequest(for session: SessionRecord) -> NewProjectRequest {
         if let existing = projects.project(containingRoot: session.workspaceURL) {
             return NewProjectRequest(session: session, name: existing.name, primaryRoot: existing.primaryRoot,
@@ -3306,17 +2950,6 @@ final class AppModel {
         return NewProjectRequest(session: session, name: name)
     }
 
-    /// Makes a project of a task's own folder and moves the task into it, for a chat whose folder no
-    /// listed project holds (`TaskProjectMove.Options.canMakeProject`), once the person confirms
-    /// the New project sheet (`newProjectRequest(for:)`): `name` (nil: the one the sheet offers) and
-    /// `additionalRoots`, the other folders as the sheet lists them (nil: as offered). A hidden project
-    /// of the folder, which Remove project leaves, is shown again instead, under that name and with
-    /// exactly those folders besides its primary one and the chat's. The move is `moveTask`'s:
-    /// the task's folder stays its cwd, nothing on disk is moved or renamed, and nothing is written
-    /// to the provider. The project is added, as the sidebar's Add project adds one for a folder,
-    /// only once the move is saved, so a move that fails leaves no project and returns nil. Other
-    /// tasks in the folder that were not moved to Chats come along, as a project lists the tasks in
-    /// its folders.
     @discardableResult
     func makeProject(from session: SessionRecord, name: String? = nil, additionalRoots: [URL]? = nil) async -> Project? {
         guard let current = store.sessions.first(where: { $0.id == session.id }),
@@ -3332,7 +2965,6 @@ final class AppModel {
             }
             for extra in additionalRoots { target.addRoot(extra) }
         }
-        // By its ID, as a move records it, so the task stays in the project whatever its folders become.
         let moved = TaskProjectMove.moved(current, to: target)
         do {
             _ = try await store.moveSession(id: current.id, toProject: moved.projectID,
@@ -3350,10 +2982,6 @@ final class AppModel {
         return projects.project(id: saved.id) ?? saved
     }
 
-    /// Delete a task with an explicit provider boundary. An attached task whose provider keeps its
-    /// own sessions (Codex) is deleted by the provider first; a detached task is only removed from
-    /// the local index so this action never wakes a runtime or invents a provider session handle.
-    /// Adapters without `HarnessSessionLifecycleProviding` keep the local-only lifecycle.
     func delete(_ session: SessionRecord) async {
         guard store.sessions.contains(where: { $0.id == session.id }) else { return }
         bootstrapError = nil
@@ -3371,8 +2999,6 @@ final class AppModel {
         await removeSessionState(for: session, removal: .discard)
     }
 
-    /// An archived task stays listed under archived tasks and can be restored; a deleted or
-    /// discarded one does not.
     private enum SessionRemoval {
         case archive(providerArchived: Bool)
         case discard
@@ -3384,7 +3010,6 @@ final class AppModel {
     }
 
     private func removeSessionState(for session: SessionRecord, removal: SessionRemoval) async {
-        // The task's side chat goes with it.
         if let side = taskWorkspaces.loadedState(for: session.id)?.sideChatSessionID, store.isTemporary(side),
            let child = store.sessions.first(where: { $0.id == side }) {
             await removeSessionState(for: child, removal: .discard)
@@ -3393,16 +3018,13 @@ final class AppModel {
         discardShellCommands(for: session.id)
         sessionTitleResolutionTasks.removeValue(forKey: session.id)?.cancel()
         sessionTitleRefreshes.removeValue(forKey: session.id)
-        // Before anything below waits: a timer that fired meanwhile would send to the task going away,
-        // or to it again once it is unarchived.
         continuations.removeSession(session.id)
         sessionJobReads.removeValue(forKey: session.id)?.cancel()
         sessionJobsBySessionID.removeValue(forKey: session.id)
         clearBackgroundNotificationDeduplication(for: session.id)
         agentTools?.releaseAgentTools(for: session.id)
+        connectorScopeBySessionID.removeValue(forKey: session.id)
         await closing?.value
-        // The split view lets go of the task first, so the window moves to the split's remaining
-        // pane instead of to whichever task the index would select next.
         splits.removeSession(session.id)
         do {
             switch removal {
@@ -3445,8 +3067,6 @@ final class AppModel {
             codexSettledTurns.removeValue(forKey: session.id)
             codexItemSaveTasks.removeValue(forKey: session.id)?.cancel()
             codexPresentations.removeValue(forKey: session.id)
-            // Set from other sources too (a browser wait, a restart question), so emptying the
-            // conversation above does not always clear them.
             if taskAttentionDetails[session.id] != nil { taskAttentionDetails.removeValue(forKey: session.id) }
             _ = codexRailStates.removeValue(forKey: session.id)
             missingTaskFolders.removeValue(forKey: session.id)
@@ -3456,14 +3076,11 @@ final class AppModel {
             codexPendingRequestRepository.remove(for: session.id)
             codexTimelineItemRepository.remove(for: session.id)
             codexHistorySelectionRepository.remove(for: session.id)
-            // An archived task keeps what became of its suggestions; a deleted one takes them along.
             if case .discard = removal {
                 taskSuggestions.remove(for: session.id)
                 accountAssignments.remove(for: session.id)
             }
-            // A deleted task's files read and edited go with it; an archived task's are kept.
             if case .discard = removal, let fileTaskIndex { await fileTaskIndex.remove(session.id) }
-            // Its subagents stop; a deleted task takes their kept conversations and its depth along.
             await stopSessionToolWork(for: session.id)
             if case .discard = removal { sessionTools.forget(session.id) }
             transcriptSnapshots.remove(for: session.id)
@@ -3486,16 +3103,12 @@ final class AppModel {
         bootstrapError = nil
         sessionTitleResolutionTasks.removeValue(forKey: session.id)?.cancel()
         do {
-            // Keep an already-attached provider session's title (a Codex thread's name) in sync
-            // without waking a runtime just for a local rename.
             if let (provider, handle) = attachedSessionLifecycle(for: session.id) {
                 try await provider.renameProviderSession(handle, to: trimmed)
                 guard store.sessions.contains(where: { $0.id == session.id }) else { return }
             }
             guard store.sessions.contains(where: { $0.id == session.id }) else { return }
             try await store.renameSession(id: session.id, title: trimmed, titleOrigin: .manual)
-            // A running Claude Code session takes the person's name as well, without a turn. Refusing it
-            // leaves this rename as it is; the session is named by it at its next start.
             if !isVisualFixture, let renaming = adaptersBySessionID[session.id] as? any HarnessRunningSessionRenaming,
                let handle = handlesBySessionID[session.id] {
                 try? await renaming.renameRunningSession(handle, to: trimmed)
@@ -3506,10 +3119,6 @@ final class AppModel {
         }
     }
 
-    /// "Rename from Recent Conversation" (`RecentConversationTitle`): the task's harness names it from
-    /// what its conversation is about now, and the name is applied as the person's own rename. The
-    /// conversation is read the way opening the task reads it, and no turn starts in the task. A
-    /// failure leaves the name as it was and says why.
     func renameFromRecentConversation(_ session: SessionRecord) async {
         guard !isVisualFixture, RecentConversationTitle.isOffered(for: session.harness),
               let before = store.sessions.first(where: { $0.id == session.id }),
@@ -3523,7 +3132,6 @@ final class AppModel {
         }
         do {
             let title = try await recentConversationTitle(for: before, excerpt: excerpt)
-            // A name the person gave the task meanwhile stays.
             guard let current = store.sessions.first(where: { $0.id == session.id }),
                   current.title == before.title || current.titleOrigin != .manual else { return }
             await rename(current, to: title)
@@ -3534,14 +3142,6 @@ final class AppModel {
         }
     }
 
-    /// The provider side of a task's archive and unarchive, when its adapter keeps its own sessions
-    /// (Codex threads), with the session's provider ID. An attached task's goes through the runtime
-    /// it is attached to. Any other's goes through the adapter of its harness, runtime, account and
-    /// storage scope, the one a detached task's saved conversation is read with, after the checks
-    /// restoring a task makes; it starts that provider's server if none runs, but resumes nothing and
-    /// starts no turn. Nil when there is no provider side: a harness whose adapter keeps no sessions
-    /// of its own, no provider session yet, an account whose folder is gone (and its sessions with
-    /// it), or the visual fixture.
     private func providerSessionLifecycle(
         for session: SessionRecord
     ) async throws -> (any HarnessSessionLifecycleProviding, String)? {
@@ -3559,9 +3159,6 @@ final class AppModel {
         return (provider, providerSessionID)
     }
 
-    /// The provider side of an attached task's delete and rename, when its adapter keeps its own
-    /// sessions. A detached task has none, so these actions never wake a runtime, and the visual
-    /// fixture stays provider-free.
     private func attachedSessionLifecycle(
         for sessionID: UUID
     ) -> (any HarnessSessionLifecycleProviding, HarnessSessionHandle)? {
@@ -3575,38 +3172,47 @@ final class AppModel {
         handlesBySessionID[sessionID] != nil
     }
 
-    /// Whether one of `sessions` is a Codex task attached now, which an archive confirmation names
-    /// ("Archive attached Codex tasks confirmation"), so the windows need not compare harnesses.
     func containsAttachedCodexTask(_ sessions: [SessionRecord]) -> Bool {
         sessions.contains { $0.harness == .codex && isAttached($0.id) }
     }
 
-    /// A harness's CLI changed under Yardlet (updated, back to an earlier version, or another chosen in
-    /// Settings): tasks that attach from now on start it, and so does each idle attached task at its
-    /// next message, as after a sign-in (`continueTasks(afterSignInOf:)`). A process keeps running the version it
-    /// started from, and an update may remove that version's files: a Codex App Server looks for its
-    /// helpers in its own version folder, which `brew upgrade --cask` deletes. A task in a turn, or
-    /// with work its runtime holds, keeps the process it has until that runtime ends.
     func harnessRuntimeChanged(_ harness: HarnessKind) async {
-        await registry.invalidate(harness: harness)
+        var replaced: [(UUID, ObjectIdentifier)] = []
         for session in store.sessions where session.harness == harness && handlesBySessionID[session.id] != nil {
-            await endRuntimeToSaveMemory(session.id, evenOnScreen: true, reason: .cliChanged)
+            guard let adapter = adaptersBySessionID[session.id] else { continue }
+            replaced.append((session.id, ObjectIdentifier(adapter as AnyObject)))
         }
+        for (id, adapter) in replaced { memorySaverState.runtimesOfReplacedCLIs[id] = adapter }
+        await registry.invalidate(harness: harness)
+        if branchMethodsByRuntime.keys.contains(where: { $0.harness == harness }) {
+            branchMethodsByRuntime = branchMethodsByRuntime.filter { $0.key.harness != harness }
+        }
+        for (id, adapter) in replaced { await endReplacedRuntime(id, of: adapter) }
     }
 
-    /// The person chose another runtime for a harness in Settings (Harnesses or CLI Updates), here
-    /// or from a remote window: its tasks move to it as after an update (`harnessRuntimeChanged`).
-    /// The app follows choices; tests and fixtures that pick a runtime for their tasks do not.
+    private func endReplacedRuntime(_ id: UUID, of replaced: ObjectIdentifier) async {
+        guard memorySaverState.runtimesOfReplacedCLIs[id] == replaced, let adapter = adaptersBySessionID[id],
+              ObjectIdentifier(adapter as AnyObject) == replaced,
+              let session = store.sessions.first(where: { $0.id == id }) else {
+            if memorySaverState.runtimesOfReplacedCLIs[id] == replaced {
+                memorySaverState.runtimesOfReplacedCLIs.removeValue(forKey: id)
+            }
+            return
+        }
+        if HarnessCatalog.descriptor(for: session.harness)?.transport == .acp,
+           (adapter as? any HarnessReleasedSessionReopening)?.reopensReleasedSessions != true {
+            memorySaverState.runtimesOfReplacedCLIs.removeValue(forKey: id)
+            return
+        }
+        await endRuntimeToSaveMemory(id, evenOnScreen: true, reason: .cliChanged)
+    }
+
     func followRuntimeChoices() {
         runtimeSelections.runtimeChosen = { [weak self] harness in
             Task { await self?.harnessRuntimeChanged(harness) }
         }
     }
 
-    /// Sessions with provider work, or a running bash-mode command, that would be interrupted by
-    /// application termination: a turn, or a `run_agent` subagent the task hosts that works or waits
-    /// for room, after the task's own turn ended. Ready/attached sessions are intentionally excluded:
-    /// merely opening or resuming a task does not make it an active local turn.
     var activeLocalSessions: [SessionRecord] {
         let hostingSubagents = Set(sessionTools.runs.values.filter { !$0.state.isFinished }.map(\.hostTaskID))
         return store.sessions
@@ -3687,7 +3293,6 @@ final class AppModel {
         if let value = selection.storedValue {
             try await store.updateProviderOption(id: session.id, optionID: CodexModelSelection.storageKey, value: value)
         }
-        // The mode stays: the adapter sends it with this model and effort on the next turn.
         codexCapabilitiesBySessionID[session.id, default: .empty].modelCatalog = catalog
         modelCatalogs.recordCodex(catalog, for: session)
         if modelRestoreErrors.removeValue(forKey: session.id) != nil {
@@ -3717,9 +3322,6 @@ final class AppModel {
         codexCapabilitiesBySessionID[session.id] = state
     }
 
-    /// The provider takes the mode first, then the task keeps it (`CodexCollaborationPreset.storageKey`)
-    /// for a restart, a resume and a fork. If the task cannot be saved, the provider goes back to
-    /// the mode the task still records, so the composer and the next turn keep agreeing.
     private func selectAndKeepCodexMode(_ preset: CodexCollaborationPreset?, provider: any CodexCapabilityProviding,
                                         handle: HarnessSessionHandle, for session: SessionRecord) async throws {
         let state = codexCapabilitiesBySessionID[session.id] ?? .empty
@@ -3738,9 +3340,6 @@ final class AppModel {
         }
     }
 
-    /// Puts the provider back in the mode the task records. A runtime that renamed its presets since
-    /// they were listed (YHP resolves a mode by its listed ID) is asked for its list again and given
-    /// its own preset with the same mode, and the composer follows that list.
     private func restoreCodexProviderMode(_ previous: CodexCollaborationPreset?, provider: any CodexCapabilityProviding,
                                           handle: HarnessSessionHandle, for session: SessionRecord) async {
         do { return try await provider.selectCollaborationMode(previous, for: handle) } catch {}
@@ -3752,21 +3351,16 @@ final class AppModel {
         codexCapabilitiesBySessionID[session.id]?.selectedModeID = current.id
     }
 
-    /// The task's saved mode as the runtime's own listed preset, for a state that has none chosen
-    /// or whose choice the runtime no longer lists (a preset renamed between App Server versions).
     private func restoreCodexMode(in state: inout CodexCapabilityState, from session: SessionRecord) {
         guard !state.modes.contains(where: { $0.id == state.selectedModeID }),
               let saved = CodexCollaborationPreset.restored(from: session.providerOptions) else { return }
         state.selectedModeID = saved.matching(state.modes)?.id
     }
 
-    /// "Yes, implement this plan": as the Codex app does, leave Plan mode for the provider's
-    /// Default mode, then send the implement request through the ordinary submission path.
     func implementCodexPlan(_ plan: String, in session: SessionRecord) async {
         guard session.harness == .codex,
               store.sessions.contains(where: { $0.id == session.id }),
               implementingCodexPlans.insert(session.id).inserted else { return }
-        // A second click before the turn starts must not queue the request twice.
         defer { implementingCodexPlans.remove(session.id) }
         do {
             let (_, provider, handle) = try await codexProvider(for: session)
@@ -3775,7 +3369,6 @@ final class AppModel {
                 modes = try await provider.collaborationModes()
             }
             guard store.sessions.contains(where: { $0.id == session.id }) else { return }
-            // A runtime that lists no Default preset is left to its own default mode.
             let preset = modes.first { $0.mode == "default" }
             try await selectAndKeepCodexMode(preset, provider: provider, handle: handle, for: session)
             guard store.sessions.contains(where: { $0.id == session.id }) else { return }
@@ -3795,8 +3388,6 @@ final class AppModel {
         )
     }
 
-    /// The choice is kept with the task (`CodexRunLocation.storageKey`) before the runtime hears
-    /// it, so the composer, a restart's resume, and a child task on Codex all read the same one.
     func selectCodexRunLocation(
         _ location: CodexRunLocation,
         for session: SessionRecord
@@ -3819,9 +3410,6 @@ final class AppModel {
         }
     }
 
-    /// `HarnessSessionBranchMethod.savedConversation`. The boundary is read in Claude's own
-    /// conversation format, the one saved conversation Yardlet reads.
-    /// `selectsSession` makes it a fork in the sidebar, which is selected unless `inBackground`; otherwise it is a side chat.
     private func forkSavedConversation(_ source: SessionRecord, selectsSession: Bool,
                                        inBackground: Bool = false) async -> SessionRecord? {
         guard let source = matchingSession(source), source.harness == .claudeCode,
@@ -3829,7 +3417,6 @@ final class AppModel {
         defer { forkingSessions.remove(source.id); taskMayHaveSettled(source.id) }
         let selectedAtStart = store.selectedSessionID
         do {
-            // A running task forks too, as in the Claude app: the point is where its last step ended.
             guard let providerID = source.providerSessionID else { throw ClaudeSubagentTranscriptReader.noReply() }
             let reader = claudeSessionReader(for: source)
             let pending = source.inheritedContext?.nativeForkSource
@@ -3853,7 +3440,6 @@ final class AppModel {
                 connection: current.connection,
                 projectID: current.projectID, additionalRoots: current.additionalRoots,
                 isMovedToChats: current.isMovedToChats,
-                // A fork nests under its task in the sidebar; a side chat lives in its side panel.
                 parentTaskID: selectsSession ? current.id : nil, isTemporary: !selectsSession
             )
             guard matchingSession(current) != nil else {
@@ -3872,7 +3458,73 @@ final class AppModel {
         }
     }
 
-    /// Claude's `/clear`. As in the CLI it waits for the current turn, then opens a new chat.
+    private func forkAgentSession(_ source: SessionRecord, selectsSession: Bool,
+                                  inBackground: Bool = false) async -> SessionRecord? {
+        guard let source = matchingSession(source), !isHeld(source, by: TaskBlocker.holdingOffRuntimeUse),
+              forkingSessions.insert(source.id).inserted else { return nil }
+        defer { forkingSessions.remove(source.id); taskMayHaveSettled(source.id) }
+        func fail(_ message: String) {
+            guard matchingSession(source) != nil else { return }
+            if selectsSession { errorBySessionID[source.id] = message } else { sideChatErrors[source.id] = message }
+        }
+        guard let providerID = source.providerSessionID else {
+            fail(L10n.string("The saved conversation cannot be forked."))
+            return nil
+        }
+        let selectedAtStart = store.selectedSessionID
+        let child: SessionRecord
+        do {
+            child = try await store.createSession(
+                harness: source.harness, workspaceURL: source.workspaceURL,
+                runtimeExecutableURL: source.runtimeExecutableURL,
+                title: selectsSession ? L10n.format("Fork of %@", source.title) : L10n.string("Side chat"),
+                titleOrigin: .automatic,
+                environmentScope: source.environmentScope, selectsSession: false,
+                providerOptions: Self.inheritedOptions(source.providerOptions, harness: source.harness, chosen: [:]),
+                connection: source.connection,
+                projectID: source.projectID, additionalRoots: source.additionalRoots,
+                isMovedToChats: source.isMovedToChats,
+                parentTaskID: selectsSession ? source.id : nil, isTemporary: !selectsSession
+            )
+        } catch {
+            fail(error.localizedDescription)
+            return nil
+        }
+        do {
+            guard matchingSession(source) != nil else { throw CancellationError() }
+            let adapter = await registryAdapter(for: child)
+            guard let forking = adapter as? any HarnessSessionForkOnStartConfiguring else {
+                throw HarnessAdapterError.capabilityUnavailable("Native session fork is unavailable")
+            }
+            try await forking.setForkedProviderSessionID(providerID, for: child.id)
+            do {
+                try await attach(child, resumesExistingSession: false)
+            } catch {
+                try? await forking.setForkedProviderSessionID(nil, for: child.id)
+                throw error
+            }
+            guard (adaptersBySessionID[child.id] as AnyObject?) === (adapter as AnyObject) else {
+                throw HarnessAdapterError.capabilityUnavailable("Native session fork is unavailable")
+            }
+            guard matchingSession(source) != nil, let started = store.sessions.first(where: { $0.id == child.id }) else {
+                throw CancellationError()
+            }
+            flushTranscriptDeltas(for: source.id)
+            flushTranscriptDeltas(for: child.id)
+            let inherited = transcriptBuilders[source.id]?.entries ?? transcriptBySessionID[source.id] ?? []
+            transcriptBuilders[child.id] = TranscriptBuilder(entries: inherited + (transcriptBuilders[child.id]?.entries ?? []))
+            publishTranscript(for: child.id)
+            if selectsSession, !inBackground, store.selectedSessionID == selectedAtStart { store.selectedSessionID = child.id }
+            return started
+        } catch {
+            if let record = store.sessions.first(where: { $0.id == child.id }) {
+                await removeSessionState(for: record, removal: .discard)
+            }
+            if !(error is CancellationError) { fail(error.localizedDescription) }
+            return nil
+        }
+    }
+
     @discardableResult
     func restartClaudeConversation(_ source: SessionRecord, placement: BranchPlacement = .sidebar) async -> SessionRecord? {
         guard let source = matchingSession(source), !isHeld(source, by: TaskBlocker.holdingOffRuntimeUse),
@@ -3885,9 +3537,6 @@ final class AppModel {
         return await branch(source, at: .start, placement: placement)
     }
 
-    /// A blank task in the source's project, account, storage scope and runtime; the source keeps
-    /// its history and draft. It does not wait for the current turn, as in the Codex app: the
-    /// source keeps running on its own. Claude's `/clear` waits before it gets here.
     private func startNewChat(from source: SessionRecord, selects: Bool) async -> SessionRecord? {
         guard let source = matchingSession(source),
               !isHeld(source, by: TaskBlocker.holdingOffRuntimeUse), restartingSessions.insert(source.id).inserted else { return nil }
@@ -3913,7 +3562,6 @@ final class AppModel {
         }
     }
 
-    /// Compare the saved provider/account/storage identity after every asynchronous boundary.
     func matchingSession(_ source: SessionRecord, allowingInitialAttachment: Bool = false) -> SessionRecord? {
         store.sessions.first { $0.id == source.id && $0.harness == source.harness
             && ($0.providerSessionID == source.providerSessionID || (allowingInitialAttachment
@@ -3926,20 +3574,10 @@ final class AppModel {
     func claudeSessionReader(for session: SessionRecord) -> ClaudeSubagentTranscriptReader {
         var reader = ClaudeSubagentTranscriptReader(configDirectory: ClaudeSubagentTranscriptReader.configDirectory(
             connection: session.connection, workspaceURL: session.workspaceURL))
-        // The compactions Yardlet made while the task was idle, which its saved conversation cannot tell.
         reader.idleCompactions = Set(store.sessions.first { $0.id == session.id }?.idleCompactions ?? session.idleCompactions)
         return reader
     }
 
-    /// A detached Claude task's conversation read again from its saved transcript: the newest part
-    /// of the file (`ClaudeTranscriptTail.initialBytes`), not its whole history, so opening it and
-    /// following another app's writes stay quick however long it is. The newest part goes in place
-    /// of the turns shown from its first one on, so the earlier turns the person brought in stay
-    /// (`ClaudeSubagentTranscriptReader.refreshConversation`). A place the person was reading that
-    /// the newest part leaves out is kept: the read goes further back until it holds that place.
-    /// Whether `id`'s saved conversation is being read from the provider's own history: a detached
-    /// task's Claude Code file, Codex thread or Antigravity log. Until a first read arrives, a task
-    /// with nothing in Yardlet's reading cache shows its conversation loading rather than empty.
     func isReadingSavedConversation(_ id: UUID) -> Bool {
         (savedConversationReads[id] ?? 0) > 0
     }
@@ -3953,22 +3591,14 @@ final class AppModel {
         savedConversationReads[id] = remaining > 0 ? remaining : nil
     }
 
-    /// Whether Yardlet reads `harness`'s saved conversations from the harness's own history: Claude
-    /// Code's transcript, Codex's thread, Antigravity CLI's log, or the session another ACP agent
-    /// replays when it loads.
     static func readsSavedConversation(of harness: HarnessKind) -> Bool {
         [.claudeCode, .codex, .antigravityCLI].contains(harness) || ACPSessionHistory.reads(harness)
     }
 
-    /// Starts reading a detached task's saved conversation as the task is chosen, rather than once its
-    /// surface has been built and its composer asks (`refreshConversationStatus`, which then waits for
-    /// this read or finds it done), so the conversation arrives that much sooner. Reading resumes
-    /// nothing and starts no turn.
     func readSavedConversation(of id: UUID) {
         guard !isVisualFixture, let session = store.sessions.first(where: { $0.id == id }),
               Self.readsSavedConversation(of: session.harness),
               handlesBySessionID[id] == nil, session.providerSessionID != nil else { return }
-        // Loading from the frame the task opens in, not from when the read gets going.
         beginSavedConversationRead(id)
         Task { [weak self] in
             switch session.harness {
@@ -3981,21 +3611,13 @@ final class AppModel {
         }
     }
 
-    /// The pointer rests on a task in the sidebar: a detached task whose conversation Yardlet has
-    /// nothing of yet this launch starts reading it, so it is there when the task opens, as a page
-    /// behind a link is fetched on hover. A task already showing something reads again when opened.
     func prefetchSavedConversation(of id: UUID) {
         guard !isReadingSavedConversation(id), (transcriptBySessionID[id] ?? []).isEmpty,
               codexPresentationBySessionID[id]?.thread?.turns.isEmpty != false,
-              // Replaying an ACP conversation starts its agent; only opening the task does that.
               !(store.sessions.first { $0.id == id }.map { ACPSessionHistory.reads($0.harness) } ?? false) else { return }
         readSavedConversation(of: id)
     }
 
-    /// One read of a task's saved conversation at a time. Opening a task starts one as it is chosen,
-    /// and its composer, a resume or following asks again once the surface is built: a second asker
-    /// waits for the read in flight, which reads what it would have, and is done when it is; one that
-    /// knows the provider's record changed since (`afterChange`) reads again once it is over.
     private func readSavedConversationOnce(_ key: String, afterChange: Bool,
                                            _ read: @escaping @MainActor () async -> Void) async {
         if let inFlight = savedConversationReadTasks[key] {
@@ -4012,7 +3634,6 @@ final class AppModel {
         if savedConversationReadTasks[key] == task { savedConversationReadTasks.removeValue(forKey: key) }
     }
 
-    /// Reads a detached Claude task's conversation from Claude Code's own file, one read at a time.
     func refreshNativeClaudeConversation(for source: SessionRecord, afterChange: Bool = false) async {
         await readSavedConversationOnce("claude|\(source.id)", afterChange: afterChange) {
             await self.readNativeClaudeConversation(for: source)
@@ -4023,7 +3644,6 @@ final class AppModel {
         guard let session = matchingSession(source), session.harness == .claudeCode,
               handlesBySessionID[session.id] == nil, session.status != .running,
               session.status != .waitingForApproval, !isHeld(session, by: TaskBlocker.holdingOffConversationUse),
-              // A shell command Claude has not been sent yet is only in Yardlet's conversation.
               runningShellCommandBySessionID[session.id] == nil, pendingShellDeliveries[session.id] == nil,
               let providerID = session.providerSessionID else { return }
         let stored = claudeTranscriptTails[session.id]
@@ -4055,18 +3675,9 @@ final class AppModel {
             setClaudeTranscriptTail(ClaudeTranscriptTail(providerSessionID: providerID, window: read.window),
                                     for: session.id)
         } catch {
-            // Preserve cache and binding on failure. The provider still owns resume; never
-            // clear original history or manufacture a new identity merely to read a transcript.
         }
     }
 
-    /// Reads a detached Antigravity task's conversation from Antigravity CLI's own log
-    /// (`AntigravityConversationStore`), on open and while following it. The log has the requests,
-    /// answers, thinking and tool calls but not tool output, so Yardlet's own reading cache, which
-    /// has the output, stays while it holds as many requests: the log replaces it when the cache
-    /// is empty (an imported or archived task), when the log has more requests (the conversation
-    /// went on in `agy` or another client), and, once it has, on every later change. Nothing is
-    /// sent, resumed, attached or written.
     func refreshNativeAntigravityConversation(for source: SessionRecord, afterChange: Bool = false) async {
         await refreshGeneratedFiles(for: source)
         await readSavedConversationOnce("antigravity|\(source.id)", afterChange: afterChange) {
@@ -4074,15 +3685,10 @@ final class AppModel {
         }
     }
 
-    /// Reads again what the task's tools reported making beyond its transcript: the pictures Antigravity's
-    /// `generate_image` saved, which only the log of the subagent that ran it records
-    /// (`AntigravityConversationStore.generatedImages`). Says whether the list changed. Nothing is sent, resumed or
-    /// written.
     @discardableResult
     func refreshGeneratedFiles(for source: SessionRecord) async -> Bool {
         guard source.harness == .antigravityCLI, !isVisualFixture, let session = matchingSession(source),
               let providerID = session.providerSessionID,
-              // A task still on its local stand-in identity has no conversation of its own yet.
               UUID(uuidString: providerID) != session.id else { return false }
         let conversations = antigravityConversationStore
         let images = await Task.detached(priority: .userInitiated) {
@@ -4099,7 +3705,6 @@ final class AppModel {
               handlesBySessionID[session.id] == nil, session.status != .running,
               session.status != .waitingForApproval, !isHeld(session, by: TaskBlocker.holdingOffConversationUse),
               let providerID = session.providerSessionID,
-              // A task still on its local stand-in identity has no conversation of its own yet.
               UUID(uuidString: providerID) != session.id,
               !antigravityHistoryReads.contains(session.id) else { return }
         let store = antigravityConversationStore
@@ -4134,15 +3739,9 @@ final class AppModel {
                                                                limit: Self.claudeEntryLimit(holding: read.entries.count))
             publishTranscript(for: session.id)
         } catch {
-            // The cache and the binding stay. The CLI still owns its conversation.
         }
     }
 
-    /// Shows a detached ACP task's conversation that Yardlet has nothing of, an imported or
-    /// unarchived one, as the agent replays it when the session loads (`ACPSessionHistory`): its
-    /// own process under the task's account, CLI and folder, stopped once the replay is read. A
-    /// conversation is replayed once a launch, whether or not it had anything; a task that shows
-    /// anything keeps it. Nothing is sent, attached or written to the agent's record.
     func replayACPConversation(for source: SessionRecord) async {
         await readSavedConversationOnce("acp|\(source.id)", afterChange: false) {
             await self.readReplayedACPConversation(for: source)
@@ -4166,7 +3765,6 @@ final class AppModel {
                     connection: session.connection, providerSessionID: providerID, workspaceURL: session.workspaceURL)
             }.value
             guard !entries.isEmpty, matchingSession(session) != nil else { return }
-            // What the person sent while the agent replayed comes after the conversation it continues.
             mutateTranscript(for: session.id, publishImmediately: true) { builder in
                 guard let first = builder.entries.first else {
                     builder = TranscriptBuilder(entries: entries, limit: Self.claudeEntryLimit(holding: entries.count))
@@ -4176,16 +3774,9 @@ final class AppModel {
                 builder.replaceEntries(before: first.id, with: entries)
             }
         } catch {
-            // The task, its binding and the agent's own record stay; it continues on the next send.
         }
     }
 
-    /// Reads earlier turns of a Claude task's saved transcript as the person scrolls up to them, until
-    /// the file's start: the read reaches further back (`ClaudeTranscriptTail.budget(after:)`), parses
-    /// only the lines before the part already read, and puts the turns it finds before the first one
-    /// shown, which keeps its place and ID. A turn longer than a step brings none by itself, so the
-    /// read goes on until a turn arrives. A detached task and an attached one read the same way; an
-    /// attached one keeps what its runtime streams. Nothing is sent, resumed, attached or saved.
     func readEarlierClaudeHistory(for source: SessionRecord) async {
         guard !isVisualFixture, let session = matchingSession(source), session.harness == .claudeCode,
               let providerID = session.providerSessionID,
@@ -4200,10 +3791,7 @@ final class AppModel {
         var builder = transcriptBuilders[session.id] ?? TranscriptBuilder()
         if !read.entries.isEmpty {
             builder.raiseLimit(to: Self.claudeEntryLimit(holding: builder.entries.count + read.entries.count))
-            // The part of the last turn the first read held goes, for the whole turn and what precedes it;
-            // otherwise the turns found go before the first one shown.
             if let seam = read.replacesThrough ?? window.seamEntry {
-                // A conversation that no longer holds the turn the reads began at has nothing to put before it.
                 guard builder.entries.contains(where: { $0.id == seam }) else {
                     setClaudeTranscriptTail(ClaudeTranscriptTail(providerSessionID: providerID), for: session.id)
                     return
@@ -4223,17 +3811,12 @@ final class AppModel {
         setClaudeTranscriptTail(ClaudeTranscriptTail(providerSessionID: providerID, window: read.window), for: session.id)
     }
 
-    /// Whether a Claude task's saved transcript holds turns before the ones its reads reached, which
-    /// its conversation offers as the person scrolls up (`readEarlierClaudeHistory`), until the
-    /// reads reach the file's start.
     func hasEarlierClaudeHistory(_ session: SessionRecord) -> Bool {
         guard session.harness == .claudeCode, let providerID = session.providerSessionID,
               let tail = claudeTranscriptTailBySessionID[session.id] else { return false }
         return tail.providerSessionID == providerID && tail.hasEarlierHistory
     }
 
-    /// The entries a Claude task's conversation keeps: what its reads covered, and room for as many
-    /// again as before the window could grow, so streaming does not push out the earlier turns read.
     private static func claudeEntryLimit(holding count: Int) -> Int {
         count + 2_000
     }
@@ -4243,15 +3826,6 @@ final class AppModel {
         claudeTranscriptTails[sessionID] = tail
     }
 
-    /// A detached Codex task shows its newest turns when it is opened, commands and file changes
-    /// included, as the Codex app does: the task's runtime reads the saved thread without its turns
-    /// (`thread/read`) and then its newest page (`thread/turns/list`), which neither loads nor
-    /// resumes it, starts no turn and changes no account. Earlier turns stay with the provider
-    /// behind the page's cursor until the person scrolls up to them (`loadMoreCodexTurns`), so the
-    /// first paint does not grow with the thread. A thread already shown, opened again or followed
-    /// as another app writes it, reads only its newest page again and merges it into the turns it
-    /// loaded. The reading snapshot stays the first paint until the thread arrives, and stays if it
-    /// cannot be read. The read itself saves nothing.
     func readDetachedCodexThread(for source: SessionRecord, afterChange: Bool = false) async {
         await readSavedConversationOnce("codex|\(source.id)", afterChange: afterChange) {
             await self.readDetachedCodexThreadNow(for: source)
@@ -4284,14 +3858,11 @@ final class AppModel {
                 threadID: threadID, newestTurns: CodexThreadPaging.newestTurns) else { return }
             state = read
         }
-        // A task that connected, started a turn or changed while the thread was read shows its own.
-        // A read without turns says nothing the snapshot does not, and must not clear it.
         guard state.thread?.id == threadID, state.thread?.turns.isEmpty == false,
               let current = matchingSession(session),
               current.providerSessionID == threadID, handlesBySessionID[session.id] == nil,
               current.status != .running, current.status != .waitingForApproval,
               !isHeld(session, by: TaskBlocker.holdingOffConversationUse) else { return }
-        // The rollout the thread is written to, which following the shown task watches.
         if let path = state.thread?.raw["path"]?.stringValue, PathRules.current.isAbsolute(path) {
             codexRolloutPathBySessionID[session.id] = path
         }
@@ -4300,10 +3871,6 @@ final class AppModel {
         codexPresentations[session.id] = state
     }
 
-    /// An earlier page of a detached Codex task's thread, read through the task's own App Server
-    /// (same account and storage scope) the way opening it reads, and put before the turns loaded.
-    /// Nothing attaches or resumes the task. A page that arrives after the turns changed under it
-    /// (the task attached, or another read replaced the cursor) is dropped.
     private func loadEarlierDetachedCodexTurns(for source: SessionRecord, before cursor: String) async {
         guard !isVisualFixture, let session = matchingSession(source), let threadID = session.providerSessionID,
               let reader = await detachedCodexThreadReader(for: session) else { return }
@@ -4322,9 +3889,6 @@ final class AppModel {
         }
     }
 
-    /// The App Server a detached Codex task reads its thread through: the registry's for the
-    /// task's runtime, storage scope and account, which no session of this task holds.
-    /// The runtime a task is attached to now, and its session there; nil while it is not attached.
     func attachedRuntime(for sessionID: UUID) -> (adapter: any HarnessAdapter, handle: HarnessSessionHandle)? {
         guard let adapter = adaptersBySessionID[sessionID], let handle = handlesBySessionID[sessionID] else { return nil }
         return (adapter, handle)
@@ -4339,9 +3903,6 @@ final class AppModel {
         return await registry.adapter(for: key) as? any CodexThreadReading
     }
 
-    /// What a detached thread read shows beside the provider's turns: the task's saved requests and
-    /// cards, and no turn still running, since no runtime holds the thread (a turn it left open
-    /// stopped with the runtime, as one does when a task's runtime ends while it is shown).
     private func settleDetachedCodexState(_ state: inout CodexTaskState, for sessionID: UUID) {
         mergePersistedCodexServerRequests(into: &state, for: sessionID)
         mergePersistedCodexTimelineItems(into: &state, for: sessionID)
@@ -4355,8 +3916,6 @@ final class AppModel {
             && !isHeld(session, by: TaskBlocker.holdingOffActions)
     }
 
-    /// Open the preserved original as an ordinary separate chat. Neither branch is rebound,
-    /// resumed or sent a model input merely to read the saved conversation.
     @discardableResult
     func openOriginalClaudeConversation(from source: SessionRecord, selectsSession: Bool = true) async -> SessionRecord? {
         guard let current = matchingSession(source), canOpenOriginalConversation(in: current),
@@ -4378,12 +3937,10 @@ final class AppModel {
                 throw HarnessAdapterError.capabilityUnavailable(L10n.string("The original conversation is unavailable."))
             }
             guard let saved = matchingSession(current), saved.inheritedContext?.nativeConversationOrigin == origin else { return nil }
-            // Another read may have opened this identity while the scoped file read was pending.
             if let existing = store.sessions.first(where: { $0.id != current.id && origin.matches($0) }) {
                 if selectsSession && store.selectedSessionID == selectedAtStart { store.selectedSessionID = existing.id }
                 return existing
             }
-            // It nests under the edited chat, so it is listed where that one is: in Chats once the person moved it there.
             let original = try await store.createSession(harness: .claudeCode, workspaceURL: origin.workspaceURL,
                 runtimeExecutableURL: origin.runtimeExecutableURL, title: L10n.format("Original of %@", origin.title),
                 titleOrigin: .automatic, providerSessionID: origin.providerSessionID,
@@ -4406,7 +3963,6 @@ final class AppModel {
         }
     }
 
-    /// `HarnessSessionBranchMethod.attachedSession`: the attached provider forks the thread.
     private func forkAttachedSession(
         _ session: SessionRecord,
         selectsSession: Bool,
@@ -4449,14 +4005,12 @@ final class AppModel {
                     try? await discardSession(id: forkedSession.id)
                     return nil
                 }
-                // The fork is a task of its own, so its thread gets its own tool token and tab.
                 await configureAgentTools(on: adapter, for: forkedSession)
                 await configureYardletInstructions(on: adapter, harness: forkedSession.harness,
                                                    projectID: projects.project(for: forkedSession)?.id, for: forkedSession.id)
                 if let roots = adapter as? any HarnessWorkspaceRootsConfiguring {
                     await roots.setAdditionalWorkspaceRoots(forkedSession.additionalRootURLs, for: forkedSession.id)
                 }
-                // A side chat's thread is ephemeral: in no thread list, and gone with the App Server.
                 if !selectsSession, let history = adapter as? any HarnessHistoryFreeSessionConfiguring {
                     _ = await history.keepNoHistory(for: forkedSession.id)
                 }
@@ -4486,9 +4040,6 @@ final class AppModel {
                         handle: forkedHandle
                     )
                 }
-                // Keep app-local capability selections visible and effective on the forked
-                // task, while intentionally dropping source-task history/search/error state.
-                // The adapter carries the same selections into the next provider turn.
                 let sourceCapabilities = codexCapabilitiesBySessionID[session.id]
                 var forkedCapabilities = CodexCapabilityState.empty
                 forkedCapabilities.modelCatalog = sourceCapabilities?.modelCatalog ?? CodexModelCatalog()
@@ -4503,8 +4054,6 @@ final class AppModel {
                     do {
                         _ = try await presentation.loadTurns(for: forkedHandle, cursor: nil, limit: 50)
                     } catch {
-                        // The provider already accepted the fork. Preserve that identity even
-                        // when history hydration fails, and keep the source conversation intact.
                         if store.sessions.contains(where: { $0.id == forkedSession.id }) {
                             errorBySessionID[forkedSession.id] = L10n.format(
                                 "The fork was created, but its history could not be loaded: %@", error.localizedDescription)
@@ -4528,10 +4077,6 @@ final class AppModel {
         }
     }
 
-    /// Conversations a harness keeps for one folder that another app started, a page at a time.
-    /// Claude's are read from its own history under the chosen account, all at once. Codex's come
-    /// from its App Server: the most recent first, or with a search term the ones whose text
-    /// matches, each with the matching snippet.
     func importableConversations(
         harness: HarnessKind,
         workspaceURL: URL,
@@ -4548,8 +4093,6 @@ final class AppModel {
             }.value
             return ImportableConversationPage(conversations: conversations)
         case .codex:
-            // The visual fixture has no provider. Its seeded history goes through the same list,
-            // search and selection without waking a runtime.
             if isVisualFixture {
                 let threads = visualFixtureCodexHistory.filter {
                     query.isEmpty || $0.title.localizedCaseInsensitiveContains(query)
@@ -4570,7 +4113,6 @@ final class AppModel {
                 ImportableConversation(codex: $0.thread, snippet: $0.snippet)
             }, nextCursor: page.nextCursor)
         case .antigravityCLI:
-            // Antigravity CLI's own index and logs, read and never written; nothing starts.
             let store = antigravityConversationStore
             let startedByYardlet = antigravityFoldersStartedByYardlet()
             let conversations = try await Task.detached(priority: .userInitiated) {
@@ -4580,7 +4122,6 @@ final class AppModel {
                 $0.title.localizedCaseInsensitiveContains(query)
             })
         case let harness where ACPSessionHistory.reads(harness):
-            // The agent's own `session/list` under the chosen account, from a process of the read's own.
             guard !isVisualFixture else { return ImportableConversationPage(conversations: []) }
             guard let runtime = runtimeSelections.selectedURL(for: harness) else {
                 throw HarnessAdapterError.capabilityUnavailable(L10n.format("%@ is not installed.", harness.displayName))
@@ -4600,9 +4141,6 @@ final class AppModel {
         }
     }
 
-    /// The folder Yardlet opened each Antigravity conversation it started in, by conversation ID in lower
-    /// case: its tasks', listed and archived, and its subagents' (`SessionToolCenter.noteAntigravityConversation`),
-    /// which the returned reader reads where it is called, off the main thread.
     func antigravityFoldersStartedByYardlet() -> @Sendable () -> [String: URL] {
         var tasks: [String: URL] = [:]
         for session in store.sessions where session.harness == .antigravityCLI {
@@ -4619,7 +4157,6 @@ final class AppModel {
         }
     }
 
-    /// The Yardlet task that already continues this conversation under the same history.
     func existingTask(for conversation: ImportableConversation, connection: ProviderConnection?) -> SessionRecord? {
         store.sessions.first {
             $0.harness == conversation.harness && $0.environmentScope == .native
@@ -4629,10 +4166,6 @@ final class AppModel {
         }
     }
 
-    /// Adds a conversation another app started as a Yardlet task with the same provider session ID,
-    /// under the chosen account, and opens it. Nothing is copied or moved; an already imported
-    /// conversation opens its task instead. A Codex conversation found by a search opens at the
-    /// match (`historySelection`); opened without a search, it forgets an earlier match.
     @discardableResult
     func importConversation(
         _ conversation: ImportableConversation,
@@ -4653,11 +4186,6 @@ final class AppModel {
         }
     }
 
-    /// Imports each conversation in turn, as the list showed them, without opening any: the
-    /// sidebar gains the tasks and the selection stays. Claude's go under `claudeConnection`, Codex's
-    /// under `codexConnection` (nil is the default login). Each task keeps the other app's last
-    /// activity as its place in the sidebar. Returns why each conversation that could not be
-    /// imported failed, by its ID.
     func importConversations(
         _ conversations: [ImportableConversation],
         claudeConnection: ProviderConnection?,
@@ -4665,7 +4193,7 @@ final class AppModel {
         onEach: (ImportableConversation) -> Void = { _ in }
     ) async -> [String: String] {
         var failures: [String: String] = [:]
-        let enclosing = importEnclosingRoots(among: conversations)
+        let enclosing = await importEnclosingRoots(among: conversations)
         for conversation in conversations {
             let connection: ProviderConnection? = switch conversation.harness {
             case .claudeCode: claudeConnection
@@ -4685,10 +4213,6 @@ final class AppModel {
         return failures
     }
 
-    /// The task that continues `conversation`: the one already imported, else a new one made
-    /// detached, like a task restored after relaunch. No runtime starts; it attaches when the
-    /// person first sends, and opening the task reads the provider's own history. A conversation
-    /// another app still holds is imported too, and is followed read-only until that app lets it go.
     private func importTask(
         _ conversation: ImportableConversation,
         connection: ProviderConnection?,
@@ -4700,7 +4224,6 @@ final class AppModel {
             if selects { store.selectedSessionID = existing.id }
             return existing
         }
-        // The visual fixture has no provider to read a conversation it does not already show.
         guard !isVisualFixture else {
             throw HarnessAdapterError.capabilityUnavailable(L10n.string("The conversation could not be imported."))
         }
@@ -4709,12 +4232,9 @@ final class AppModel {
                 L10n.format("%@ is not installed.", conversation.harness.displayName))
         }
         try connection?.validate(for: conversation.harness)
-        // A folder found with a login becomes a saved account once a conversation comes in under it.
         try connections.saveIfFound(connection)
-        let resolved = resolvingOrigin(for: conversation)
-        let project = importProject(for: resolved, enclosingRoots: enclosingRoots)
-        // A worktree stands in for its repository's folder; the project's other roots come along,
-        // and so do the other folders the other app gave the conversation.
+        let resolved = await resolvingOrigin(for: conversation)
+        let project = await importProject(for: resolved, enclosingRoots: enclosingRoots)
         let primaryFolder = ConversationImportPlacement.folder(of: resolved)
         let projectRoots = project.map { project in
             project.contains(root: primaryFolder) ? project.roots : []
@@ -4723,13 +4243,19 @@ final class AppModel {
         let additionalRoots = (projectRoots + resolved.additionalDirectories)
             .filter { seenRoots.insert(ProjectSidebarPresentation.folderKey(for: $0)).inserted }
             .map { ProjectSidebarPresentation.normalizedPath(for: $0) }
+        let staysInChats = if project != nil {
+            false
+        } else if await startsInChats(in: primaryFolder) {
+            true
+        } else {
+            await startsInChats(in: resolved.workspaceURL)
+        }
         return try await store.createSession(
             harness: resolved.harness, workspaceURL: resolved.workspaceURL, runtimeExecutableURL: runtime,
             title: resolved.title, titleOrigin: .provider, providerSessionID: resolved.providerSessionID,
             environmentScope: .native, selectsSession: selects, providerOptions: resolved.providerOptions,
             connection: connection, projectID: project?.id, additionalRoots: additionalRoots,
-            isMovedToChats: project == nil
-                && (startsInChats(in: primaryFolder) || startsInChats(in: resolved.workspaceURL)),
+            isMovedToChats: staysInChats,
             workspaceOrigin: resolved.workspaceOrigin, lastActivityAt: lastActivityAt,
             parentTaskID: TaskLineage.task(continuing: resolved.parentProviderSessionID,
                                            harness: resolved.harness, among: store.sessions,
@@ -4738,10 +4264,6 @@ final class AppModel {
                                            connection: connection))
     }
 
-    /// Links imported tasks to the tasks their conversations were started from, both being in
-    /// Yardlet, whichever came in first: the conversations just imported, and for Claude every
-    /// session the Claude app records (`linkTasksStartedInTheClaudeApp`). A link already recorded
-    /// stays.
     private func linkImportedConversations(_ conversations: [ImportableConversation]) async {
         for harness in Set(conversations.map(\.harness)) {
             let parents = Dictionary(
@@ -4760,11 +4282,6 @@ final class AppModel {
         }
     }
 
-    /// Reads the Claude app's session files (`ClaudeDesktopSessionCatalog`, read only) for which
-    /// session started which, and links the Claude tasks that have no link yet to the task of the
-    /// session that started them. Nothing is written but the links in Yardlet's index; the provider
-    /// history and the app's files stay as they are. Nothing is read when no Claude task could be
-    /// linked.
     func linkTasksStartedInTheClaudeApp() async {
         guard !isVisualFixture, store.sessions.contains(where: {
             $0.harness == .claudeCode && $0.parentTaskID == nil && !$0.isLineageDetached && $0.providerSessionID != nil
@@ -4778,8 +4295,6 @@ final class AppModel {
         _ = try? await store.linkParents(links)
     }
 
-    /// The once-only read for tasks imported before links were kept: on the first launch with this
-    /// build, `linkTasksStartedInTheClaudeApp` runs once. Later imports link as they go.
     func linkTasksStartedInTheClaudeAppOnce(defaults: UserDefaults = .yardlet) async {
         let key = "Yardlet.taskLineage.claudeAppLinksRead"
         guard !isVisualFixture, !defaults.bool(forKey: key) else { return }
@@ -4787,8 +4302,6 @@ final class AppModel {
         defaults.set(true, forKey: key)
     }
 
-    /// Resolves a linked Git worktree's repository root when `conversation.workspaceOrigin` was not
-    /// already populated, so single-folder imports and destination previews match bulk imports.
     private func resolvingOrigin(
         for conversation: ImportableConversation,
         origin: (URL) -> WorkspaceGitOrigin
@@ -4801,8 +4314,10 @@ final class AppModel {
         return copy
     }
 
-    private func resolvingOrigin(for conversation: ImportableConversation) -> ImportableConversation {
-        resolvingOrigin(for: conversation, origin: store.workspaceOrigin(for:))
+    private func resolvingOrigin(for conversation: ImportableConversation) async -> ImportableConversation {
+        guard conversation.workspaceOrigin == nil else { return conversation }
+        let resolved = await store.resolvedWorkspaceOrigin(for: conversation.workspaceURL)
+        return resolvingOrigin(for: conversation, origin: { _ in resolved })
     }
 
     private func shownProjectRoots() -> [URL] {
@@ -4813,9 +4328,7 @@ final class AppModel {
         projects.projects.filter(\.isHidden).flatMap(\.roots)
     }
 
-    /// The project an imported conversation joins or registers, or none for a chat or hidden project
-    /// (`ConversationImportPlacement`).
-    private func importProject(for conversation: ImportableConversation, enclosingRoots: [URL]) -> Project? {
+    private func importProject(for conversation: ImportableConversation, enclosingRoots: [URL]) async -> Project? {
         switch ConversationImportPlacement.of(
             conversation,
             home: projects.chatWorkspaceHome,
@@ -4824,15 +4337,14 @@ final class AppModel {
             hiddenProjectRoots: hiddenProjectRoots()
         ) {
         case .chat: nil
-        case let .project(root): projectForNewTask(workspaceURL: root, projectID: nil, registersProject: true)
+        case let .project(root): await projectForNewTask(workspaceURL: root, projectID: nil, registersProject: true)
         }
     }
 
-    /// The top-level real non-chat, non-hidden folders of the conversations being imported together,
-    /// so a conversation in a subfolder joins its enclosing folder instead of creating a second project.
-    private func importEnclosingRoots(among conversations: [ImportableConversation]) -> [URL] {
-        importEnclosingRoots(amongResolved: conversations.map(resolvingOrigin(for:)),
-                             shown: shownProjectRoots(), hidden: hiddenProjectRoots())
+    private func importEnclosingRoots(among conversations: [ImportableConversation]) async -> [URL] {
+        var resolved: [ImportableConversation] = []
+        for conversation in conversations { resolved.append(await resolvingOrigin(for: conversation)) }
+        return importEnclosingRoots(amongResolved: resolved, shown: shownProjectRoots(), hidden: hiddenProjectRoots())
     }
 
     private func importEnclosingRoots(
@@ -4855,8 +4367,6 @@ final class AppModel {
         }
     }
 
-    /// Where each conversation in `conversations` goes in the import preview, computing shared
-    /// roots and caching worktree origin lookups once per folder key for the whole list.
     func importDestinations(for conversations: [ImportableConversation]) -> [String: ConversationImportDestination] {
         var originsByFolderKey: [String: WorkspaceGitOrigin] = [:]
         func origin(for folder: URL) -> WorkspaceGitOrigin {
@@ -4878,11 +4388,6 @@ final class AppModel {
         )
     }
 
-    /// Where the import list says a conversation goes, without making a project: Chats (for chat
-    /// folders and hidden projects), the shown project that already owns its folder (or its
-    /// worktree's repository, or a folder it is inside), else the real folder that will become a
-    /// project on import. `conversations` is the whole list, whose folders a conversation inside
-    /// one joins.
     func importDestination(
         for conversation: ImportableConversation,
         among conversations: [ImportableConversation] = []
@@ -4935,12 +4440,6 @@ final class AppModel {
         }
     }
 
-    /// The conversations open in the Claude and Codex apps, to import them all at once. Claude's are
-    /// the desktop app's open Code sessions whose transcript is in `claudeConnection`'s history,
-    /// then that history's most recent other conversations (Claude Code run in a terminal or by
-    /// another tool); Codex's are the threads a person started under `codexConnection` (nil is the default Codex
-    /// login), every folder's. Reading starts no thread and no turn. A source that cannot be read
-    /// says why, and the other is still listed.
     func otherAppConversations(claudeConnection: ProviderConnection?,
                                codexConnection: ProviderConnection? = nil) async -> OtherAppConversations {
         var result = OtherAppConversations()
@@ -4951,8 +4450,6 @@ final class AppModel {
         let root = claudeDesktopSessionsRoot
         let config = ClaudeSubagentTranscriptReader.configDirectory(connection: claudeConnection)
         let history = modelCatalogs.locations.folder(for: .claudeCode, connection: claudeConnection) ?? config
-        // The Claude app's open sessions, then what Claude Code ran elsewhere under this account
-        // (a terminal, another tool's account folder).
         result.claude = await Task.detached(priority: .userInitiated) {
             let app = ClaudeDesktopSessionCatalog.conversations(root: root, configDirectory: config)
             let listed = Set(app.map(\.providerSessionID))
@@ -4976,15 +4473,10 @@ final class AppModel {
                 result.antigravityError = error.localizedDescription
             }
         }
-        // A conversation in a worktree another app made (the Codex app's `~/.codex/worktrees`) goes
-        // with its repository, as a Claude worktree session does. Git's own files say which.
         let listed = result
         return await Task.detached(priority: .userInitiated) { listed.resolvingWorktreeOrigins() }.value
     }
 
-    /// The threads a person started under the default Codex login, every folder's, open or (with
-    /// `archived`) archived, the most recently updated first: at most 20 pages of 100, each once.
-    /// `thread/list` reads; no thread is loaded, resumed or changed.
     private func codexInteractiveThreads(
         _ provider: any CodexCapabilityProviding, archived: Bool
     ) async throws -> [CodexThreadSummary] {
@@ -5002,12 +4494,6 @@ final class AppModel {
         return threads.filter { seen.insert($0.id).inserted }
     }
 
-    // MARK: - Following the Claude app's and Codex's lists
-
-    /// A pass of `followSessionLists` when one is due: once the index is restored, one at a time,
-    /// at most once per `SessionListFollow.interval`. Launch asks once the index is loaded
-    /// (2026-10-22 user decision: on launch, and otherwise when asked, not each time the app
-    /// becomes active).
     func followSessionListsIfDue(now: Date = Date()) async {
         guard !isVisualFixture, sessionListFollowIsReady, sessionListFollowSchedule.begin(at: now) else { return }
         isFollowingSessionLists = true
@@ -5015,14 +4501,9 @@ final class AppModel {
             sessionListFollowSchedule.end()
             isFollowingSessionLists = false
         }
-        async let cloud: Void = refreshCodexCloudTasks()
-        async let dots: Void = refreshPersonalAgentCloudTasks()
         await followSessionLists(now: now)
-        await cloud
-        await dots
     }
 
-    /// The person's "Refresh from the Claude App and Codex": a pass now, whenever the last one was.
     func followSessionListsNow(now: Date = Date()) async {
         guard !isVisualFixture, sessionListFollowIsReady,
               sessionListFollowSchedule.begin(at: now, asked: true) else { return }
@@ -5031,89 +4512,9 @@ final class AppModel {
             sessionListFollowSchedule.end()
             isFollowingSessionLists = false
         }
-        async let cloud: Void = refreshCodexCloudTasks()
-        async let dots: Void = refreshPersonalAgentCloudTasks()
         await followSessionLists(now: now)
-        await cloud
-        await dots
     }
 
-    /// Reads the person's Codex Cloud tasks under the default Codex login with the Codex CLI's own
-    /// listing, `codex cloud list --json`: the newest pages, each once. It only reads; no task is
-    /// changed, applied or started there, and nothing is written to Yardlet's index. A listing that
-    /// fails (no Codex, signed out, no cloud access) leaves the last list as it was; one that
-    /// succeeds replaces it.
-    func refreshCodexCloudTasks() async {
-        guard !isVisualFixture, let codex = runtimeSelections.selectedURL(for: .codex) else { return }
-        let home = (codexEnvironmentManager?.paths ?? CodexEnvironmentPaths.live()).nativeHomeURL.nativePath
-        var tasks: [CodexCloudTask] = []
-        var cursor: String?
-        for pageIndex in 0..<CodexCloudTasks.pageLimit {
-            let result = await codexCloudCommand(CLICommand(
-                executable: codex, arguments: CodexCloudTasks.arguments(cursor: cursor),
-                environment: ["CODEX_HOME": home], timeout: .seconds(30), asAgent: true))
-            guard !Task.isCancelled else { return }
-            guard result.succeeded, let page = CodexCloudTasks.page(from: result.stdout) else {
-                // A first page that fails keeps the old list; a later one keeps the pages read.
-                if pageIndex == 0 { return }
-                break
-            }
-            tasks += page.tasks
-            cursor = page.cursor
-            guard cursor != nil else { break }
-        }
-        var seen = Set<String>()
-        tasks = tasks.filter { seen.insert($0.id).inserted }
-        if tasks != codexCloudTasks { codexCloudTasks = tasks }
-    }
-
-    /// Reads the Codex tasks the person's dots started, through the app's watch on the dots
-    /// (`PersonalAgentWatch.reading`: the reader of the account a window last opened the dots with,
-    /// while their notifications are on), as the dots' details list them (`PersonalAgentThreads`):
-    /// each dot's bound threads, keeping the tasks a conversation spawned. Nothing else is read or
-    /// sent. Without the watch there is no list; a read that fails keeps the last one.
-    /// - Parameter agents: the dots the watch just read, when it has them; otherwise they are asked.
-    func refreshPersonalAgentCloudTasks(agents listed: [PersonalAgent]? = nil) async {
-        guard !isVisualFixture else { return }
-        guard let reading = personalAgentWatch.reading else {
-            if !personalAgentCloudTasks.isEmpty { personalAgentCloudTasks = [] }
-            return
-        }
-        do {
-            let agents: [PersonalAgent]
-            if let listed { agents = listed } else { agents = try await reading.reader.agents() }
-            var tasks: [PersonalAgentCloudTask] = []
-            for agent in agents {
-                let threads = try await PersonalAgentThreads.read(from: reading.reader, agent: agent)
-                tasks += threads.filter { $0.kind == .task }.map {
-                    PersonalAgentCloudTask(agent: agent, accountChoiceID: reading.accountChoiceID, thread: $0)
-                }
-            }
-            guard !Task.isCancelled, personalAgentWatch.reading?.accountChoiceID == reading.accountChoiceID else { return }
-            if tasks != personalAgentCloudTasks { personalAgentCloudTasks = tasks }
-        } catch {
-            // Unread this time: the list stays until the next pass, or the watch connects again.
-        }
-    }
-
-    private func updateCloudItems() {
-        let items = SidebarCloudItem.merged(codexCloud: codexCloudTasks, personalAgents: personalAgentCloudTasks)
-        if items != cloudItems { cloudItems = items }
-    }
-
-    /// Brings the task list in step with the Claude app's Code sessions and the Codex threads a
-    /// person started, the way the Codex app lists every thread in `~/.codex` (`SessionListFollow`).
-    /// The sources are only read: the Claude app's session files (`ClaudeDesktopSessionCatalog`,
-    /// with its size and count limits) under the account the import sheet starts on, and Codex's
-    /// `thread/list` of open and archived threads under the default Codex login, the import
-    /// sheet's App Server. Nothing is written to either app, no thread is archived or resumed
-    /// there, no turn starts and no runtime attaches.
-    ///
-    /// In Yardlet: a conversation open there and never in Yardlet comes in through the import
-    /// path (`importConversations`); a task's last activity moves forward to the source's; a
-    /// provider title follows the source's; a task the source archived is archived in Yardlet
-    /// only when nothing of the person's would be cut off or lost. A task the person archived,
-    /// deleted or brought back in Yardlet stays as they left it.
     func followSessionLists(now: Date = Date()) async {
         guard !isVisualFixture else { return }
         let claudeConnection = connections.defaultImportChoice(for: .claudeCode)?.connection
@@ -5126,7 +4527,6 @@ final class AppModel {
             do {
                 entries += try await codexFollowedThreads()
             } catch {
-                // Codex unread this time: its tasks stay as they are until a later pass.
             }
         }
         guard !Task.isCancelled, let indexed = try? await store.indexedProviderSessions() else { return }
@@ -5150,7 +4550,6 @@ final class AppModel {
             _ = try? await store.moveLastActivity(id: id, forwardTo: date)
         }
         for (id, title) in plan.titles.sorted(by: { $0.key.uuidString < $1.key.uuidString }) {
-            // Only while the title is still the provider's: a rename meanwhile is the person's.
             guard store.sessions.first(where: { $0.id == id })?.titleOrigin == .provider else { continue }
             try? await store.renameSession(id: id, title: title, titleOrigin: .provider, updatesRecency: false)
         }
@@ -5160,20 +4559,15 @@ final class AppModel {
         sessionListFollowForget(plan.keptListedReleased.union(keptListed.subtracting(store.sessions.map(\.id))))
         let imports = plan.imports.filter { runtimeSelections.selectedURL(for: $0.harness) != nil }
         guard !imports.isEmpty else { return }
-        // A conversation in a worktree another app made goes with its repository, as in the sheet.
         let listed = OtherAppConversations(claude: imports.filter { $0.harness == .claudeCode },
                                            codex: imports.filter { $0.harness == .codex })
         let resolved = await Task.detached(priority: .utility) { listed.resolvingWorktreeOrigins() }.value
         _ = await importConversations(resolved.all, claudeConnection: claudeConnection)
     }
 
-    /// The Codex threads a person started, open and archived, as `SessionListFollow` reads them.
-    /// A thread listed as both (archived while the two lists were read) counts as open. The title
-    /// followed is the thread's name, not the first request a nameless thread is listed under.
     private func codexFollowedThreads() async throws -> [SessionListFollow.Entry] {
         let provider = try await codexHistoryProvider(connection: nil)
         let open = try await codexInteractiveThreads(provider, archived: false)
-        // An App Server that cannot list archived threads leaves the archive alone.
         let archived = (try? await codexInteractiveThreads(provider, archived: true)) ?? []
         let openIDs = Set(open.map(\.id))
         func entry(_ thread: CodexThreadSummary, archived: Bool) -> SessionListFollow.Entry {
@@ -5184,10 +4578,6 @@ final class AppModel {
             + archived.filter { !openIDs.contains($0.id) }.map { entry($0, archived: true) }
     }
 
-    /// Whether a task has work or input of the person's that archiving it would cut off or lose,
-    /// or is in front of them: a turn running or waiting for an answer, an attached runtime, a
-    /// shell command, a non-empty draft, queued messages, being shown or arranged in a split,
-    /// or a move, account switch or restore in progress.
     func sessionListFollowKeepsListed(_ task: SessionRecord) -> Bool {
         let id = task.id
         return task.status == .running || task.status == .waitingForApproval
@@ -5199,14 +4589,6 @@ final class AppModel {
             || isHeld(task, by: TaskBlocker.holdingOffActions) || unarchivingSessionIDs.contains(id)
     }
 
-    /// Archives a listed task its source archived, in Yardlet's index only: no `thread/archive`,
-    /// no write to the other app, no worktree removed. It is checked again right before, since
-    /// the person may have started on it while the sources were read; an attached task is never
-    /// archived here, so no provider is asked. Archiving drops the task's local caches as an
-    /// archive always does; there is no draft or queued message to lose, by that check. The row
-    /// records that the provider has the session archived, so restoring it unarchives it there as
-    /// restoring Yardlet's own archive does, where the provider keeps an archive of its own (a
-    /// Codex thread; a Claude session's archive is the Claude app's list, which nothing writes).
     private func archiveFollowingSource(_ id: UUID, sourceActivity: Date) async {
         guard let task = store.sessions.first(where: { $0.id == id }), !task.isPinned,
               task.updatedAt <= sourceActivity, !sessionListFollowKept(id),
@@ -5216,8 +4598,6 @@ final class AppModel {
 
     private static let sessionListFollowKeptListedKey = "Yardlet.sessionListFollow.keptListed"
 
-    /// Tasks the person brought back from Yardlet's archive: following the source does not
-    /// archive them again until the source lists them open once more.
     func sessionListFollowKeptListed() -> Set<UUID> {
         Set((preferences.stringArray(forKey: Self.sessionListFollowKeptListedKey) ?? []).compactMap(UUID.init(uuidString:)))
     }
@@ -5240,9 +4620,6 @@ final class AppModel {
         }
     }
 
-    /// Whether another app's Claude process holds this detached task's conversation, so Yardlet
-    /// must not continue it as well. Yardlet's own processes do not count, nor do those a Yardlet
-    /// that has gone left running (`endLeftoverHolding`).
     func isHeldElsewhere(_ session: SessionRecord) -> Bool {
         guard !isVisualFixture, session.harness == .claudeCode, handlesBySessionID[session.id] == nil,
               let id = session.providerSessionID else { return false }
@@ -5251,8 +4628,6 @@ final class AppModel {
         return ClaudeConversationCatalog.runningSessionIDs(configDirectory: config).contains(id.lowercased())
     }
 
-    /// Ends the Claude process a Yardlet that crashed or was killed left running in this task's
-    /// conversation, before this one continues it, so two processes do not write it.
     private func endLeftoverHolding(_ session: SessionRecord) async {
         guard !isVisualFixture, session.harness == .claudeCode, let id = session.providerSessionID else { return }
         let config = ClaudeSubagentTranscriptReader.configDirectory(connection: session.connection,
@@ -5262,14 +4637,6 @@ final class AppModel {
         }.value
     }
 
-    /// While a detached Claude or Codex task is shown, follows its conversation read-only as another
-    /// app writes it. Every `detachedFollowInterval` it looks at the provider's own file (Claude's
-    /// transcript; the Codex rollout the last `thread/read` named) and, when that changed, reads only
-    /// the newest part again, with the guards opening the task has: Claude's transcript tail with
-    /// the budget in use, Codex's newest page of turns, merged into the turns loaded. The earlier
-    /// history the person brought in stays; nothing reads the whole history on a change. Nothing is
-    /// sent, resumed or saved. It returns once the task attaches or is gone; the view ends it when
-    /// the task is no longer shown.
     func followDetachedConversation(for source: SessionRecord) async {
         guard !isVisualFixture,
               [.claudeCode, .codex, .antigravityCLI].contains(source.harness) else { return }
@@ -5279,7 +4646,6 @@ final class AppModel {
             let stamp = await detachedConversationStamp(for: session)
             guard !Task.isCancelled, handlesBySessionID[session.id] == nil else { return }
             if let stamp, let previous = seen, stamp != previous {
-                // The record changed since any read in flight began: read it again after that one.
                 switch session.harness {
                 case .claudeCode: await refreshNativeClaudeConversation(for: session, afterChange: true)
                 case .antigravityCLI: await refreshNativeAntigravityConversation(for: session, afterChange: true)
@@ -5293,8 +4659,6 @@ final class AppModel {
         }
     }
 
-    /// The provider file's size and modification time, looked up off the main actor: the follow
-    /// loop asks every `detachedFollowInterval`, and a stat on a slow or busy disk can take seconds.
     private func detachedConversationStamp(for session: SessionRecord) async -> DetachedConversationStamp? {
         let locate: @Sendable () -> URL?
         switch session.harness {
@@ -5317,9 +4681,6 @@ final class AppModel {
         return await Task.detached(priority: .utility) { locate().flatMap(DetachedConversationStamp.init(file:)) }.value
     }
 
-    /// Where a Codex task opened from the import list shows its search match: the provider's
-    /// own occurrence when it can name one, else the query and snippet the list showed. Nothing
-    /// is kept for a task deleted meanwhile.
     private func rememberCodexHistorySelection(
         _ selection: CodexHistorySearchSelection?,
         threadID: String,
@@ -5336,10 +4697,6 @@ final class AppModel {
         codexHistorySelectionRepository.save(resolved, for: sessionID)
     }
 
-    /// Resolve a visible History result to the provider's stable turn/item identity when the
-    /// installed runtime exposes `thread/searchOccurrences`. Older runtimes and deterministic
-    /// fixtures keep the original query/snippet and continue using the local hydrated-text
-    /// projection; no result is dropped merely because the optional endpoint is unavailable.
     private func resolveCodexHistorySelection(
         _ selection: CodexHistorySearchSelection,
         threadID: String,
@@ -5347,8 +4704,6 @@ final class AppModel {
     ) async -> CodexHistorySearchSelection {
         guard !selection.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let session = store.sessions.first(where: { $0.id == sessionID }) else { return selection }
-        // An imported task is not attached yet; the account's App Server that listed the match
-        // answers without loading the thread.
         let adapter: any HarnessAdapter
         if let attached = adaptersBySessionID[sessionID] {
             adapter = attached
@@ -5381,7 +4736,6 @@ final class AppModel {
         }
     }
 
-    /// Read a child log from the saved parent's account, without acquiring an agent loop.
     func readClaudeSubtask(activityID: String, from sourceSession: SessionRecord) async throws -> HarnessSubtaskTranscript {
         let (session, activity) = try claudeSubtask(activityID: activityID, sourceSession: sourceSession)
         guard let parentID = session.providerSessionID, let reference = activity.subtask else {
@@ -5392,8 +4746,6 @@ final class AppModel {
         let snapshot = try await Task.detached(priority: .utility) {
             try reader.read(parentSessionID: parentID, reference: reference)
         }.value
-        // Account/session changes while a file is being read must not publish another scope's
-        // content. No attach, model turn, index write or selection change is needed for reading.
         _ = try claudeSubtask(activityID: activityID, sourceSession: session)
         return snapshot
     }
@@ -5405,6 +4757,15 @@ final class AppModel {
             throw HarnessAdapterError.capabilityUnavailable(L10n.string("Task control is unavailable."))
         }
         try await controller.stopSubtask(activityID: activityID, in: handle)
+    }
+
+    func backgroundClaudeSubtask(activityID: String, from sourceSession: SessionRecord) async throws {
+        let (session, _) = try claudeSubtask(activityID: activityID, sourceSession: sourceSession)
+        guard let handle = handlesBySessionID[session.id],
+              let controller = adaptersBySessionID[session.id] as? any HarnessSubtaskControlling else {
+            throw HarnessAdapterError.capabilityUnavailable(L10n.string("Task control is unavailable."))
+        }
+        try await controller.backgroundSubtask(activityID: activityID, in: handle)
     }
 
     private func claudeSubtask(activityID: String, sourceSession: SessionRecord) throws -> (SessionRecord, HarnessActivity) {
@@ -5425,9 +4786,6 @@ final class AppModel {
         return (session, activity)
     }
 
-    /// Resume a provider-owned child thread in the same task shell. This only changes local task
-    /// selection and provider session attachment; it never invents child state or starts a new
-    /// agent turn.
     func openCodexSubagent(threadID: String, from sourceSession: SessionRecord) async {
         guard sourceSession.harness == .codex,
               !threadID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -5443,11 +4801,6 @@ final class AppModel {
             return
         }
 
-        // The DEBUG visual fixture has no provider process to resume. Keep the child-thread
-        // navigation path honest by creating a local, not-loaded task record from the provider
-        // child identity already present in the parent item, without inventing turns or waking
-        // the `/usr/bin/true` fixture executable. Packaged sessions continue through the real
-        // provider-backed resume path below.
         if isVisualFixture {
             do {
                 let child = try await store.createSession(
@@ -5548,6 +4901,7 @@ final class AppModel {
         do {
             let (_, provider, handle) = try await codexProvider(for: session)
             guard matchingSession(session, allowingInitialAttachment: true) != nil else { return }
+            try checkPlanLimit(session)
             try await provider.startReview(target, in: handle)
             guard matchingSession(session, allowingInitialAttachment: true) != nil else { return }
             if let submittedDraft, composerDrafts.tasks.draft(for: session.id).snapshot == submittedDraft {
@@ -5578,7 +4932,6 @@ final class AppModel {
         do {
             let (adapter, provider, handle) = try await providerCapabilityProvider(for: session)
             state = try await provider.providerCapabilities(for: handle)
-            // Antigravity lists its models and modes only here; the new-task screen offers what it listed.
             if session.harness == .antigravityCLI {
                 await rememberAdvertisedModels(from: adapter, for: session)
                 if let modes = state.selectors.first(where: { $0.id == AntigravityPermissionMode.optionID })?.choices {
@@ -5598,9 +4951,6 @@ final class AppModel {
         )
     }
 
-    /// What the harness settings sheet's switches stand for: whose tasks they reach, and the
-    /// plugins the task's account installed where its harness lists them (Claude Code). The list
-    /// comes from the harness's own command through the account's adapter, so no session starts.
     func loadHarnessSwitches(for session: SessionRecord) async {
         guard store.sessions.contains(where: { $0.id == session.id }) else { return }
         var state = harnessSwitchesBySessionID[session.id] ?? HarnessSwitchState()
@@ -5623,9 +4973,6 @@ final class AppModel {
         harnessSwitchesBySessionID[session.id] = state
     }
 
-    /// Turns a skill or plugin on or off with the harness's own command, then reads the list again
-    /// from the harness. A command that fails leaves the list as the harness last reported it, so
-    /// the switch stays where it was, and its error shows under the sheet's sections.
     func setHarnessSwitch(_ target: HarnessSettingsSwitch, enabled: Bool, for session: SessionRecord) async {
         guard store.sessions.contains(where: { $0.id == session.id }) else { return }
         do {
@@ -5659,7 +5006,6 @@ final class AppModel {
         }
     }
 
-    /// The row's title for a switch's message.
     private func harnessSwitchName(_ target: HarnessSettingsSwitch, in session: SessionRecord) -> String {
         switch target {
         case let .codexSkill(path):
@@ -5669,9 +5015,6 @@ final class AppModel {
         }
     }
 
-    /// Whether the settings file the task's switches write is the task's account's alone, or one
-    /// that other accounts Yardlet knows read through a link: Claude Code's `settings.json` in the
-    /// account's config folder, Codex's `config.toml` in its home.
     private func harnessSwitchReach(for session: SessionRecord) -> HarnessSwitchReach {
         guard !isVisualFixture else { return .account }
         let saved = connections.connections(for: session.harness).compactMap { $0.homePath.map { URL(filePath: $0) } }
@@ -5691,9 +5034,6 @@ final class AppModel {
         }
     }
 
-    /// User-requested metadata for a new Claude task's home composer. Its account and workspace
-    /// are the user's selections; existing task handles, index, drafts and histories stay owned
-    /// by their existing sessions. The temporary handle is closed by the reader.
     func readHomeComposerCommands(
         workspaceURL: URL, runtimeURL: URL, connection: ProviderConnection?
     ) async throws -> [ProviderComposerCommand] {
@@ -5711,9 +5051,6 @@ final class AppModel {
         return try await ComposerCommandReader.read(using: adapter, workspaceURL: workspaceURL)
     }
 
-    /// Refreshes conversation chrome without waking a detached provider's session. Live controls
-    /// are read only from an already-attached runtime; a detached Codex task's saved thread is read
-    /// for display, which resumes nothing; Grok's persisted metadata remains read-only.
     func refreshConversationStatus(for session: SessionRecord) async {
         guard store.sessions.contains(where: { $0.id == session.id }) else { return }
         await prepareComposerModel(for: session)
@@ -5728,8 +5065,6 @@ final class AppModel {
                 await readCodexRolloutTokenUsage(for: session)
                 return
             }
-            // Composer choices must not depend on opening the former capability browser.
-            // Read only the attached runtime, without starting a session or enumerating history/plugins.
             guard let provider = adaptersBySessionID[session.id] as? any CodexCapabilityProviding else { return }
             let catalog = try? await provider.modelCatalog(for: handle)
             guard !Task.isCancelled, handlesBySessionID[session.id] == handle,
@@ -5754,9 +5089,6 @@ final class AppModel {
         await loadProviderCapabilities(for: session)
     }
 
-    /// Rereads the MCP servers an attached task's session loaded, for the composer's connector
-    /// list, from a harness that reports them on request (Claude Code `mcp_status`, Codex
-    /// `mcpServerStatus/list`). Nothing starts: a detached task keeps what it last showed.
     func refreshMCPServers(for session: SessionRecord) async {
         guard let handle = handlesBySessionID[session.id],
               let reader = adaptersBySessionID[session.id] as? any HarnessMCPServerStatusReading,
@@ -5770,7 +5102,6 @@ final class AppModel {
         }
     }
 
-    /// App activation rereads only visible provider-owned titles, without attaching a runtime.
     func refreshVisibleProviderTitles() async {
         guard !isRestoringIndex else { return }
         for session in store.sessions where isSessionVisible(session.id) {
@@ -5797,11 +5128,8 @@ final class AppModel {
             guard store.sessions.contains(where: { $0.id == session.id }) else { return }
             let applied = nextState.selectors.first(where: { $0.id == id })?.currentValue ?? value
             try await store.updateProviderOption(id: session.id, optionID: id, value: applied)
-            // An effort kept from before that the new model does not take would fail when the task
-            // next starts, so the task goes back to the model's default effort.
             let effortID: String? = switch session.harness {
             case .claudeCode: ClaudeLaunchOption.effort
-            // The CLI refuses `--effort` for a model without levels, so the same holds there.
             case .antigravityCLI: StructuredHeadlessOptionID.reasoningEffort
             default: nil
             }
@@ -5812,7 +5140,6 @@ final class AppModel {
                    .contains(where: { $0.value == kept }) != true {
                 try await store.updateProviderOption(id: session.id, optionID: effortID, value: "default")
             }
-            // A variant chosen before the list was folded carries its effort; keep it with the task.
             if session.harness == .antigravityCLI, id == StructuredHeadlessOptionID.model,
                let effort = nextState.selectors.first(where: { $0.id == StructuredHeadlessOptionID.reasoningEffort })?.currentValue,
                effort != "default",
@@ -5824,19 +5151,12 @@ final class AppModel {
                 nextState,
                 for: session.id
             )
-            // A model the session takes is the task's own again, so its turns may start.
             if id == ClaudeLaunchOption.model, modelRestoreErrors.removeValue(forKey: session.id) != nil {
                 errorBySessionID.removeValue(forKey: session.id)
             }
         } catch { updateProviderActionError(error, for: session.id) }
     }
 
-    // MARK: Model and effort before a task connects
-
-    /// The provider controls a task's composer shows. A Claude task whose runtime has not reported
-    /// its model shows the one it will use — its own choice, else its account's settings, else
-    /// Claude Code's default — named from the list Claude Code last advertised, and can choose
-    /// from that list without connecting.
     func composerProviderCapabilities(for session: SessionRecord) -> ProviderCapabilityState? {
         var state = composerCapabilities(for: session)
         if session.harness == .claudeCode, !store.isTemporary(session.id) {
@@ -5847,8 +5167,6 @@ final class AppModel {
         return state
     }
 
-    /// Follows Settings' context limit for Claude Code tasks from now on, so a task's Default says the
-    /// limit it now stands for, here and on a paired device. A task's runtime reads it when it starts.
     func followClaudeContextLimit() {
         guard claudeContextLimitObserver == nil else { return }
         nonisolated(unsafe) let watched = preferences
@@ -5856,7 +5174,6 @@ final class AppModel {
             forName: UserDefaults.didChangeNotification, object: watched, queue: nil
         ) { [weak self] _ in
             Task { @MainActor in
-                // Any setting posts this; only this one changes anything here.
                 let limit = ClaudeContextLimitPreference.tokens(in: watched)
                 guard let self, limit != self.claudeDefaultContextLimit else { return }
                 self.claudeDefaultContextLimit = limit
@@ -5868,11 +5185,8 @@ final class AppModel {
     private func composerCapabilities(for session: SessionRecord) -> ProviderCapabilityState? {
         let live = providerCapabilitiesBySessionID[session.id]
         if session.harness == .antigravityCLI {
-            // An attached task reads its own list as it attaches (`refreshConversationStatus`).
             guard !isAttached(session.id),
                   live?.selectors.contains(where: { $0.id == StructuredHeadlessOptionID.model }) != true else { return live }
-            // Before Antigravity lists its models (the task has not attached in this run), the menu
-            // names the task's own choice. Opening the menu reads the account catalog.
             var state = live ?? .empty
             var catalog = modelCatalogs.antigravity
             let choice = TaskSuggestionStartOptions.modelChoice(from: session.providerOptions, harness: .antigravityCLI)
@@ -5901,9 +5215,6 @@ final class AppModel {
         return state
     }
 
-    /// The Codex controls a task's composer shows. Before the App Server reports its own, the
-    /// model list is the one it last gave for this account, and the model is the task's own
-    /// choice, else the one its thread last reported, else `config.toml`'s, else the list's default.
     func composerCodexCapabilities(for session: SessionRecord) -> CodexCapabilityState {
         var state = codexCapabilitiesBySessionID[session.id] ?? .empty
         guard session.harness == .codex else { return state }
@@ -5911,8 +5222,6 @@ final class AppModel {
         state.permissionConfig = modelCatalogs.defaults(for: .codex, connection: session.connection,
                                                         scope: session.environmentScope, workspaceURL: nil)?
             .codexPermissions ?? CodexPermissionConfig()
-        // The task's saved mode shows before the runtime lists its presets; the adapter already
-        // sends it from the task's launch options.
         if !state.modes.contains(where: { $0.id == state.selectedModeID }),
            let saved = CodexCollaborationPreset.restored(from: session.providerOptions) {
             if state.modes.isEmpty { state.modes = [saved] }
@@ -5929,16 +5238,12 @@ final class AppModel {
         return state
     }
 
-    /// Rereads the settings files that name a task's default model. Files only: no runtime starts.
     func prepareComposerModel(for session: SessionRecord) async {
         guard session.harness == .claudeCode || session.harness == .codex else { return }
         await modelCatalogs.refreshDefaults(for: session.harness, connection: session.connection,
             scope: session.environmentScope, workspaceURL: session.workspaceURL)
     }
 
-    /// A model or effort chosen for a Claude task that has not connected is kept with the task and
-    /// applied when it starts: the model as its launch flag, the effort as soon as it connects,
-    /// before the turn it connects for. Nothing starts now.
     private func chooseClaudeModelBeforeAttach(_ id: String, value: String, for session: SessionRecord) async {
         guard let current = store.sessions.first(where: { $0.id == session.id }) else { return }
         let catalog = modelCatalogs.claudeModels(for: current.connection)
@@ -5951,7 +5256,6 @@ final class AppModel {
         guard let chosen = ClaudeComposerModelProjection.choosing(id, value: value, model: model, effort: kept,
                                                                   catalog: catalog) else { return }
         do {
-            // Choosing only an effort leaves the model to the account's settings, as before.
             if id == ClaudeLaunchOption.model {
                 try await store.updateProviderOption(id: current.id, optionID: ClaudeLaunchOption.model, value: chosen.model)
             }
@@ -5961,8 +5265,6 @@ final class AppModel {
         } catch { updateProviderActionError(error, for: current.id) }
     }
 
-    /// A model chosen for a Codex task that has not connected is kept with the task; connecting
-    /// restores it before the turn it connects for, which then carries it in `turn/start`.
     private func chooseCodexModelBeforeAttach(_ selection: CodexModelSelection, for session: SessionRecord) async {
         guard let current = store.sessions.first(where: { $0.id == session.id }),
               let model = modelCatalogs.codexModels(for: current.connection).first(where: { $0.model == selection.model }),
@@ -5986,7 +5288,6 @@ final class AppModel {
                                    environmentScope: session.environmentScope)
     }
 
-    /// Concurrent menus and account listings await the same turn-free read.
     func refreshModelsIfStale(harness: HarnessKind, runtimeURL: URL, connection: ProviderConnection?,
                               workspaceURL: URL?, environmentScope: SessionEnvironmentScope = .native) async {
         guard harness == .codex || harness == .claudeCode || harness == .antigravityCLI else { return }
@@ -5999,12 +5300,15 @@ final class AppModel {
     func loadNewTaskModels(harness: HarnessKind, runtimeURL: URL, connection: ProviderConnection?,
                            workspaceURL: URL?, environmentScope: SessionEnvironmentScope = .native) async {
         guard !isVisualFixture else { return }
+        if let connection {
+            await connections.inspectRegistrations(for: harness, runtimeSelections: runtimeSelections, useRecent: true)
+            guard connections.duplicateOwners[connection.id] == nil, !connections.heldAccountReads.contains(connection.id) else { return }
+        }
         do { try connection?.validate(for: harness) } catch { return }
         switch harness {
         case .claudeCode:
             let adapter = await registry.adapter(for: .claudeCode, executableURL: runtimeURL,
                                                  environmentScope: .native, connection: connection)
-            // A new task with no folder yet still lists its models; a session with no turn writes nothing.
             guard (try? await adapter.probeRuntime()) != nil,
                   let handle = try? await adapter.createSession(CreateHarnessSessionRequest(
                       localSessionID: UUID(), workspaceURL: workspaceURL ?? FileManager.default.homeDirectoryForCurrentUser,
@@ -6029,8 +5333,6 @@ final class AppModel {
                 modelCatalogs.recordCodex(models, for: connection)
             }
         case .antigravityCLI:
-            // `agy models` sends no prompt and, unlike a session, leaves no conversation in the CLI's
-            // store. A task that attaches reports the same names (`rememberAdvertisedModels`).
             let executable = await registry.startedExecutable(for: .antigravityCLI, requested: runtimeURL)
             let folder = workspaceURL ?? FileManager.default.homeDirectoryForCurrentUser
             guard case let .success(output) = await StructuredHeadlessAdapter.runCatalogCommand(
@@ -6054,7 +5356,6 @@ final class AppModel {
         }
     }
 
-    /// Why a session did not take the model asked of it, with the models it offers instead.
     func modelRefusal(_ error: any Error, provider: any ProviderCapabilityProviding,
                       handle: HarnessSessionHandle) async -> String {
         let offered = (try? await provider.providerCapabilities(for: handle))?.selectors
@@ -6078,20 +5379,16 @@ final class AppModel {
     }
 
     func shutdown() async {
-        // The quit has written down what was still in line; nothing more begins, and the timers
-        // that would continue a task stop. Before the first suspension, where a start window that
-        // just passed would otherwise begin the next task in line.
+        memorySaverState.runtimesOfReplacedCLIs.removeAll()
         continuations.shutdown()
         scheduledTasks.stop()
         stopFollowingAccountMoves()
-        // Before their runtimes close: the subagents the quit cuts off, kept for their callers.
         interruptAgentRunsForQuit()
         await sessionTools.keptRunWriter.flushed()
         await endSideChatsForQuit()
         sessionJobReads.values.forEach { $0.cancel() }
         sessionJobReads.removeAll()
         routingEvaluationLoop?.cancel()
-        // What waits for room stays written down and waits again at the next launch.
         sessionTools.admissionLoop?.cancel()
         resourceMonitor.stop()
         pullRequests.stop()
@@ -6100,8 +5397,6 @@ final class AppModel {
         taskWorkspaces.persistNow()
         splits.persistNow()
         await StateFileWriter.shared.flushed()
-        // The devices Yardlet started stop with it, as the harness processes it started do, and the copies it made
-        // go, their tabs attaching the originals again, which is saved once more.
         await simulators.stopForQuit()
         taskWorkspaces.persistNow()
         let attachments = handlesBySessionID.compactMap { localSessionID, handle in
@@ -6143,8 +5438,6 @@ final class AppModel {
         adaptersBySessionID.removeAll()
         codexPresentations.removeAll()
         codexHistorySelectionBySessionID.removeAll()
-        // Each Codex thread's reading snapshot is worked out off the main thread, as it is written:
-        // a long thread takes a while to flatten, and quitting held the main thread for every one.
         let codexSnapshots = await Task.detached(priority: .userInitiated) {
             codexStates.filter { $0.value.thread != nil }
                 .mapValues { CodexTranscriptSnapshotProjection.entries(from: $0) }
@@ -6152,8 +5445,6 @@ final class AppModel {
         for (id, entries) in codexSnapshots {
             if entries.isEmpty { transcriptSnapshots.removeSoon(for: id) } else { transcriptSnapshots.saveSoon(entries, for: id) }
         }
-        // Every reading snapshot is saved before quitting goes on. Nothing above is left to
-        // publish another one: the streams and publications that would were cancelled first.
         await transcriptSnapshots.flushed()
 
         for (adapter, handle) in attachments {
@@ -6162,23 +5453,17 @@ final class AppModel {
         await registry.invalidateAll()
     }
 
-    /// Moves a task chosen to move now to `connection` (`AccountChange.chosen`), and shows a refusal on the
-    /// task. Nothing is done for a task in a turn or one that changed since it was read.
     func switchAccount(to connection: ProviderConnection, for session: SessionRecord) async {
         guard let current = store.sessions.first(where: { $0.id == session.id }),
               !isHeld(current, by: TaskBlocker.holdingOffRuntimeUse),
               current.connection == session.connection, current.providerSessionID == session.providerSessionID,
               current.status != .running, current.status != .waitingForApproval,
-              connection != current.connection, TaskAccountSwitch.allows(connection, for: current) else { return }
+              TaskAccountSwitch.binding(for: connection) != current.connection,
+              TaskAccountSwitch.allows(connection, for: current, defaultHome: connections.codexDefaultHome) else { return }
         do { try await changeAccount(of: current, to: connection, .chosen) }
         catch { errorBySessionID[current.id] = error.localizedDescription }
     }
 
-    /// Moves a task to another account that keeps its conversations (`TaskAccountSwitch`): the one way its
-    /// account changes, in the way of whoever moves it (`AccountChange`). The provider session, storage scope
-    /// and history stay. Moving closes the task's runtime, and what ran in it ends with it, so whether the task
-    /// may move now is the caller's to ask first (`accountMoveBlocker`). A runtime that cannot start under the
-    /// new account shows on the task; the move stands.
     func changeAccount(of task: SessionRecord, to connection: ProviderConnection, _ change: AccountChange) async throws {
         var held = false
         defer { if held { endAccountSwitch(of: task.id) } }
@@ -6186,8 +5471,15 @@ final class AppModel {
             guard beginAccountSwitch(of: task.id) else { throw ProviderConnectionError.invalidBinding }
             held = true
         }
+        if task.harness == .codex {
+            guard change != .automatic, !store.isTemporary(task.id), !isHeld(task, by: [.edit, .conversationChange, .runtimeStarting]),
+                  connection == TaskAccountSwitch.defaultCodex || connections.connections.contains(connection),
+                  TaskAccountSwitch.allows(connection, for: task, defaultHome: connections.codexDefaultHome)
+            else { throw ProviderConnectionError.invalidBinding }
+        }
+        guard connections.duplicateOwners[connection.id] == nil else { throw ProviderConnectionError.invalidBinding }
         if change == .chosen { try hold() }
-        if change != .withinAccount { _ = try await taskReadyToResume(task, under: connection) }
+        if change == .automatic || change == .chosen { _ = try await taskReadyToResume(task, under: connection) }
         guard let current = store.sessions.first(where: { $0.id == task.id }), current.connection == task.connection,
               current.providerSessionID == task.providerSessionID,
               change != .automatic || canMoveAutomatically(current) && settlesForAccountMove(current)
@@ -6197,27 +5489,27 @@ final class AppModel {
         let armed = continuations.usageLimitAutoContinue[current.id]
         try await rebind(current, to: connection)
         guard let updated = store.sessions.first(where: { $0.id == current.id }) else { return }
-        if change == .withinAccount {
-            // The same account's limits: a continue armed at their reset goes on from the new folder.
+        if change == .removal(sameAccount: true) {
             if let armed {
                 continuations.setUsageLimitAutoContinue(true, resetsAt: armed.resetsAt, armedBy: armed.armedBy, for: updated)
             }
         } else {
-            // The task goes on under the new account, not at the old one's reset, and the old one's warning and
-            // limits say nothing about the new one.
             continuations.cancelUsageLimitAutoContinue(for: current.id)
             rateLimitWarningBySessionID.removeValue(forKey: current.id)
             codexStatusBySessionID.removeValue(forKey: current.id)
         }
         guard change == .chosen || hadRuntime else { return }
         do { try await attach(updated, resumesExistingSession: updated.providerSessionID != nil) }
-        catch { errorBySessionID[current.id] = error.localizedDescription }
+        catch {
+            if current.harness == .codex, matchingSession(updated) != nil {
+                await detachRuntime(of: current.id, reason: .accountChange)?.value
+                try await store.updateConnection(id: current.id, connection: current.connection)
+                throw error
+            }
+            errorBySessionID[current.id] = error.localizedDescription
+        }
     }
 
-    /// The task as it resumes under `connection`: that account's own login must be signed in first, as
-    /// the task's CLI reports it. The CLI asked is the one the task will start, its harness's current
-    /// runtime, and the row is pointed at it first, as before an attach (`sessionWithCurrentRuntime`).
-    /// With no runtime there, the refusal names the missing path, as an attach's does.
     func taskReadyToResume(_ task: SessionRecord, under connection: ProviderConnection) async throws -> SessionRecord {
         try connection.validate(for: task.harness)
         let task = await sessionWithCurrentRuntime(task)
@@ -6225,53 +5517,79 @@ final class AppModel {
         guard ExecutableLookup.current.isProgram(runtime) else {
             throw HarnessAdapterError.runtimeNotFound(runtime)
         }
+        if task.harness == .codex {
+            try await confirmCodexLogin(connection)
+            return task
+        }
         let status = try await AccountCommandRunner.run(executableURL: runtime,
             arguments: ["auth", "status"], environment: RuntimeProcessEnvironment.accountCommand(for: .claudeCode, connection: connection))
         guard HarnessAccountBroker.commandAccountState(for: .claudeCode, result: status) == .signedIn
         else { throw ProviderConnectionError.signedOut }
+        guard connections.snapshots[connection.id]?.state != .paymentRequired else { throw ProviderConnectionError.paymentRequired }
         return task
     }
 
-    /// Closes an idle task's runtime and binds it to another account that keeps the same conversations
-    /// (`TaskAccountSwitch`). The provider session, storage scope and history stay; the caller holds
-    /// `switchingAccounts` for the task and starts its runtime again if it wants one.
+    private func confirmCodexLogin(_ connection: ProviderConnection) async throws {
+        let target = TaskAccountSwitch.binding(for: connection)
+        let choice = connections.choice(for: .codex, connection: target)
+        if connections.needsSubscriptionRecheck(for: .codex, connection: target) {
+            throw ProviderConnectionError.paymentRequired
+        }
+        await connections.check(choice, policy: .refresh, runtimeSelections: runtimeSelections)
+        let checked = connections.choice(for: .codex, connection: target)
+        if checked.snapshot?.state == .paymentRequired { throw ProviderConnectionError.paymentRequired }
+        guard checked.snapshot?.state == .signedIn else { throw ProviderConnectionError.signedOut }
+        guard checked.canSelect, connections.readingStatus(for: checked) == .current else {
+            throw ProviderConnectionError.invalidBinding
+        }
+    }
+
     private func rebind(_ current: SessionRecord, to connection: ProviderConnection) async throws {
         func stillIdle() -> Bool {
             guard let value = store.sessions.first(where: { $0.id == current.id }) else { return false }
+            if current.harness == .codex {
+                let binding = TaskAccountSwitch.binding(for: connection)
+                guard binding.map({ connections.connections.contains($0) && !connections.isMovingAway($0) }) ?? true,
+                      connections.choice(for: .codex, connection: binding).snapshot?.state == .signedIn,
+                      !store.sessions.contains(where: { $0.id != current.id && $0.harness == .codex
+                          && $0.providerSessionID == current.providerSessionID && $0.connection?.id == binding?.id
+                          && $0.environmentScope == current.environmentScope }) else { return false }
+            }
             return value.connection == current.connection && value.providerSessionID == current.providerSessionID
                 && value.environmentScope == current.environmentScope && value.runtimeExecutableURL == current.runtimeExecutableURL
                 && value.workspaceURL == current.workspaceURL && value.status != .running && value.status != .waitingForApproval
         }
-        guard stillIdle(), TaskAccountSwitch.allows(connection, for: current) else {
+        guard stillIdle(), TaskAccountSwitch.allows(connection, for: current, defaultHome: connections.codexDefaultHome) else {
             throw ProviderConnectionError.invalidBinding
+        }
+        let homes = TaskAccountSwitch.homes(for: current, target: connection, defaultHome: connections.codexDefaultHome)
+        if let (source, _) = homes, let runtime = attachedRuntime(for: current.id) {
+            let codex = runtime.adapter as? CodexAdapter ?? (runtime.adapter as? YHPCodexCompatibilityAdapter)?.codexAdapter
+            try await codex?.releaseWriter(runtime.handle)
+            do {
+                try await CodexAccountRollout.waitForWriter(threadID: runtime.handle.providerSessionID, in: source)
+            } catch {
+                await detachRuntime(of: current.id, reason: .accountChange)?.value
+                throw error
+            }
         }
         await detachRuntime(of: current.id, reason: .accountChange)?.value
-        guard stillIdle() else {
-            throw ProviderConnectionError.invalidBinding
+        guard stillIdle() else { throw ProviderConnectionError.invalidBinding }
+        if current.harness == .codex {
+            guard let threadID = current.providerSessionID, let (source, destination) = homes else {
+                throw ProviderConnectionError.invalidBinding
+            }
+            try await Task.detached(priority: .userInitiated) {
+                try CodexAccountRollout.copy(threadID: threadID, from: source, to: destination)
+            }.value
+            guard stillIdle() else { throw ProviderConnectionError.invalidBinding }
         }
-        try await store.updateConnection(id: current.id, connection: connection)
+        try await store.updateConnection(id: current.id, connection: TaskAccountSwitch.binding(for: connection))
     }
 
-    /// Takes a task's runtime off it. This is the one way a task loses its runtime, whatever the
-    /// reason (`RuntimeDetachReason`), so that nothing the runtime held outlives it in Yardlet:
-    ///
-    /// - the tasks relaying its events, its Codex state and its queue stop;
-    /// - unless the conversation goes or is replaced with the runtime, the messages the provider held
-    ///   unread come back to Yardlet's queue, a Codex thread's open turn is closed and saved, and
-    ///   what still ran in the process (a background command, an agent) reads as stopped: left
-    ///   running, such a row would keep an account move, and the messages behind it, waiting forever;
-    /// - the runtime is closed, and its adapter leaves the registry once no task uses it. It may have
-    ///   ended its process for good (a Codex App Server stops with its last task), so the next start
-    ///   makes a new one, as after archiving.
-    ///
-    /// The close runs after this returns and is what is returned: the task's next start waits for it
-    /// (`startRuntime`), since it clears the task's state in the adapter, and a caller that goes on
-    /// with the task waits for it too. Nil when the task had no runtime; its conversation is settled
-    /// all the same. The coordination log says which runtime went and why.
     @discardableResult
     func detachRuntime(of id: UUID, reason: RuntimeDetachReason,
                        finalCodexState: CodexTaskState? = nil) -> Task<Void, Never>? {
-        // A stream that ended is the event task itself, which goes on to finish.
         let events = eventTasksBySessionID.removeValue(forKey: id)
         if reason != .streamEnded { events?.cancel() }
         codexPresentationTasks.removeValue(forKey: id)?.cancel()
@@ -6292,6 +5610,7 @@ final class AppModel {
         }
         runtimesWithoutSuggestions.remove(id)
         suggestionRestarts.remove(id)
+        memorySaverState.runtimesOfReplacedCLIs.removeValue(forKey: id)
         guard let adapter = adaptersBySessionID.removeValue(forKey: id),
               let handle = handlesBySessionID.removeValue(forKey: id) else { return nil }
         coordinationLog.record(.init(event: "runtime-detached", task: id.uuidString,
@@ -6309,22 +5628,12 @@ final class AppModel {
         return closing
     }
 
-    /// Moves every task on a saved Claude account, archived ones included, to another of the same
-    /// account's folders (`ProviderConnectionStore.taskMoveTargets`), then takes the account off the
-    /// list. Each listed task changes as Choose account changes it, without being started: one with a
-    /// runtime gets it back under the target's login, one without starts there at its next turn. A task
-    /// in a turn, waiting for an answer, or with messages on their way moves once that is over. A task
-    /// that cannot move stays on the account, and then the account stays on the list with the reason.
-    /// Nothing is moved unless the target's own CLI reports it signed in to the same account. From
-    /// then on new tasks and the schedules that named the account start on the target, and a quit
-    /// leaves the move to the next launch (`continueAccountTaskMoves`).
     func moveTasks(from source: ProviderConnection, to target: ProviderConnection) async {
         guard connections.connections.contains(where: { $0.id == source.id }), !movingAccounts.contains(source.id),
               connections.taskMoveTargets(for: source).contains(target) else { return }
         await continueTaskMove(from: source, to: target)
     }
 
-    /// Goes on with each move of an account's tasks that the last quit cut off.
     func continueAccountTaskMoves() {
         for (id, move) in connections.taskMoves where !movingAccounts.contains(id) {
             guard let source = connections.connections.first(where: { $0.id == id }) else { continue }
@@ -6335,51 +5644,63 @@ final class AppModel {
     private func continueTaskMove(from source: ProviderConnection, to target: ProviderConnection) async {
         guard movingAccounts.insert(source.id).inserted else { return }
         defer { movingAccounts.remove(source.id) }
-        // A move the last launch left underway keeps new tasks off the account while its target is
-        // checked again.
         let underway = connections.taskMoves[source.id].map { $0.isUnderway && $0.target == target } ?? false
-        connections.noteTaskMove(AccountTaskMove(target: target, isConfirmed: underway), for: source.id)
+        let expected = underway ? connections.taskMoves[source.id]?.expectedAccount : connections.accountKey(for: target)
+        connections.noteTaskMove(AccountTaskMove(target: target, isConfirmed: underway, expectedAccount: expected), for: source.id)
+        func validateTarget() throws {
+            guard connections.taskMoves[source.id]?.target == target, let expected,
+                  connections.accountKey(for: target) == expected, connections.canMoveTasks(from: source, to: target)
+            else { throw ProviderConnectionError.invalidBinding }
+        }
         do {
-            try target.validate(for: target.harness)
+            try TaskAccountSwitch.binding(for: target)?.validate(for: target.harness)
             guard let runtime = runtimeSelections.selectedURL(for: target.harness) else {
                 throw HarnessAdapterError.capabilityUnavailable(L10n.string("Runtime unavailable"))
             }
-            let status = try await AccountCommandRunner.run(executableURL: runtime, arguments: ["auth", "status"],
-                environment: RuntimeProcessEnvironment.accountCommand(for: target.harness, connection: target))
-            guard HarnessAccountBroker.commandAccountState(for: target.harness, result: status) == .signedIn
-            else { throw ProviderConnectionError.signedOut }
-            guard connections.isSameAccount(HarnessAccountBroker.claudeAccountIdentity(from: status.output), as: source)
-            else { throw ProviderConnectionError.invalidBinding }
+            if target.harness == .codex {
+                try await confirmCodexLogin(target)
+            } else {
+                let status = try await AccountCommandRunner.run(executableURL: runtime, arguments: ["auth", "status"],
+                    environment: RuntimeProcessEnvironment.accountCommand(for: target.harness, connection: target))
+                guard HarnessAccountBroker.commandAccountState(for: target.harness, result: status) == .signedIn
+                else { throw ProviderConnectionError.signedOut }
+                guard connections.isSameAccount(HarnessAccountBroker.claudeAccountIdentity(from: status.output), as: target)
+                else { throw ProviderConnectionError.invalidBinding }
+            }
             if store.archivedSessions == nil { try await store.loadArchivedSessions() }
+            guard !Task.isCancelled else { return }
+            try validateTarget()
         } catch {
             connections.noteTaskMove(AccountTaskMove(target: target, failure: error.localizedDescription), for: source.id)
             return
         }
-        connections.beginTaskMove(from: source, to: target)
+        guard let expected else { return }
+        let change = AccountChange.removal(sameAccount: expected == connections.accountKey(for: source))
+        connections.beginTaskMove(from: source, to: target, expectedAccount: expected)
         scheduledTasks.moveAccount(source.id, to: target.id)
         var failures: [UUID: String] = [:]
         while true {
-            // Taken off the list by hand meanwhile, or its target was: the tasks left keep their own
-            // copy of the binding. A cancelled move goes on at the next launch.
             guard connections.taskMoves[source.id]?.target == target, !Task.isCancelled else { return }
             let look = ContinuousClock.now
             var waiting: [UUID] = []
             for record in store.archivedSessions ?? [] where record.session.connection?.id == source.id
                 && failures[record.id] == nil {
                 guard !unarchivingSessionIDs.contains(record.id) else { waiting.append(record.id); continue }
-                do { try await store.updateArchivedConnection(id: record.id, connection: target) }
-                catch { failures[record.id] = error.localizedDescription }
+                do {
+                    try validateTarget()
+                    try await moveArchivedTask(record, to: target)
+                } catch { failures[record.id] = error.localizedDescription }
             }
-            for task in store.sessions where task.connection?.id == source.id && failures[task.id] == nil {
+            for task in store.listedSessions where task.connection?.id == source.id && failures[task.id] == nil {
                 guard settlesForAccountMove(task) else { waiting.append(task.id); continue }
-                do { try await changeAccount(of: task, to: target, .withinAccount) }
-                catch { failures[task.id] = error.localizedDescription }
+                do {
+                    try validateTarget()
+                    try await moveListedTask(task, to: target, change)
+                } catch { failures[task.id] = error.localizedDescription }
             }
             guard !waiting.isEmpty else { break }
-            connections.noteTaskMove(AccountTaskMove(target: target, waiting: waiting.count, isConfirmed: true),
+            connections.noteTaskMove(AccountTaskMove(target: target, waiting: waiting.count, isConfirmed: true, expectedAccount: expected),
                                      for: source.id)
-            // Each task still working wakes the move as what holds it lets go; one that starts its turn now looks
-            // again when the turn ends.
             await taskWaits.wait(for: waiting, since: look, spacing: taskWaitTiming.moveSpacing,
                                  fallback: taskWaitTiming.moveFallback)
         }
@@ -6390,63 +5711,82 @@ final class AppModel {
             return
         }
         do {
-            // A schedule made meanwhile by a task still on the account named it too.
+            try validateTarget()
             scheduledTasks.moveAccount(source.id, to: target.id)
-            try connections.remove(source)
+            try await connections.remove(source, runtimeSelections: runtimeSelections)
         } catch {
             connections.noteTaskMove(AccountTaskMove(target: target, failure: error.localizedDescription), for: source.id)
         }
     }
 
-    /// The tasks on a saved account, archived ones included, for confirming its removal.
+    private func moveListedTask(_ task: SessionRecord, to target: ProviderConnection, _ change: AccountChange) async throws {
+        guard task.harness == .codex, task.providerSessionID == nil, handlesBySessionID[task.id] == nil else {
+            return try await changeAccount(of: task, to: target, change)
+        }
+        guard settlesForAccountMove(task), beginAccountSwitch(of: task.id) else { throw ProviderConnectionError.invalidBinding }
+        defer { endAccountSwitch(of: task.id) }
+        guard let current = store.sessions.first(where: { $0.id == task.id }), current.connection == task.connection,
+              current.providerSessionID == nil, handlesBySessionID[task.id] == nil
+        else { throw ProviderConnectionError.invalidBinding }
+        try await store.updateConnection(id: task.id, connection: TaskAccountSwitch.binding(for: target))
+    }
+
+    private func moveArchivedTask(_ record: ArchivedSessionRecord, to target: ProviderConnection) async throws {
+        let session = record.session
+        if session.harness == .codex, let thread = session.providerSessionID {
+            let binding = TaskAccountSwitch.binding(for: target)
+            func sharesThread(_ other: SessionRecord) -> Bool {
+                other.id != record.id && other.harness == .codex && other.providerSessionID == thread
+                    && other.connection?.id == binding?.id && other.environmentScope == session.environmentScope
+            }
+            guard !store.sessions.contains(where: sharesThread),
+                  !(store.archivedSessions ?? []).contains(where: { sharesThread($0.session) }),
+                  let (source, destination) = TaskAccountSwitch.homes(for: session, target: target,
+                                                                      defaultHome: connections.codexDefaultHome)
+            else { throw ProviderConnectionError.invalidBinding }
+            let archived = record.isProviderArchived
+            try await Task.detached(priority: .userInitiated) {
+                try CodexAccountRollout.copy(threadID: thread, from: source, to: destination, archived: archived)
+            }.value
+            guard !unarchivingSessionIDs.contains(record.id),
+                  store.archivedSessions?.first(where: { $0.id == record.id })?.session.connection == session.connection
+            else { throw ProviderConnectionError.invalidBinding }
+        }
+        try await store.updateArchivedConnection(id: record.id, connection: TaskAccountSwitch.binding(for: target))
+    }
+
     func accountTasks(on connection: ProviderConnection) -> AccountTaskCount {
-        let listed = store.sessions.filter { $0.connection?.id == connection.id }
+        let listed = store.listedSessions.filter { $0.connection?.id == connection.id }
         return AccountTaskCount(listed: listed.count,
             archived: (store.archivedSessions ?? []).count(where: { $0.session.connection?.id == connection.id }),
             working: listed.count(where: Self.isWorking))
     }
 
-    /// Something that can hold the task (`TaskBlocker`) may have let it go: what waits on it looks again
-    /// (`TaskWaits`). `urgent` for what ends at one moment (a turn, a change of the task, a shell command), so a
-    /// task that waits to move goes before another message can start a turn; a change that comes often (the
-    /// conversation) waits for the waiter's spacing.
     func taskMayHaveSettled(_ id: UUID, urgent: Bool = true) {
         taskWaits.wake(id, urgent: urgent)
     }
 
-    /// A subagent's state, or a child task's start, that the session tools keep may have let a task go.
     private func watchSessionTools() {
         sessionTools.taskMayHaveSettled = { [weak self] id in self?.taskMayHaveSettled(id) }
     }
 
-    /// Whether a task's account can change now, closing its runtime if it has one: nothing a move waits
-    /// for holds it (`TaskBlocker.accountMoveWait`). With `heldMessagesGoAfter`, the messages and shell
-    /// output Yardlet holds go after the move instead, on the new account; only those the provider holds
-    /// or one being sent are waited for.
     func settlesForAccountMove(_ session: SessionRecord, heldMessagesGoAfter: Bool = false) -> Bool {
         accountMoveBlocker(of: session, heldMessagesGoAfter: heldMessagesGoAfter) == nil
     }
 
-    /// The first thing that keeps a task's account from changing now (`settlesForAccountMove`), or nil.
     func accountMoveBlocker(of session: SessionRecord, heldMessagesGoAfter: Bool = false) -> AccountMoveBlocker? {
         firstBlocker(of: session, among: TaskBlocker.accountMoveWaits(heldMessagesGoAfter: heldMessagesGoAfter))?
             .accountMoveWait(heldMessagesGoAfter: heldMessagesGoAfter)
     }
 
-    /// The first of `kinds`, in their order, that holds the task now, or nil. Only those asked for are read, and
-    /// none after the first that holds: some read the whole conversation, and a wait asks again each time
-    /// something that holds the task may have let it go.
     func firstBlocker(of session: SessionRecord, among kinds: [TaskBlocker]) -> TaskBlocker? {
         kinds.first { blocks(session, $0) }
     }
 
-    /// Whether any of `kinds` holds the task now (`firstBlocker(of:among:)`).
     func isHeld(_ session: SessionRecord, by kinds: [TaskBlocker]) -> Bool {
         firstBlocker(of: session, among: kinds) != nil
     }
 
-    /// Begins a change of the task's conversation (`TaskBlocker.conversationChange`): an edited message sent, a
-    /// Codex command, review or retried turn, files restored. False while another is under way.
     func beginConversationChange(of id: UUID) -> Bool {
         sessionMutations.insert(id).inserted
     }
@@ -6456,24 +5796,15 @@ final class AppModel {
         sendWhatAChangeHeld(in: id)
     }
 
-    /// Begins a change of the task's account (`TaskBlocker.accountSwitch`), or holds the task as one does while its
-    /// runtime starts again for a context limit. False while another is under way.
     func beginAccountSwitch(of id: UUID) -> Bool {
         switchingAccounts.insert(id).inserted
     }
 
-    /// What the switch held is sent by whoever switched, in its order: a move after a turn sends it once it moved
-    /// (`TaskContinuationCoordinator.completeAccountSwitch`), and a continue after a limit sends its own message
-    /// first, which what waited for the continue follows.
     func endAccountSwitch(of id: UUID) {
         switchingAccounts.remove(id)
         taskMayHaveSettled(id)
     }
 
-    /// A change of the conversation, which held off Yardlet's sends (`TaskBlocker.holdsOffSends`), ended: what waits
-    /// on the task looks again, and what Yardlet holds to send goes as at the end of a turn, unless something else
-    /// still holds it. Nothing else would send it before the task's next turn ends. Queued messages go only from a
-    /// task that is ready, as after a turn; a change that started a turn leaves them for that turn's end.
     private func sendWhatAChangeHeld(in id: UUID) {
         taskMayHaveSettled(id)
         if store.sessions.first(where: { $0.id == id })?.status == .ready { scheduleFollowUpDrain(for: id) }
@@ -6504,7 +5835,7 @@ final class AppModel {
         case .accountSwitch: switchingAccounts.contains(id)
         case .change:
             forkingSessions.contains(id) || restartingSessions.contains(id) || openingSideChats.contains(id)
-                || unarchivingSessionIDs.contains(id) || recreatingTaskWorktrees.contains(id)
+                || unarchivingSessionIDs.contains(id) || recoveringTaskFolders.contains(id)
         case .runtimeStarting: runtimeStarts[id] != nil
         case .startingAsChild: sessionTools.isQueued(id) || sessionTools.starting.contains(id)
         case .cutOffTurn: continuations.continuesCutOffTurn(id)
@@ -6513,49 +5844,36 @@ final class AppModel {
         }
     }
 
-    /// Saved accounts a task stopped by a plan limit can continue under (the ones that share its
-    /// conversation history), with the most limit left first and unchecked ones last.
     func usageLimitAccounts(for session: SessionRecord) -> [ProviderConnection] {
         guard let current = store.sessions.first(where: { $0.id == session.id }) else { return [] }
         return AccountListProjection.choices(.continueAfterLimit(current), store: connections)
-            .compactMap { $0.connection == current.connection ? nil : $0.connection }
+            .compactMap { $0.connection == current.connection ? nil : $0.switchTarget }
     }
 
-    /// What a limit card's "Continue with another account" opens: the task's account list.
     func usageLimitAccountOptions(for session: SessionRecord) -> UsageLimitAccounts {
         let current = store.sessions.first { $0.id == session.id } ?? session
         return UsageLimitAccounts(session: current, store: connections, runtimeSelections: runtimeSelections,
             others: usageLimitAccounts(for: current))
     }
 
-    /// Rereads the offered accounts' limits unless a check confirmed them within the last minute,
-    /// as the account list does when it opens. Only the CLI's own status and usage requests run.
     func refreshUsageLimitAccounts(for session: SessionRecord) async {
         let offered = usageLimitAccounts(for: session)
         guard !offered.isEmpty else { return }
-        await connections.check(defaultsOf: [], savedOf: [session.harness], connectionIDs: Set(offered.map(\.id)),
+        await connections.check(defaultsOf: offered.contains(TaskAccountSwitch.defaultCodex) ? [session.harness] : [],
+            savedOf: [session.harness], connectionIDs: Set(offered.map(\.id)),
             runtimeSelections: runtimeSelections)
     }
 
-    // MARK: Session jobs a running CLI holds
-
-    /// The session jobs the task's CLI holds while it runs, for its rail; none once it stopped, since
-    /// they lived in it. What exists comes from the CLI's own records read by its own rule, not from
-    /// the stream: the CLI announces no job, and its records also hold what a compaction carried over
-    /// and what it brought back on resuming, which the stream never repeats.
     func sessionJobs(of id: UUID) -> [ClaudeSessionJob] {
         handlesBySessionID[id] == nil ? [] : sessionJobsBySessionID[id] ?? []
     }
 
-    /// Every task's session jobs, for the scheduled tasks list: the tasks Yardlet runs a CLI for, in
-    /// the sidebar's order of tasks.
     var scheduledSessionJobs: [ScheduledSessionJob] {
         store.sessions.flatMap { session in
             sessionJobs(of: session.id).map { ScheduledSessionJob(session: session, job: $0) }
         }
     }
 
-    /// Reads again what the task's running CLI holds, off the main thread; one read at a time per task.
     private func readSessionJobs(of id: UUID) {
         guard let session = store.sessions.first(where: { $0.id == id }), session.harness == .claudeCode,
               let conversation = session.providerSessionID, handlesBySessionID[id] != nil else {
@@ -6577,7 +5895,6 @@ final class AppModel {
         }
     }
 
-    /// Whether the task's latest turn called a tool that makes, ends or lists a session job.
     private func latestTurnTouchedSessionJobs(_ id: UUID) -> Bool {
         for entry in (transcriptBySessionID[id] ?? []).reversed() {
             if case let .activity(activity, _) = entry.content, ClaudeSessionJobs.toolNames.contains(activity.kind) {
@@ -6588,13 +5905,8 @@ final class AppModel {
         return false
     }
 
-    // MARK: Memory saver (HarnessMemorySaver)
-
-    /// Starts the memory saver's looks at the tasks' runtimes (`checkHarnessMemory`): every minute, and at once when
-    /// macOS reports memory pressure.
     func startHarnessMemorySaver() {
         guard harnessMemorySaverTask == nil else { return }
-        // The tasks on screen now are where the first look starts from.
         noteMemorySaverScreen()
         harnessMemorySaverTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -6608,13 +5920,11 @@ final class AppModel {
         }
     }
 
-    /// Ends the runtimes `HarnessMemorySaver` picks, while the setting is on. A Codex thread with a background terminal
-    /// stays: only its attached thread says so.
     func checkHarnessMemory(now: Date = Date(), pressure: MacLoad.MemoryPressure = MacConditionReader.memoryPressure(),
                             physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory) async {
         noteMemorySaverScreen(now: now)
-        // What kept a runtime waiting to start again with suggestions may have settled since.
         for id in suggestionRestarts { await restartToSuggest(id, now: now) }
+        for (id, adapter) in memorySaverState.runtimesOfReplacedCLIs { await endReplacedRuntime(id, of: adapter) }
         guard MemorySaverPreference.isOn(in: preferences) else { return }
         let runtimes = store.sessions.compactMap { session -> HarnessMemorySaver.Runtime? in
             guard handlesBySessionID[session.id] != nil else { return nil }
@@ -6622,23 +5932,25 @@ final class AppModel {
             switch session.harness {
             case .claudeCode: kind = .claudeProcess
             case .codex: kind = .codexThread
-            default: return nil
+            default:
+                guard (adaptersBySessionID[session.id] as? any HarnessReleasedSessionReopening)?.reopensReleasedSessions == true
+                else { return nil }
+                kind = .acpSession
             }
             let idleSince = [session.updatedAt, providerActivityBySessionID[session.id], lastOnScreen[session.id],
                              runtimeStartedAt[session.id]].compactMap { $0 }.max() ?? session.updatedAt
             return HarnessMemorySaver.Runtime(task: session.id, kind: kind, idleSince: idleSince,
                                               keptBy: memorySaverKeeps(session))
         }
-        let pressureSweep = pressure >= .warning
-            && lastMemoryPressureSweep.map { now.timeIntervalSince($0) >= harnessMemorySaverTiming.pressureSpacing } ?? true
-        if pressureSweep { lastMemoryPressureSweep = now }
+        let pressureSweep = HarnessMemorySaver.pressureSweep(pressure, now: now, last: memorySaverState.lastPressureSweep,
+                                                             timing: harnessMemorySaverTiming)
+        if let pressureSweep { memorySaverState.lastPressureSweep = (now, pressureSweep) }
         for id in HarnessMemorySaver.releases(runtimes, now: now, pressureSweep: pressureSweep,
                                               physicalMemory: physicalMemory, timing: harnessMemorySaverTiming) {
             await endRuntimeToSaveMemory(id)
         }
     }
 
-    /// The tasks on screen: the window's task or split panes, the side chat each shows, and the tasks the phone shows.
     private func memorySaverOnScreenIDs() -> Set<UUID> {
         var onScreen = sessionToolOnScreenIDs().union(remoteWatchedTaskIDs)
         for id in onScreen {
@@ -6649,9 +5961,6 @@ final class AppModel {
         return onScreen
     }
 
-    /// Records which tasks are on screen: the window's task or split panes, the side chat it shows, and the tasks the
-    /// phone shows. A task that leaves the screen starts its idle time then. The harness of a task that came on screen
-    /// or left it is told, for its next-message suggestions, and a runtime started without them starts again with them.
     func noteMemorySaverScreen(now: Date = Date()) {
         let onScreen = memorySaverOnScreenIDs()
         for id in onScreen.union(memorySaverOnScreen) { lastOnScreen[id] = now }
@@ -6668,24 +5977,14 @@ final class AppModel {
         }
     }
 
-    /// What keeps an attached task's runtime whatever the memory saver's rules say, in a word for the log and tests;
-    /// nil when the saver may end it. When in doubt it keeps the runtime: the task on screen, a side chat, a turn or
-    /// its question, messages waiting to go, the harness's background shells and schedules, a server of the task or its
-    /// processes keeping a core busy (its terminal's among them), child tasks and subagents still working, and an edit,
-    /// move or continuation under way. An idle terminal does not keep it: the shell goes on without the runtime.
     func memorySaverKeeps(_ session: SessionRecord) -> String? {
         memorySaverOnScreenIDs().contains(session.id) ? "on screen" : workKeepingRuntime(of: session)
     }
 
-    /// What needs the task's runtime whether or not the task is on screen (`TaskBlocker.memorySaverWord`).
     private func workKeepingRuntime(of session: SessionRecord) -> String? {
         firstBlocker(of: session, among: TaskBlocker.keepingRuntime)?.memorySaverWord
     }
 
-    /// Ends an idle task's runtime to free its memory, as an idle runtime that ends on its own does
-    /// (`eventStreamEnded`), but the task stays ready and its next message resumes the same provider session. Nothing
-    /// is sent to the conversation. A Codex thread with a background terminal stays, and so does one whose terminals the
-    /// App Server could not list.
     func endRuntimeToSaveMemory(_ id: UUID, evenOnScreen: Bool = false,
                                 reason: RuntimeDetachReason = .memorySaver) async {
         guard let adapter = adaptersBySessionID[id], let handle = handlesBySessionID[id],
@@ -6700,32 +5999,21 @@ final class AppModel {
         } else {
             finalState = nil
         }
-        // The person may have come back to it meanwhile.
-        guard handlesBySessionID[id] == handle, let current = store.sessions.first(where: { $0.id == id }),
+        guard handlesBySessionID[id] == handle,
+              adaptersBySessionID[id].map({ ObjectIdentifier($0 as AnyObject) }) == ObjectIdentifier(adapter as AnyObject),
+              let current = store.sessions.first(where: { $0.id == id }),
               (evenOnScreen ? workKeepingRuntime(of: current) : memorySaverKeeps(current)) == nil else { return }
         await detachRuntime(of: id, reason: reason, finalCodexState: finalState)?.value
     }
 
-    // MARK: Next-message suggestions for the tasks the person looks at
-
-    /// Whether a Claude Code runtime starting now asks for next-message suggestions (the setting decides
-    /// whether any does): when its task is on screen or the person's own message starts it, as Claude
-    /// Code's terminal suggests only while its window has focus. Another task's message, a schedule, a
-    /// continuation or an account move start a task off screen without them (`restartToSuggest`).
     private func asksForSuggestionsAtLaunch(_ id: UUID) -> Bool {
         startsAskingForSuggestions.contains(id) || memorySaverOnScreenIDs().contains(id)
     }
 
-    /// Since when the person has not looked at a task, for its harness: nil while it is on screen.
     private func unseenSince(_ id: UUID) -> Date? {
         memorySaverOnScreenIDs().contains(id) ? nil : lastOnScreen[id] ?? .distantPast
     }
 
-    /// Starts again, with next-message suggestions, a Claude Code runtime that started without them, now
-    /// that its task came on screen, as a context limit restarts one: at once when nothing needs the runtime
-    /// (`workKeepingRuntime`), else once that settles, at its turn's end or the memory saver's next look,
-    /// while the task was on screen within `NextMessageSuggestionPreference.unseenWindow`. No turn starts.
-    /// Nothing starts again to turn suggestions off: a runtime keeps them until it ends.
     private func restartToSuggest(_ id: UUID, now: Date = Date()) async {
         guard suggestionRestarts.contains(id) else { return }
         let seen = memorySaverOnScreenIDs().contains(id)
@@ -6741,15 +6029,10 @@ final class AppModel {
         let marked = startsAskingForSuggestions.insert(id).inserted
         defer { if marked { startsAskingForSuggestions.remove(id) } }
         await detachRuntime(of: id, reason: .nextMessageSuggestions)?.value
-        // A message sent meanwhile has started the runtime itself. One that cannot start now is left as the memory
-        // saver leaves a task: the next message starts it and says why it could not.
         guard handlesBySessionID[id] == nil, let current = store.sessions.first(where: { $0.id == id }) else { return }
         try? await attach(current, resumesExistingSession: current.providerSessionID != nil)
     }
 
-    /// Hands the adapter Yardlet instructions for this launch or session request — the global text, then
-    /// the project's — or clears it when the setting or the project turned it off, there is no
-    /// text, or the harness has no route of its own. A chat has no project and gets the global text.
     func configureYardletInstructions(on adapter: any HarnessAdapter, harness: HarnessKind,
                                       projectID: UUID?, for id: UUID) async {
         guard let configurable = adapter as? any HarnessYardletInstructionsConfiguring else { return }
@@ -6761,8 +6044,6 @@ final class AppModel {
             instructions.delivery(forProject: projectID, routing: routingEvaluation?.routingBlock), for: id)
     }
 
-    /// Hands the adapter the Yardlet MCP server for this task's next session request, or clears it
-    /// when the setting is off, this build cannot run it, or the harness has no per-session route.
     private func configureAgentTools(on adapter: any HarnessAdapter, for session: SessionRecord) async {
         guard let configurable = adapter as? any HarnessAgentToolConfiguring else { return }
         let routed = AgentToolInjectionRoute.route(for: session.harness) != nil
@@ -6778,8 +6059,6 @@ final class AppModel {
         await configurable.setAgentToolServer(server, for: session.id)
     }
 
-    /// The connectors a task gets: its harness's own servers, with Yardlet's connected connectors
-    /// standing in for those the harness can leave out of this launch.
     func connectorScope(for session: SessionRecord) async -> ConnectorTaskScope {
         let native = ConnectorCenter.scope(for: session)
         let scope = connectorCenter?.withYardletStandIns(native) ?? native
@@ -6787,20 +6066,16 @@ final class AppModel {
         return scope
     }
 
-    /// Starts a task's runtime unless it has one. Starts of one task never overlap: one asked for while
-    /// another is under way, such as another task's message arriving as the person's own message
-    /// starts the runtime, waits for it and goes on with the runtime it started. The harness keeps
-    /// one runtime per conversation and refuses a second start of a session it holds.
     func attach(
         _ session: SessionRecord,
-        resumesExistingSession: Bool
+        resumesExistingSession: Bool,
+        workspaceRecovery: CodexWorkspaceRecovery? = nil
     ) async throws {
         while let starting = runtimeStarts[session.id] { _ = await starting.result }
-        // The start waited for may have run under the task's new account; its runtime is the task's.
         if handlesBySessionID[session.id] != nil { return }
         let start = Task { @MainActor in
             defer { runtimeStarts[session.id] = nil; taskMayHaveSettled(session.id) }
-            try await startRuntime(session, resumesExistingSession: resumesExistingSession)
+            try await startRuntime(session, resumesExistingSession: resumesExistingSession, workspaceRecovery: workspaceRecovery)
         }
         runtimeStarts[session.id] = start
         try await withTaskCancellationHandler { try await start.value } onCancel: { start.cancel() }
@@ -6808,40 +6083,30 @@ final class AppModel {
 
     private func startRuntime(
         _ session: SessionRecord,
-        resumesExistingSession: Bool
+        resumesExistingSession: Bool,
+        workspaceRecovery: CodexWorkspaceRecovery?
     ) async throws {
         guard store.sessions.contains(where: { $0.id == session.id && $0.connection == session.connection }) else {
             throw HarnessAdapterError.invalidProviderEvent(
                 L10n.string("Task was deleted during harness attach")
             )
         }
-        // The close of the task's last runtime ends before another starts: it clears the task's state in the adapter.
         if let closing = runtimeClosings[session.id] { await closing.value }
-        // An ACP agent replaying the conversation for the view (`replayACPConversation`) has its own
-        // process load it; that one ends before the task's loads the same conversation.
         if let replay = savedConversationReadTasks["acp|\(session.id)"] { await replay.value }
         if handlesBySessionID[session.id] != nil { return }
         if continuations.contextLimitRestarts[session.id] != nil { continuations.contextLimitRestarts[session.id] = nil }
-        // Two processes must not continue one Claude conversation: one another app still holds
-        // is followed read-only until it lets the conversation go, and one a gone Yardlet left is ended.
         if resumesExistingSession {
             await endLeftoverHolding(session)
             if isHeldElsewhere(session) { throw ConversationHeldElsewhere() }
         }
-        // A task of a harness Yardlet no longer lists says so, not that its saved account is wrong.
         if HarnessCatalog.retired.contains(session.harness) { throw UnsupportedHarnessAdapter.unavailable(session.harness) }
-        // A harness starts in the task's folder; one that is gone is the reason, not the launch's words.
-        if let missing = taskFolderMissing(session) { throw missing }
-        let session = await sessionWithCurrentRuntime(session)
-        // A login just read as signed out is the reason, before a CLI starts and a turn says the same.
-        // A Codex thread needs no login, and what a task reads from one still works; `submitCodex`
-        // stops its turn instead.
+        let missing = workspaceRecovery == nil ? taskFolderMissing(session) : TaskFolderMissing(workspaceURL: session.workspaceURL)
+        if let missing { throw missing }
+        let session = workspaceRecovery == nil ? await sessionWithCurrentRuntime(session) : session
         if session.harness != .codex, await isSignedOut(session.harness, connection: session.connection) {
             throw HarnessSignInRequired()
         }
-        // Opening a task is the one moment a row written before worktree origins existed may
-        // gain one, and only when its folder really is a worktree. Launch never rescans.
-        _ = try? await store.recordWorkspaceOriginIfMissing(id: session.id)
+        if workspaceRecovery == nil { _ = try? await store.recordWorkspaceOriginIfMissing(id: session.id) }
         try session.connection?.validate(for: session.harness)
         if let home = session.connection?.homePath {
             var isDirectory: ObjCBool = false
@@ -6857,16 +6122,12 @@ final class AppModel {
                     L10n.string("Task was deleted during harness attach")
                 )
             }
-            // A task's extra project roots reach the provider through its own mechanism before
-            // the thread starts or resumes. The cwd stays the task's one primary folder.
             if let rootsConfigurable = adapter as? any HarnessWorkspaceRootsConfiguring {
                 await rootsConfigurable.setAdditionalWorkspaceRoots(
                     session.additionalRootURLs,
                     for: session.id
                 )
             }
-            // A side chat leaves nothing in its harness's history where the harness can keep none:
-            // Claude Code with `--no-session-persistence`, Pi with `--no-session`.
             if store.isTemporary(session.id), let history = adapter as? any HarnessHistoryFreeSessionConfiguring {
                 _ = await history.keepNoHistory(for: session.id)
             }
@@ -6906,24 +6167,27 @@ final class AppModel {
                 }
                 try await configurable.setNewSessionID(exists ? nil : plannedID, for: session.id)
             }
-            // Options the provider reads as launch flags have to be in place before the process
-            // starts; the in-session ones are restored after the handle exists.
             let withoutSuggestions = session.harness == .claudeCode && !asksForSuggestionsAtLaunch(session.id)
             if let launchConfigurable = adapter as? any HarnessLaunchOptionConfiguring {
                 var options = session.providerOptions
                 if withoutSuggestions { options[ClaudeLaunchOption.nextMessageSuggestions] = ClaudeLaunchOption.off }
-                // Claude Code's other sessions list and message this one by the task's title of the moment.
                 if session.harness == .claudeCode {
                     options[ClaudeLaunchOption.sessionName] = store.sessions.first { $0.id == session.id }?.title
                 }
                 await launchConfigurable.setLaunchOptions(options, for: session.id)
             }
-            // The Yardlet MCP server goes in with the session request itself and nowhere else.
             await configureAgentTools(on: adapter, for: session)
             await configureYardletInstructions(on: adapter, harness: session.harness,
                                                projectID: projects.project(for: session)?.id, for: session.id)
             let handle: HarnessSessionHandle
             if resumesExistingSession, let providerSessionID = session.providerSessionID {
+                if workspaceRecovery != nil {
+                    let codex = adapter as? CodexAdapter ?? (adapter as? YHPCodexCompatibilityAdapter)?.codexAdapter
+                    await codex?.requireWorkspaceConfirmation(onNextResumeOf: session.id)
+                } else if switchingAccounts.contains(session.id), session.harness == .codex {
+                    let codex = adapter as? CodexAdapter ?? (adapter as? YHPCodexCompatibilityAdapter)?.codexAdapter
+                    await codex?.resumeTransferredThread(for: session.id)
+                }
                 handle = try await adapter.resumeSession(
                     providerSessionID: providerSessionID,
                     localSessionID: session.id,
@@ -6943,17 +6207,13 @@ final class AppModel {
                 instructionSourcesBySessionID[session.id] = sources
             }
             await rememberAdvertisedModels(from: adapter, for: session)
-            // A family that negotiates image input has settled the answer by the time the
-            // session exists. The composer reads it from the session's capability state, so it
-            // is recorded here rather than waiting for the next status refresh.
-            let negotiatedImageInput = await (adapter as? any HarnessImageInputReporting)?
-                .acceptsImageInput(for: session.id) ?? nil
+            let inputReporting = adapter as? any HarnessImageInputReporting
+            let negotiatedImageInput = await inputReporting?.acceptsImageInput(for: session.id) ?? nil
+            let negotiatedAudioInput = await inputReporting?.acceptsAudioInput(for: session.id) ?? nil
             var providerOptionRestoreErrors: [String] = []
-            // The task's model is restored with each runtime; until it is, no turn starts on another.
             modelRestoreErrors.removeValue(forKey: session.id)
             if let selection = CodexModelSelection.restored(from: session.providerOptions),
                let provider = adapter as? any CodexCapabilityProviding {
-                // Restore one atomic model/effort pair before the next queued or manual turn.
                 do {
                     _ = try await provider.selectModel(selection, for: handle)
                 } catch {
@@ -6963,7 +6223,6 @@ final class AppModel {
             }
             if !session.providerOptions.isEmpty,
                let provider = adapter as? any ProviderCapabilityProviding {
-                // The model goes first: the effort levels a model takes are read once it is chosen.
                 let ordered = session.providerOptions.sorted {
                     ($0.key == ClaudeLaunchOption.model ? 0 : 1, $0.key) < ($1.key == ClaudeLaunchOption.model ? 0 : 1, $1.key)
                 }
@@ -6989,9 +6248,16 @@ final class AppModel {
                     L10n.string("Task was deleted during harness attach")
                 )
             }
+            if let workspaceRecovery {
+                do {
+                    try await confirmCodexWorkspace(workspaceRecovery, resumed: handle, on: adapter)
+                } catch {
+                    await adapter.close(handle)
+                    throw error
+                }
+            }
             adaptersBySessionID[session.id] = adapter
             handlesBySessionID[session.id] = handle
-            // Held back for being off screen with the setting on, it gets them once the task is on screen.
             if withoutSuggestions, NextMessageSuggestionPreference.isOn(in: preferences), !store.isTemporary(session.id) {
                 runtimesWithoutSuggestions.insert(session.id)
             } else {
@@ -7002,19 +6268,17 @@ final class AppModel {
                 let since = unseenSince(session.id)
                 Task { await sight.setUnseen(since: since, for: session.id) }
             }
-            // What it streams from here is Yardlet's own, richer than Antigravity's log, so a later
-            // detached read starts over and keeps it unless the log has more requests.
             antigravityHistoryShown.removeValue(forKey: session.id)
-            // A new runtime holds none of the follow-ups an earlier one was sent.
             followUps.holdAllSent(in: session.id)
             if !providerOptionRestoreErrors.isEmpty {
                 providerCapabilitiesBySessionID[session.id] = ProviderCapabilityState(
                     errors: providerOptionRestoreErrors
                 )
             }
-            if let negotiatedImageInput {
+            if negotiatedImageInput != nil || negotiatedAudioInput != nil {
                 var state = providerCapabilitiesBySessionID[session.id] ?? .empty
-                state.acceptsImageInput = negotiatedImageInput
+                state.acceptsImageInput = negotiatedImageInput ?? state.acceptsImageInput
+                state.acceptsAudioInput = negotiatedAudioInput ?? state.acceptsAudioInput
                 providerCapabilitiesBySessionID[session.id] = state
             }
             errorBySessionID.removeValue(forKey: session.id)
@@ -7022,7 +6286,6 @@ final class AppModel {
             if session.harness == .codex, !providerOptionRestoreErrors.isEmpty {
                 errorBySessionID[session.id] = providerOptionRestoreErrors.joined(separator: "\n")
             }
-            // Connecting is not activity: the task keeps its place in the sidebar.
             try await store.updateSession(
                 id: session.id,
                 status: .ready,
@@ -7041,6 +6304,11 @@ final class AppModel {
                 )
             }
             startEventCollection(adapter: adapter, handle: handle)
+            if let branching = adapter as? any HarnessSessionBranching, branching.knowsSessionBranchMethod {
+                let key = branchKey(of: session)
+                let method = branching.sessionBranchMethod
+                if branchMethodsByRuntime[key] != .some(method) { branchMethodsByRuntime[key] = .some(method) }
+            }
             let persistedCodexRequests = codexPendingRequestRepository.load(for: session.id)
             var answerableCodexRequestIDs = Set<String>()
             if let validator = adapter as? any CodexPendingServerRequestValidating {
@@ -7059,7 +6327,14 @@ final class AppModel {
                 startCodexPresentationCollection(provider: provider, handle: handle)
             }
         } catch {
-            await registry.invalidate(adapter)
+            if let recovery = workspaceRecovery, let source = matchingSession(recovery.source) {
+                await configureAgentTools(on: adapter, for: source)
+            }
+            if !adaptersBySessionID.values.contains(where: {
+                ObjectIdentifier($0 as AnyObject) == ObjectIdentifier(adapter as AnyObject)
+            }) {
+                await registry.invalidate(adapter)
+            }
             throw error
         }
     }
@@ -7084,8 +6359,6 @@ final class AppModel {
         codexPendingRequestRepository.save(reconciled, for: sessionID)
     }
 
-    /// The import sheet reads original Codex sessions on demand from the account's native home;
-    /// imported rows keep that source scope.
     private func codexHistoryProvider(
         connection: ProviderConnection?
     ) async throws -> any CodexCapabilityProviding {
@@ -7124,16 +6397,12 @@ final class AppModel {
         let id = handle.localSessionID
         guard !Task.isCancelled, handlesBySessionID[id] == handle,
               let session = store.sessions.first(where: { $0.id == id }) else { return }
-        // The presentation and lifecycle relays run independently. Read the final snapshot
-        // before canceling the presentation relay so EOF cannot discard its last text deltas.
         let finalState: CodexTaskState?
         if let provider = adapter as? any CodexPresentationProviding {
             finalState = try? await provider.presentationState(for: handle)
         } else {
             finalState = nil
         }
-        // Drop the dead adapter from the registry before a new attachment can reuse it. Its account's
-        // and storage's only: another account's App Server on the same CLI is alive.
         await registry.invalidate(adapter)
         guard !Task.isCancelled, handlesBySessionID[id] == handle,
               store.sessions.contains(where: { $0.id == id }) else { return }
@@ -7180,8 +6449,6 @@ final class AppModel {
                     )
                     let prior = self.codexPresentationBySessionID[handle.localSessionID]
                     let activeTurnID = merged.activeTurnID, priorActiveTurnID = prior?.activeTurnID
-                    // A state the runtime sends while a turn runs (or as it ends) is the turn's work;
-                    // the states it sends on connecting are not.
                     if activeTurnID != nil || priorActiveTurnID != nil {
                         self.noteProviderActivity(handle.localSessionID, at: Date())
                     }
@@ -7192,9 +6459,6 @@ final class AppModel {
                     }
                     self.persistCodexServerRequests(merged, for: handle.localSessionID)
                     self.persistCodexTimelineItems(merged, for: handle.localSessionID, deferringStreamedContent: true)
-                    // A turn started or ended, or turns came or went: read from the newest turn, as
-                    // a state streams many times a second however long the thread. An older turn
-                    // that settles while a newer one runs is written with the next checkpoint.
                     let priorTurns = prior?.thread?.turns, turns = merged.thread?.turns
                     let lifecycleChanged = priorActiveTurnID != activeTurnID || priorTurns?.count != turns?.count
                         || priorTurns?.last?.status != turns?.last?.status
@@ -7221,15 +6485,10 @@ final class AppModel {
             enqueueTranscriptDelta(.reasoning(delta), for: event.localSessionID)
             scheduleTranscriptPublication(for: event.localSessionID)
         case .activityUpdated:
-            // A call's progress (its output so far, a subagent's steps) comes as often as text
-            // streams, so it is published at the same cadence. A call's start and end, requests and
-            // errors are published at once.
             mutateTranscript(for: event.localSessionID, publishImmediately: false) { builder in
                 builder.apply(event.payload)
             }
         case _ where !Self.changesTranscript(event.payload):
-            // Status, usage and capability reports leave the transcript as it is; republishing
-            // it would only re-render and rewrite an unchanged conversation.
             break
         default:
             flushTranscriptDeltas(for: event.localSessionID)
@@ -7244,7 +6503,6 @@ final class AppModel {
             }
         }
 
-        // Hardened fork: a Claude SendMessage to an idle Yardlet task, which the CLI could not deliver, goes through Yardlet.
         if case let .activityCompleted(activity) = event.payload, activity.peerMessage != nil {
             relayUnreachablePeerMessage(activity, from: event.localSessionID)
         }
@@ -7256,7 +6514,6 @@ final class AppModel {
         switch event.payload {
         case let .sessionStarted(handle):
             handlesBySessionID[event.localSessionID] = handle
-            // The jobs a resume brought back, and those this CLI makes from now on.
             runtimeStartedAt[event.localSessionID] = event.timestamp
             readSessionJobs(of: event.localSessionID)
             clearBackgroundNotificationDeduplication(for: event.localSessionID)
@@ -7272,7 +6529,6 @@ final class AppModel {
             where status == .ready && (submissionStartedAt[event.localSessionID].map { event.timestamp < $0 } ?? false):
             break
         case .sessionStatusChanged(.running) where idleCompactionRuns[event.localSessionID]?.ended == false:
-            // Yardlet's compaction of the idle task, which it marked running itself without making it recent.
             break
         case let .sessionStatusChanged(status):
             guard status == .running || status == .waitingForApproval else {
@@ -7280,15 +6536,13 @@ final class AppModel {
                 break
             }
             idleCompactionTurnStarted(event.localSessionID)
-            // The next turn has begun; what was suggested after the last one no longer fits, and a
-            // question a restart cut off is no longer what the task waits on.
+            endBrowserHandoffsAfterTurn(in: event.localSessionID)
+            if !isRunning(event.localSessionID) { continuations.stoppedByPerson.remove(event.localSessionID) }
             composerDrafts.tasks.existingDraft(for: event.localSessionID)?.nextMessageSuggestion = nil
             continuations.stopAskingRestartQuestion(event.localSessionID)
-            // A turn someone else started takes over from one a lost connection cut off.
             if continuations.connectionResumes[event.localSessionID]?.isWaiting == true {
                 continuations.forgetConnectionResume(event.localSessionID)
             }
-            // Its cache is written again on this account: a move Yardlet chose would lose it.
             if continuations.automaticAccountMoves[event.localSessionID] != nil {
                 continuations.cancelAccountSwitchAfterTurn(for: event.localSessionID, declined: false)
             }
@@ -7307,9 +6561,6 @@ final class AppModel {
             }
             if status == .running {
                 clearBackgroundNotificationDeduplication(for: event.localSessionID)
-                // A harness that stores its title writes it early in the first turn (Claude's
-                // `ai-title`); a task still on its first words reads it then, not only when that
-                // turn, which may run long, ends — on screen or not.
                 if store.sessions.first(where: { $0.id == event.localSessionID })?.titleOrigin == .provisional {
                     scheduleSessionTitleResolution(for: event.localSessionID)
                 }
@@ -7329,13 +6580,18 @@ final class AppModel {
             acceptNextMessageSuggestion(text, for: event.localSessionID)
         case .turnCompleted:
             continuations.usageLimitAutoContinueHandedOver.removeValue(forKey: event.localSessionID)
-            // A compaction Yardlet made while the task was idle is no news: no mark, notification or title.
             guard idleCompactionRuns[event.localSessionID] == nil else {
                 await reloadAttachedProviderCapabilities(for: event.localSessionID)
                 break
             }
-            // A turn that ended on its final error already failed and notified; it did not complete.
-            let failed = store.sessions.first(where: { $0.id == event.localSessionID })?.status == .failed
+            let task = store.sessions.first(where: { $0.id == event.localSessionID })
+            let failed = task?.status == .failed
+            if !failed, let task, task.harness == .claudeCode,
+               connections.snapshot(for: .claudeCode, connection: task.connection)?.state == .paymentRequired,
+               !continuations.stoppedByPerson.contains(task.id),
+               event.rawProviderEvent.map({ (try? JSONDecoder().decode(JSONValue.self, from: $0))?["is_error"]?.boolValue == false }) ?? true {
+                connections.recordSubscriptionPayment(required: false, for: task.connection)
+            }
             let shouldMarkUnread = !isSessionVisible(event.localSessionID)
             try? await store.updateSession(
                 id: event.localSessionID,
@@ -7343,7 +6599,6 @@ final class AppModel {
                 readByParent: shouldMarkUnread && !failed && turnEndReachedParent(event.localSessionID),
                 completionState: failed ? nil : .completed
             )
-            // Whether a task on screen notifies too is Settings' (`TaskNotificationKind`).
             if !failed {
                 await postBackgroundNotification(
                     for: event.localSessionID,
@@ -7357,8 +6612,6 @@ final class AppModel {
             }
             await reloadAttachedProviderCapabilities(for: event.localSessionID)
         case .providerCapabilitiesChanged:
-            // The provider changed a session setting itself, such as the mode an approval
-            // switched to, so the composer's selectors follow it now rather than at turn end.
             await reloadAttachedProviderCapabilities(for: event.localSessionID)
             await keepAnnouncedPermissionMode(for: event.localSessionID)
         case let .rateLimitUpdated(limit):
@@ -7376,7 +6629,12 @@ final class AppModel {
             keepLiveContextUsage(usage, for: event.localSessionID)
         case let .error(message, _, _):
             errorBySessionID[event.localSessionID] = message
-            let asksToSignIn = ProviderSignIn.asksToSignIn(message)
+            let session = store.sessions.first(where: { $0.id == event.localSessionID })
+            let needsPayment = session.map { ProviderSignIn.needsSubscriptionPayment(message, harness: $0.harness) } == true
+            if needsPayment, let session {
+                connections.recordSubscriptionPayment(required: true, for: session.connection)
+            }
+            let asksToSignIn = !needsPayment && ProviderSignIn.asksToSignIn(message)
             if asksToSignIn { continuations.noteSignInRefused(message, for: event.localSessionID) }
             await turnEnded(event.localSessionID, as: .failed, cause: .providerError, at: event.timestamp,
                             notificationDetail: asksToSignIn ? ProviderSignIn.prompt : message)
@@ -7385,27 +6643,17 @@ final class AppModel {
         }
     }
 
-    /// A task's turn ended, or its provider says the task is in none: its status becomes `status`
-    /// (ready, completed or failed). Every way a turn ends comes here (`TurnEndCause`), so what
-    /// follows a turn's end is decided in one place: the cause's `followUps`, done in this order.
-    /// The provider's own report runs all of them, also when no turn was running (a runtime reports
-    /// ready as it connects, and what waited for the task then goes). The coordination log gets a
-    /// line when a turn did end.
     func turnEnded(_ id: UUID, as status: SessionStatus, cause: TurnEndCause, at timestamp: Date = Date(),
                    notificationDetail: String? = nil) async {
         let follows = cause.followUps
-        // A compaction Yardlet made while the task was idle leaves its row, order and read state as they were.
         let isIdleCompaction = idleCompactionRuns[id] != nil
         if isIdleCompaction, status != .running, status != .waitingForApproval { idleCompactionRuns[id]?.ended = true }
         if follows.contains(.browserPreview) {
-            // The rail's browser preview goes with the turn, as the Codex app's at `turn/completed`.
             BrowserAgentUse.shared.endTurn(session: id)
         }
-        // A turn that made, ended or listed a session job, or ran one, changed what the CLI holds.
         if follows.contains(.sessionJobs), sessionJobsBySessionID[id] != nil || latestTurnTouchedSessionJobs(id) {
             readSessionJobs(of: id)
         }
-        // A continuation that ended without its connection being cut again is done.
         if follows.contains(.connectionResume), let resume = continuations.connectionResumes[id], !resume.isWaiting {
             continuations.forgetConnectionResume(id)
         }
@@ -7413,8 +6661,6 @@ final class AppModel {
             && [.waitingForApproval, .completed, .failed].contains(status)
         let previous = store.sessions.first(where: { $0.id == id })?.status
         let endsTurn = previous == .running || previous == .waitingForApproval
-        // A runtime that reports ready when no turn was running (as it does on connecting) has done
-        // nothing new; a turn's own states move the task.
         try? await store.updateSession(
             id: id,
             status: status,
@@ -7422,22 +6668,22 @@ final class AppModel {
             readByParent: marksUnread && status == .completed && turnEndReachedParent(id),
             updatesRecency: !isIdleCompaction && (cause != .providerStatus || status != .ready || endsTurn)
         )
-        // What the turn's last call sent its parent belonged to the turn that ended, and so did the cards its calls left
-        // up for the same call made again.
         sessionTools.reportedToParent.remove(id)
-        sessionTools.withdrawLeftApprovals(of: id)
+        sessionTools.refuseApprovals(of: id)
+        if follows.contains(.toolChanges), !isInTurn(id) {
+            let keepsHandoffs = status == .ready && !continuations.stoppedByPerson.contains(id)
+            agentTools?.taskTurnEnded(id, keepsBrowserHandoffs: keepsHandoffs)
+        }
         if endsTurn {
             coordinationLog.record(.init(event: "turn-ended", task: id.uuidString,
                                          harness: store.sessions.first { $0.id == id }?.harness.rawValue,
                                          reason: cause.rawValue, status: status.rawValue))
-            // A schedule's run whose turn this was keeps when it ended, which its token count goes up to.
             if scheduledTasks.turnEnded(in: id, at: timestamp) {
                 taskWorkspaces.browserClient()?.scheduledRunEnded(forSession: id)
             }
         }
         if follows.contains(.routingEvaluation), endsTurn, !isIdleCompaction {
             recordTurnForRoutingEvaluation(id, status: status, at: timestamp)
-            // A dialog the agent's own input opened and left unanswered is now the person's to answer.
             refreshBrowserWaits()
         }
         if follows.contains(.approvalNotifications) { withdrawAnsweredApprovalNotifications(for: id) }
@@ -7445,13 +6691,8 @@ final class AppModel {
             await postBackgroundNotification(for: id, status: status, detail: notificationDetail)
         }
         if follows.contains(.queue), status == .ready { scheduleFollowUpDrain(for: id) }
-        // A failure auto-fix held while the task worked may go now, and so may a change to its tools
-        // that waited for the turn's end.
         if follows.contains(.autoFix) { pullRequestDetails.taskBecameIdle(id) }
-        if follows.contains(.toolChanges) {
-            agentTools?.taskTurnEnded(id)
-            simulatorTools.taskTurnEnded(id)
-        }
+        if follows.contains(.toolChanges) { simulatorTools.taskTurnEnded(id) }
         if follows.contains(.accountMove) {
             taskMayHaveSettled(id)
             continuations.switchAccountAfterTurn(id)
@@ -7460,25 +6701,18 @@ final class AppModel {
         if follows.contains(.contextLimit), continuations.contextLimitRestarts[id] != nil {
             Task { await continuations.restartForContextLimit(id) }
         }
-        // As for a context limit, a runtime waiting to start again with next-message suggestions does.
         if follows.contains(.contextLimit), suggestionRestarts.contains(id) {
             Task { await restartToSuggest(id) }
         }
-        // A shell command's output waits for the turn to end, however it ended.
         if follows.contains(.shellOutput) { scheduleShellDelivery(for: id) }
-        // A provider says a lost connection cut its turn before the turn ends, so the network may come
-        // back while the task still runs: a cut-off turn already due continues once the turn has ended.
         if follows.contains(.dueConnectionResumes), continuations.connectionResumes[id]?.isDue == true {
             continuations.continueDueConnectionResumes()
         }
-        // Not after its own compaction: that made no request to time a next one from.
         if follows.contains(.idleCompaction), !isIdleCompaction, status == .ready || status == .failed {
             armIdleCompaction(for: id)
         }
     }
 
-    /// A retry stays on the status line until the provider moves on: output, a tool call, the
-    /// turn's end, or a failure. Reports about limits and usage say nothing about the retry.
     private static func endsProviderRetry(_ payload: HarnessEventPayload) -> Bool {
         switch payload {
         case .providerRetrying, .rateLimitUpdated, .usageUpdated, .providerCapabilitiesChanged,
@@ -7489,14 +6723,10 @@ final class AppModel {
         }
     }
 
-    /// A Claude session's plan-limit report: a warning shows above the task's composer until the
-    /// provider reports otherwise, and every report updates the account the task runs under.
     private func recordRateLimit(_ limit: HarnessRateLimit, for sessionID: UUID) {
         guard let session = store.sessions.first(where: { $0.id == sessionID }),
               session.harness == .claudeCode else { return }
         if limit.status == .warning, !limit.isUsingOverage {
-            // Every API call reports it; an unchanged warning is not written, which would redraw the
-            // task shown, whichever task reported.
             if rateLimitWarningBySessionID[sessionID] != limit { rateLimitWarningBySessionID[sessionID] = limit }
         } else if rateLimitWarningBySessionID[sessionID] != nil {
             rateLimitWarningBySessionID.removeValue(forKey: sessionID)
@@ -7504,9 +6734,6 @@ final class AppModel {
         connections.recordRateLimit(limit, for: session.connection)
     }
 
-    /// A mode the CLI announced on its own (one an approval switched to, or the one a plan's
-    /// approval left) is the task's mode now, so it is kept as a mode chosen in the selector is,
-    /// and the task resumes in it after a restart. Only the selector's own modes are kept.
     private func keepAnnouncedPermissionMode(for sessionID: UUID) async {
         guard let session = store.sessions.first(where: { $0.id == sessionID }),
               session.harness == .claudeCode,
@@ -7518,8 +6745,6 @@ final class AppModel {
         try? await store.updateProviderOption(id: sessionID, optionID: ClaudeLaunchOption.permissionMode, value: mode)
     }
 
-    /// Rereads live provider controls from a runtime that is already attached. A detached task
-    /// is never woken for this.
     private func reloadAttachedProviderCapabilities(for sessionID: UUID) async {
         guard let session = store.sessions.first(where: { $0.id == sessionID }),
               session.harness != .codex,
@@ -7534,16 +6759,12 @@ final class AppModel {
         dockAttention?.forgetApprovals(in: sessionID)
     }
 
-    /// Notifies how a task's turn ended or what it waits on, as Settings › Notifications lets each kind
-    /// (`TaskNotificationKind`): out of the box only for a task that is not on screen. What it waits on shows while
-    /// Yardlet is in front too, unless a window draws the task (`TaskNotificationKind.showsWhileActive`).
     private func postBackgroundNotification(
         for sessionID: UUID,
         status: SessionStatus,
         detail: String? = nil
     ) async {
         guard let session = store.sessions.first(where: { $0.id == sessionID }) else { return }
-        // An approval names the request it asks about, so each new request in a wait is announced.
         let request = status == .waitingForApproval ? newestPendingApproval(in: session) : nil
         guard let kind = TaskNotificationKind(status, asksQuestion: request?.asksQuestion == true),
               kind.notifies(whileShown: isSessionVisible(sessionID), in: preferences),
@@ -7552,7 +6773,6 @@ final class AppModel {
         let key = "\(sessionID.uuidString):\(status.rawValue)" + (requestID.map { ":\($0)" } ?? "")
         guard notifiedBackgroundStates.insert(key).inserted else { return }
 
-        // What the request asks, in the words a phone's notification has for it, so "Allow once" says what it allows.
         let asking = request == nil ? nil : AppModelRemoteBridge.requestSummary(of: session, in: self)
             .flatMap(\.summary).map { "\(session.title): \($0)" }
         let title: String
@@ -7575,17 +6795,12 @@ final class AppModel {
             return
         }
         guard (await systemNotificationCenter.authorization()).isDeliverable else { return }
-        // Authorization is an async boundary. The task may be deleted (or selected) while the
-        // system prompt/state is being read; never deliver a notification for a task that no
-        // longer owns this lifecycle continuation.
         guard let current = store.sessions.first(where: { $0.id == sessionID }),
               kind.notifies(whileShown: isSessionVisible(sessionID), in: preferences) else { return }
         let identifier = "yardlet-session-\(sessionID.uuidString)-\(status.rawValue)"
             + (requestID.map { "-\($0)" } ?? "")
         var offersAllowOnce = false
         if status == .waitingForApproval {
-            // An approval answered while authorization was read is not announced. Whether it
-            // offers "Allow once" is read now, when a Codex request's own state has arrived.
             guard current.status == .waitingForApproval else { return }
             offersAllowOnce = requestID.flatMap { pendingApproval($0, in: current)?.allowOnce } != nil
             approvalNotificationIDs[sessionID, default: [:]][requestID ?? ""] = identifier
@@ -7605,8 +6820,6 @@ final class AppModel {
         publishImmediately: Bool,
         _ mutation: (inout TranscriptBuilder) -> Void
     ) {
-        // A local/user mutation can arrive inside the provider-delta publication window. Apply
-        // the queued assistant text first so transcript ordering remains causal.
         flushTranscriptDeltas(for: sessionID)
         var builder = transcriptBuilders.removeValue(forKey: sessionID) ?? TranscriptBuilder()
         mutation(&builder)
@@ -7618,15 +6831,12 @@ final class AppModel {
         }
     }
 
-    /// A streamed answer or thinking fragment waiting for the next publication.
     private enum PendingTranscriptDelta {
         case answer(String)
         case reasoning(String)
     }
 
-    /// Whether `TranscriptBuilder.apply` can change the transcript for this payload.
     private func noteProviderActivity(_ sessionID: UUID, at date: Date) {
-        // A continuation after a restart has started: the next in line may begin.
         if continuations.restartResumesAwaitingWork.contains(sessionID) { continuations.restartResumeStarted(sessionID) }
         if let known = providerActivityBySessionID[sessionID], known >= date { return }
         providerActivityBySessionID[sessionID] = date
@@ -7643,10 +6853,6 @@ final class AppModel {
         }
     }
 
-    /// Provider streams commonly emit many tiny answer and thinking fragments. Keep those
-    /// fragments separate until the publication boundary (`transcriptPublicationInterval`), then
-    /// join each run of one kind once, in order. This avoids repeatedly rebuilding the complete
-    /// message for every fragment while preserving the same observable transcript cadence.
     private func enqueueTranscriptDelta(_ delta: PendingTranscriptDelta, for sessionID: UUID) {
         switch delta {
         case let .answer(text), let .reasoning(text):
@@ -7655,8 +6861,6 @@ final class AppModel {
         pendingTranscriptDeltas[sessionID, default: []].append(delta)
     }
 
-    /// A task's conversation as Yardlet holds it now, with what is still on its way drawn in; nil
-    /// when it is not loaded.
     func heldTranscript(of sessionID: UUID) -> [TranscriptEntry]? {
         flushTranscriptDeltas(for: sessionID)
         return transcriptBuilders[sessionID]?.entries
@@ -7690,11 +6894,6 @@ final class AppModel {
         transcriptBuilders[sessionID] = builder
     }
 
-    /// How often a streaming task's transcript is published while fragments keep arriving. Each
-    /// publication lays the shown conversation's window out again in its display cycle, which the
-    /// installed app measured at about 17 ms a time (2026-10-22, two windows, several tasks
-    /// streaming): at 40 ms the window spent half its time on that alone. Ten times a second reads
-    /// as live text and leaves the main thread to the person's typing, clicks and scrolling.
     static let transcriptPublicationInterval: Duration = .milliseconds(100)
 
     private func scheduleTranscriptPublication(for sessionID: UUID) {
@@ -7724,21 +6923,14 @@ final class AppModel {
             if store.selectedSessionID != sessionID { publicationCounts.backgroundTranscripts += 1 }
         }
         guard !entries.isEmpty else { return }
-        // Once typed Codex history exists, its projection is the complete bounded window. The
-        // common event stream may contain only the newest live turn and must not replace it.
         if store.sessions.first(where: { $0.id == sessionID })?.harness == .codex,
            codexPresentationBySessionID[sessionID]?.thread != nil {
             return
         }
-        // A side chat's conversation is not written anywhere.
         guard !store.isTemporary(sessionID) else { return }
-        // Streaming publishes many times a second; the reading snapshot keeps the newest one.
         transcriptSnapshots.scheduleSave(entries, for: sessionID)
     }
 
-    /// A search of the tasks' conversations for a window's sidebar, which reads them without observing
-    /// them and is told whose conversation was set, so a task streaming while the sidebar searches is
-    /// searched again from what changed and does not draw the window again.
     func conversationSearch() -> ConversationSearchMemo {
         let search = ConversationSearchMemo { [weak self] id in
             ConversationSearchMemo.Conversation(transcript: self?.transcripts.unobservedValue(for: id),
@@ -7749,17 +6941,12 @@ final class AppModel {
         return search
     }
 
-    /// A task's transcript in its turns, for the views that draw it: the conversation, the session rail
-    /// and the composer. Reading it observes the task's transcript as `transcriptBySessionID` does, and a
-    /// publication changes the turns it changed (`TranscriptTurns`).
     func transcript(for id: UUID) -> TranscriptTurns {
         guard let entries = transcripts[id], !entries.isEmpty else { return .empty }
         return transcriptTurns.turns(entries, of: id)
     }
 
-    /// The saved conversations, read and made ready off the main thread and shown together.
     private func loadPersistedTranscripts() async {
-        // A Grok task's snapshot is repaired from the session Grok saved.
         var grokSessions: [UUID: (providerSessionID: String, root: URL)] = [:]
         for session in store.sessions where session.harness == .grokBuild {
             guard let providerSessionID = session.providerSessionID else { continue }
@@ -7776,7 +6963,6 @@ final class AppModel {
             let entries = repaired ?? saved
             return (entries.isEmpty ? nil : TranscriptBuilder(entries: entries), repaired)
         }
-        // A task that has its conversation already, read from its harness meanwhile, keeps it.
         for session in store.sessions where transcriptBuilders[session.id] == nil {
             guard let builder = restored[session.id] else { continue }
             transcriptBuilders[session.id] = builder
@@ -7815,8 +7001,6 @@ final class AppModel {
         newest: HarnessProtocolUsage,
         fallback: HarnessProtocolUsage?
     ) -> HarnessProtocolUsage {
-        // A turn's result gives the model's whole window. Under a context limit the window is the
-        // limit, which only Claude Code's context count gives.
         let keepsLimit = newest.contextBreakdown == nil && fallback?.contextBreakdown?.autoCompactSource == "env"
         return HarnessProtocolUsage(
             inputTokens: newest.inputTokens ?? fallback?.inputTokens,
@@ -7835,16 +7019,6 @@ final class AppModel {
         )
     }
 
-    // MARK: Context usage after a restart
-    //
-    // The composer's ring and the session rail's Context card show what a task's harness reports
-    // while it is attached. After a restart they show what the index kept for the task
-    // (`TaskContextUsageSnapshot`), then, when the task is opened, what the provider's own history
-    // says: Claude Code's transcript (its last response's usage) and Codex's rollout (its latest
-    // `token_count`). A live report replaces both, through the merge above. No read starts a
-    // process or a turn; the history is read off the main thread by the reads opening already does.
-
-    /// The index's last values for the restored tasks that are still on the same conversation.
     private func loadSavedContextUsage() async {
         guard let saved = try? await store.loadContextUsage(), !saved.isEmpty else { return }
         for session in store.sessions {
@@ -7861,8 +7035,6 @@ final class AppModel {
         }
     }
 
-    /// A harness's report: kept for after a restart, and, from Claude Code, the window its model has.
-    /// The window under a limit in the environment is that process's, not the model's.
     private func keepLiveContextUsage(_ usage: HarnessProtocolUsage, for id: UUID) {
         liveContextUsageSessionIDs.insert(id)
         if let model = usage.contextWindowModel, let window = usage.contextWindowTokens,
@@ -7873,15 +7045,15 @@ final class AppModel {
         saveContextUsage(for: id)
     }
 
-    /// The rail's part of a task's Codex state, set again only when it changed: a state that streams
-    /// into the conversation leaves the rail as it is.
     private func refreshCodexRailState(for id: UUID) {
         let state = codexRailReads.state(of: codexPresentations[id], for: id)
         if codexRailStates[id] != state { codexRailStates[id] = state }
     }
 
-    /// A Codex thread's newest turn usage, kept when it changed. The table calls this on every change
-    /// to the task's state, streaming included, so it compares before it saves.
+    func codexSubagentThreads(of id: UUID) -> Set<String> {
+        codexRailReads.subagentThreads(of: id)
+    }
+
     private func keepCodexTokenUsage(for id: UUID) {
         guard let usage = codexPresentations[id]?.thread?.turns.last(where: { $0.tokenUsage != nil })?.tokenUsage,
               savedContextUsage[id]?.codex != usage else { return }
@@ -7889,14 +7061,11 @@ final class AppModel {
         saveContextUsage(for: id)
     }
 
-    /// What the Codex task shows: its thread's newest turn usage, else what was read back.
     private func shownCodexTokenUsage(for id: UUID) -> CodexThreadTokenUsage? {
         codexPresentations[id]?.thread?.turns.last(where: { $0.tokenUsage != nil })?.tokenUsage
             ?? restoredCodexTokenUsageBySessionID[id]
     }
 
-    /// Keeps what the task's context usage shows now in the index, when it changed. Saves for one
-    /// task run in order.
     private func saveContextUsage(for id: UUID) {
         guard let session = store.sessions.first(where: { $0.id == id }) else { return }
         let isCodex = session.harness == .codex
@@ -7915,11 +7084,6 @@ final class AppModel {
         }
     }
 
-    /// A detached Claude task's saved conversation, read as it opened: its last response's usage
-    /// shows unless the task reported this run, or what the index kept was taken after that response
-    /// (Claude Code's own `/context` count, which also has the breakdown). The window is the one
-    /// Claude Code last gave the response's model here, else the one the task last showed; without
-    /// either the ring stays as it was.
     private func adoptClaudeHistoryContextUsage(_ read: ClaudeTranscriptContextUsage, for source: SessionRecord) {
         guard let session = matchingSession(source), handlesBySessionID[session.id] == nil,
               !liveContextUsageSessionIDs.contains(session.id) else { return }
@@ -7943,9 +7107,6 @@ final class AppModel {
         saveContextUsage(for: session.id)
     }
 
-    /// A detached Codex task's rollout (the file its `thread/read` named), read for its latest
-    /// `token_count`: what Codex's App Server sends again when the thread is resumed, here without
-    /// resuming it. A task that attached or reported this run keeps its own.
     private func readCodexRolloutTokenUsage(for source: SessionRecord) async {
         guard let session = matchingSession(source), session.harness == .codex,
               handlesBySessionID[session.id] == nil, !liveContextUsageSessionIDs.contains(session.id),
@@ -7960,16 +7121,6 @@ final class AppModel {
         saveContextUsage(for: session.id)
     }
 
-    // MARK: Provider titles
-    //
-    // A task's provider title arrives from its `ProviderTitleSource`: pushed by the attached
-    // session (Codex `thread.name`, adopted from each presentation state) or pulled from what the
-    // harness stored (`sessionTitleResolver`). Both take one schedule — index restore, task
-    // selection, app activation, and each turn's end, where the first request waits for it before
-    // the local fallback — and one path into the task, `adoptProviderTitle`.
-
-    /// Refreshes titles already owned by a provider as well as eligible old first-prompt labels.
-    /// Manual and arbitrary legacy names remain local because their provenance is not known.
     private func reconcilePersistedProviderTitles() async {
         for session in store.sessions {
             guard !Task.isCancelled else { return }
@@ -7977,9 +7128,6 @@ final class AppModel {
         }
     }
 
-    /// Brings a task's provider title up to date at one of the scheduled moments. A pulled title
-    /// is read now; a pushed one needs nothing here, because the attached session announces it
-    /// by itself and a detached one is not woken to ask.
     private func refreshProviderTitle(for session: SessionRecord) async {
         switch ProviderTitleSource(harness: session.harness) {
         case .push:
@@ -7989,9 +7137,6 @@ final class AppModel {
         }
     }
 
-    /// Reads, off the main actor, the title the harness stored, and adopts it only while the task
-    /// still has the provider session, scope, and title the read started from and no newer read
-    /// has begun.
     private func pullProviderTitle(for session: SessionRecord) async {
         guard !isVisualFixture,
               let snapshot = store.sessions.first(where: { $0.id == session.id }),
@@ -8029,11 +7174,6 @@ final class AppModel {
         }
     }
 
-    /// The first request waits for the provider's title, about ten seconds
-    /// (`sessionTitleRetryCount` × `sessionTitleRetryInterval`), and settles on the local fallback
-    /// only when none arrives in time. A pulled title is read at each attempt; a pushed one ends
-    /// the wait when the session announces it. The fallback stands in until then: every later
-    /// turn reads the provider title again, so one that arrives late still replaces it.
     private func resolveSessionTitle(for sessionID: UUID) async {
         defer { sessionTitleResolutionTasks.removeValue(forKey: sessionID) }
         if let snapshot = store.sessions.first(where: { $0.id == sessionID }),
@@ -8072,9 +7212,6 @@ final class AppModel {
         )
     }
 
-    /// The one way a provider title, pushed or pulled, becomes the task's title. A manual name
-    /// always wins; a legacy name gives way only while it is exactly the first request; a
-    /// provisional, automatic, or earlier provider title is replaced. Recency is unchanged.
     private func adoptProviderTitle(_ candidate: String?, for sessionID: UUID) async {
         guard let title = SessionTitleProjection.normalizedProviderTitle(candidate),
               let current = store.sessions.first(where: { $0.id == sessionID }) else { return }
@@ -8100,8 +7237,6 @@ final class AppModel {
     private func firstUserMessage(for sessionID: UUID) -> String? {
         let entries = transcriptBuilders[sessionID]?.entries ?? transcriptBySessionID[sessionID] ?? []
         for entry in entries {
-            // A schedule's prompt is not what the person asked the task for. What another task sent
-            // (`create_task`'s first message) asks its body.
             if case let .user(text, _) = entry.content, entry.origin == nil,
                !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return TaskMessage.parse(text)?.body ?? ClaudeBashMessage.summary(of: text) ?? text
@@ -8110,14 +7245,10 @@ final class AppModel {
         return nil
     }
 
-    /// How often a streaming Codex turn's reading snapshot is written while the turn runs. The turn's
-    /// start and end are written at once.
     static let codexTranscriptCheckpointInterval: Duration = .seconds(1)
 
     private func checkpointCodexTranscript(_ state: CodexTaskState, for id: UUID, immediately: Bool) {
         if immediately || state.activeTurnID == nil {
-            // Made and written in the background too: the snapshot queue keeps the order, and the
-            // main thread does not wait while a long conversation is flattened, encoded and written.
             codexSnapshotCheckpointTasks.removeValue(forKey: id)?.cancel()
             persistCodexTranscriptSnapshot(state, for: id, inBackground: true)
         } else if codexSnapshotCheckpointTasks[id] == nil {
@@ -8132,11 +7263,7 @@ final class AppModel {
         }
     }
 
-    /// `inBackground` is for the streaming checkpoint: it returns before the snapshot is made and
-    /// written.
     private func persistCodexTranscriptSnapshot(_ state: CodexTaskState, for sessionID: UUID, inBackground: Bool = false) {
-        // An absent thread is a transient presentation bootstrap and must not erase a previously
-        // hydrated detached snapshot. A present empty thread is authoritative and clears it.
         guard state.thread != nil, !store.isTemporary(sessionID) else { return }
         if inBackground {
             transcriptSnapshots.saveSoon(for: sessionID) { CodexTranscriptSnapshotProjection.entries(from: state) }
@@ -8151,11 +7278,7 @@ final class AppModel {
     }
 
     private func loadPersistedFollowUps() {
-        // A sent message went unread with the CLI that held it when the last launch ended; the
-        // store holds it in Yardlet again.
         followUps.load(for: store.sessions.filter { FollowUpPolicy(harness: $0.harness) != nil }.map(\.id))
-        // Bash-mode output the last launch did not send goes once the task has attached and is
-        // idle, after its queued messages, as it would have.
         pendingShellDeliveries = Dictionary(uniqueKeysWithValues: store.sessions.compactMap { session in
             guard session.harness == .claudeCode else { return nil }
             let deliveries = followUps.savedShellDeliveries(for: session.id)
@@ -8192,24 +7315,16 @@ final class AppModel {
         into state: inout CodexTaskState,
         for sessionID: UUID
     ) {
-        // App-local cards supplement provider-loaded turns; they must never manufacture a
-        // placeholder turn outside the bounded authoritative resume window.
         codexPersistedTimelines[sessionID, default: CodexPersistedTimeline()].merge(
             codexTimelineItemRepository.load(for: sessionID), into: &state)
     }
 
-    /// `deferringStreamedContent` is for streamed states: when only the content of cards already
-    /// saved changed, as a running command's output does, the newest content is saved a second
-    /// later instead of on every state. New, removed or settled cards are saved at once.
     private func persistCodexTimelineItems(
         _ state: CodexTaskState,
         for sessionID: UUID,
         deferringStreamedContent: Bool = false
     ) {
         let bounded = codexPersistedTimelines[sessionID, default: CodexPersistedTimeline()].items(from: state)
-        // Cards that came, went or settled are saved at once, so while the window holds the cards of
-        // the last one it differs from the saved cards at most in their content, and the saved cards
-        // are usually the window itself: neither is compared card by card.
         if let saved = savedCodexItems[sessionID], let timeline = codexPersistedTimelines[sessionID],
            timeline.lastChange != .cards {
             if timeline.isLastWindow(saved) {
@@ -8250,9 +7365,6 @@ final class AppModel {
         )
     }
 
-    /// Whether the login a task runs on was read as signed out, and still is when read again. Only
-    /// the account check runs, which starts no turn and no refresh. A login not read yet, or one a
-    /// check could not vouch for, is no reason to stop a task: its turn says when it is refused.
     private func isSignedOut(_ harness: HarnessKind, connection: ProviderConnection?) async -> Bool {
         guard ProviderSignIn.readingDecidesTurns(harness) else { return false }
         let account = connections.choice(for: harness, connection: connection)
@@ -8261,8 +7373,6 @@ final class AppModel {
         return connections.choice(for: harness, connection: connection).snapshot?.state == .signedOut
     }
 
-    /// A first run's first seconds: a check of a login never read before gets a moment to answer, so
-    /// a new task knows whether it can start. A check that takes longer decides nothing.
     private func waitForFirstReading(of harness: HarnessKind, connection: ProviderConnection?) async {
         guard ProviderSignIn.readingDecidesTurns(harness) else { return }
         let deadline = ContinuousClock.now + firstReadingWait
@@ -8340,16 +7450,14 @@ final class AppModel {
         HarnessPresentationPolicy(harness: harness).loadsLiveProviderControls
     }
 
-    /// A replacement capability state carries the selectors the provider just reported, not the
-    /// answer its agent gave during the handshake. Carrying the recorded answer forward keeps a
-    /// model change from putting back a composer control the agent already declined.
     private func keepingNegotiatedImageInput(
         _ next: ProviderCapabilityState,
         for sessionID: UUID
     ) -> ProviderCapabilityState {
-        guard next.acceptsImageInput == nil else { return next }
         var next = next
-        next.acceptsImageInput = providerCapabilitiesBySessionID[sessionID]?.acceptsImageInput
+        let current = providerCapabilitiesBySessionID[sessionID]
+        next.acceptsImageInput = next.acceptsImageInput ?? current?.acceptsImageInput
+        next.acceptsAudioInput = next.acceptsAudioInput ?? current?.acceptsAudioInput
         return next
     }
 
@@ -8375,8 +7483,6 @@ extension AppModel {
         var edit = ConversationEditState(session: session, targetID: turn.id,
             previousID: userTurns.dropLast().last?.id, originalText: input.text,
             draft: draft.snapshot, entries: transcriptBySessionID[session.id] ?? [])
-        // As in the Codex app, the composer edits the request; its context goes again with the edit.
-        // A message another task sent edits as its body, and the edit goes as the person's.
         let request = input.codexRequestForEditing
         edit.codexRequestPrefix = request?.requestPrefix
         draft.restore(request?.draft
@@ -8407,27 +7513,21 @@ extension AppModel {
                 previousID: point.previousAssistantID, originalText: point.text,
                 draft: initial, entries: transcriptBySessionID[session.id] ?? [])
             edit.originalInputFingerprint = point.inputFingerprint
-            // A message another task sent edits as its body, and the edit goes as the person's.
             draft.restore(.init(inputs: [.text(TaskMessage.parse(point.text)?.body ?? point.text)] + images))
             draft.editState = edit
             composerDrafts.persistNow()
         } catch { draft.notice = error.localizedDescription }
     }
 
-    /// What another device's Edit message starts from (docs/REMOTE_PROTOCOL.md §15.23): a Codex turn, or the
-    /// latest Claude message's text, as the turn's own Edit message passes them.
     enum ConversationEditStart {
         case codexTurn(CodexTurnState)
         case claudeMessage(String)
     }
 
-    /// Another device's Edit message and Send, through the composer's own edit: it begins as the turn's Edit message
-    /// begins it, `text` takes the place of the message's words (its pictures stay), and it goes as the composer sends an
-    /// edit. The composer's own words come back afterwards, and an edit that did not go is the caller's to report, so the
-    /// composer's notice stays as it was. Nil once sent; otherwise why not.
     func editMessage(_ start: ConversationEditStart, to text: String, in source: SessionRecord) async -> String? {
         let refused = L10n.string("This message can no longer be edited.")
         guard let session = matchingSession(source) else { return refused }
+        if let limit = planLimit(for: session) { return limit.message }
         let draft = composerDrafts.tasks.draft(for: session.id)
         guard draft.editState == nil else { return L10n.string("A message is being edited in this task.") }
         let kept = draft.snapshot
@@ -8445,7 +7545,6 @@ extension AppModel {
         await submitConversationEdit(draft.submission, to: session)
         if let unsent = draft.editState, unsent.id == edit.id {
             let reason = draft.notice ?? refused
-            // An edit the provider has not taken yet goes back; one it has stays for Send to finish.
             if unsent.preparedProviderSessionID == nil {
                 cancelConversationEdit(in: session)
                 draft.notice = notice
@@ -8466,19 +7565,23 @@ extension AppModel {
         let draft = composerDrafts.tasks.draft(for: session.id)
         guard let edit = draft.editState, edit.preparedProviderSessionID == nil,
               !isHeld(session, by: TaskBlocker.holdingOffConversationUse) else { return }
-        // Diff and browser comments wait outside the edit, so canceling it leaves them as they are.
         draft.apply(.init(text: edit.previousDraftText, attachments: edit.previousDraftAttachments,
                           diffComments: draft.diffComments.isEmpty ? nil : draft.diffComments,
                           browserComments: draft.browserComments.isEmpty ? nil : draft.browserComments))
         composerDrafts.persistNow()
-        // What waited for the edit goes now.
         taskMayHaveSettled(session.id)
         scheduleFollowUpDrain(for: session.id)
         scheduleShellDelivery(for: session.id)
     }
 
-    private func submitConversationEdit(_ input: CodexComposerDraft, to source: SessionRecord) async {
+    private func submitConversationEdit(_ input: CodexComposerDraft, to source: SessionRecord,
+                                        allowing approval: PlanLimit? = nil) async {
         let draft = composerDrafts.tasks.draft(for: source.id)
+        draft.blockedAction = nil
+        if let limit = planLimit(for: source), limit != approval {
+            draft.notice = limit.message
+            return
+        }
         guard !input.isEmpty, var edit = draft.editState, var session = matchingSession(source), edit.matches(session),
               !isHeld(session, by: TaskBlocker.holdingOffRuntimeUse), session.status != .running, session.status != .waitingForApproval,
               beginConversationChange(of: session.id) else { return }
@@ -8516,7 +7619,6 @@ extension AppModel {
                     }
                     try await editing.prepareConversationEdit(edit, in: handle)
                     guard let current = matchingSession(session), edit.matches(current) else { return }
-                    // Cached removed items must not reappear when retained history is hydrated.
                     codexTimelineItemRepository.remove(for: session.id)
                     codexPendingRequestRepository.remove(for: session.id)
                     codexHistorySelectionRepository.remove(for: session.id)
@@ -8551,8 +7653,6 @@ extension AppModel {
                         nativeForkSource: point.previousAssistantID.map { .init(providerSessionID: oldID, throughMessageID: $0) })
                     context.nativeConversationOrigin = NativeConversationOrigin(session: current)
                     context.isDelivered = true
-                    // Persist the new native identity before launching it. The draft retains the
-                    // original identity/cache and survives a failed launch or first submission.
                     try await store.updateSession(id: session.id, status: .ready, providerSessionID: newID,
                         setProviderSessionID: true, inheritedContext: context, setInheritedContext: true)
                     await detachRuntime(of: session.id, reason: .conversationEdit)?.value
@@ -8572,8 +7672,6 @@ extension AppModel {
             if handlesBySessionID[session.id] == nil { try await attach(session, resumesExistingSession: true) }
             guard let adapter = adaptersBySessionID[session.id], let handle = handlesBySessionID[session.id] else { return }
             if session.harness == .codex, let editing = adapter as? any CodexConversationEditing {
-                // A lost send acknowledgement may have committed a newer user turn. Recheck the
-                // retained native head before retrying, never append a duplicate edited message.
                 try await editing.prepareConversationEdit(edit, in: handle)
             }
             let retained = edit.originalEntries
@@ -8582,7 +7680,6 @@ extension AppModel {
             transcriptBuilders[session.id] = TranscriptBuilder(entries: preceding)
             let projected = HarnessUserInput.projecting(input).input
             let isClaude = session.harness == .claudeCode
-            // A Codex request edited alone goes with the context it was first sent with.
             let sent = edit.codexRequestPrefix.map { input.sendingCodexRequest(after: $0) } ?? input
             mutateTranscript(for: session.id, publishImmediately: true) {
                 $0.appendUser(isClaude ? projected.promptText : sent.text, images: isClaude ? projected.transcriptImages : [])
@@ -8592,11 +7689,13 @@ extension AppModel {
                 guard await composer.activeTurnID(for: handle) == nil else {
                     throw HarnessAdapterError.capabilityUnavailable(L10n.string("Stop the current turn before editing a message."))
                 }
+                try checkPlanLimit(session, allowing: approval)
                 try await composer.submit(sent, submission: .start, to: handle)
             } else {
                 guard case let .send(outgoing) = HarnessComposerInputPolicy(harness: session.harness).submission(for: sent) else {
                     throw HarnessAdapterError.capabilityUnavailable("This edited attachment cannot be sent")
                 }
+                try checkPlanLimit(session, allowing: approval)
                 try await adapter.send(outgoing, to: handle)
             }
             guard store.sessions.contains(where: { $0.id == session.id }), draft.editState?.id == edit.id else { return }

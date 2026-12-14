@@ -48,6 +48,7 @@
     },
     {
       "json": {
+        "clientMessageId": "6E1D2C3B-0000-4000-8000-00000000000A",
         "files": [
           "8E5C1A2B-3D4F-4A6B-9C7D-0E1F2A3B4C5D"
         ],
@@ -217,6 +218,18 @@
         "type": "answerHandoff"
       },
       "name": "answerHandoff",
+      "type": "RemoteRequestEnvelope"
+    },
+    {
+      "json": {
+        "code": "482913",
+        "id": "fillCode",
+        "requestId": "req-handoff",
+        "tabId": "0F1E7AB1-0000-4000-8000-00000000007A",
+        "taskId": "0F1E000B-0000-4000-8000-00000000000B",
+        "type": "fillCode"
+      },
+      "name": "fillCode",
       "type": "RemoteRequestEnvelope"
     },
     {
@@ -566,6 +579,16 @@
         "type": "answerTabPermission"
       },
       "name": "answerTabPermission",
+      "type": "RemoteRequestEnvelope"
+    },
+    {
+      "json": {
+        "id": "takeTabControl",
+        "tabId": "tab-1",
+        "taskId": "0F1E0001-0000-4000-8000-000000000001",
+        "type": "takeTabControl"
+      },
+      "name": "takeTabControl",
       "type": "RemoteRequestEnvelope"
     },
     {

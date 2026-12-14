@@ -1,8 +1,6 @@
 import XCTest
 @testable import NativeHarnessClient
 
-/// The accounts list shows each account's last completed reading the moment it opens, and a check
-/// running behind it replaces the reading when its answer arrives.
 @MainActor final class AccountSnapshotCacheTests: XCTestCase {
     private var roots: [URL] = []
 
@@ -53,7 +51,6 @@ import XCTest
             XCTAssertTrue(Set(row.keys).isSubset(of: ["id", "label", "usedFraction", "detail", "resetsAt", "evidence"]))
         }
 
-        // The next launch shows both readings before any check runs.
         let relaunched = store(root)
         let restored = try XCTUnwrap(relaunched.snapshots[connection.id])
         XCTAssertEqual(restored.state, .signedIn)
@@ -77,6 +74,39 @@ import XCTest
         let freshness = AccountFreshnessProjection.freshness(of: [choice],
             status: relaunched.readingStatus(for:), isChecking: relaunched.isChecking)
         XCTAssertEqual(freshness, AccountFreshness(checkedAt: checkedAt, status: .remembered, isChecking: false))
+    }
+
+    func testSubscriptionRefusalSurvivesRelaunchAndBackgroundChecksUntilExplicitlyRechecked() async throws {
+        let root = try directory()
+        let home = try accountHome(in: root, email: "billing@example.test")
+        let connection = claude(home)
+        let first = store(root)
+        try first.save(connection)
+        first.publish(signedIn(email: "billing@example.test", checkedAt: Date(), usage: []), for: connection)
+        first.recordSubscriptionPayment(required: true, for: connection)
+        let relaunched = store(root)
+        let runtime = try runtime(fakeClaude(in: root))
+        let choice = relaunched.choice(for: .claudeCode, connection: connection)
+        XCTAssertEqual(choice.snapshot?.state, .paymentRequired)
+        XCTAssertFalse(choice.canSelect)
+        XCTAssertEqual(choice.fullTitle, "billing@example.test (Example Org)")
+        await relaunched.check(choice, runtimeSelections: runtime)
+        XCTAssertEqual(relaunched.snapshots[connection.id]?.state, .paymentRequired)
+        XCTAssertEqual(relaunched.usageSummary(for: connection), AccountAuthState.paymentRequired.displayName)
+
+        let moved = root.appending(path: "away")
+        try FileManager.default.moveItem(at: home, to: moved)
+        await relaunched.check(choice, policy: .refresh, runtimeSelections: runtime)
+        XCTAssertEqual(relaunched.snapshots[connection.id]?.state, .actionRequired)
+        try FileManager.default.moveItem(at: moved, to: home)
+        await relaunched.check(choice, policy: .refresh, rechecksSubscription: true, runtimeSelections: runtime)
+        XCTAssertEqual(store(root).snapshots[connection.id]?.state, .signedIn)
+
+        try relaunched.remove(connection)
+        relaunched.recordSubscriptionPayment(required: true, for: connection)
+        XCTAssertNil(relaunched.snapshots[connection.id], "A late turn cannot restore a removed account's reading")
+        let cache = AccountSnapshotCache(fileURL: root.appending(path: ProviderConnectionStore.snapshotCacheFileName))
+        XCTAssertNil(cache.entries[connection.id])
     }
 
     func testARememberedReadingShowsAtOnceAndARefreshReplacesIt() async throws {
@@ -123,7 +153,12 @@ import XCTest
         }
         try Data().write(to: signedOutHome.appending(path: ".signed-out"))
         try Data().write(to: brokenHome.appending(path: ".broken"))
-        // A folder that disappeared is a binding that needs attention.
+        let expiredHome = try accountHome(in: root, email: "expired@example.test")
+        let expired = claude(expiredHome)
+        try first.save(expired)
+        try Data().write(to: expiredHome.appending(path: ".signed-out"))
+        try Data(#"{"oauthAccount":{"emailAddress":"expired@example.test","organizationName":"Example Team"},"userID":"x"}"#.utf8)
+            .write(to: expiredHome.appending(path: ".claude.json"))
         try FileManager.default.removeItem(at: attentionHome)
 
         let relaunched = store(root)
@@ -134,6 +169,11 @@ import XCTest
         XCTAssertNil(out.accountLabel)
         XCTAssertTrue(out.usage.allSatisfy { $0.evidence != .exactQuota })
         XCTAssertEqual(relaunched.readingStatus[signedOut.id], .current)
+        let outChoice = relaunched.choice(for: .claudeCode, connection: signedOut)
+        XCTAssertEqual(outChoice.fullTitle, "out@example.test (Example Org)", "Signed out, it still reads as its account")
+        XCTAssertEqual(outChoice.signInEmail, "out@example.test", "And signs in to it again")
+        XCTAssertEqual(relaunched.choice(for: .claudeCode, connection: expired).fullTitle,
+            "expired@example.test (Example Team)", "With nothing remembered, the config names the account")
 
         let kept = try XCTUnwrap(relaunched.snapshots[broken.id])
         XCTAssertEqual(kept.accountLabel, "broken@example.test", "An unfinished check keeps the last reading")
@@ -155,6 +195,14 @@ import XCTest
         XCTAssertEqual(next.snapshots[signedOut.id]?.state, .signedOut, "The launch after shows the sign-out")
         XCTAssertEqual(next.snapshots[broken.id]?.accountLabel, "broken@example.test")
         XCTAssertNil(next.snapshots[attention.id], "Needing attention forgets the remembered reading")
+        XCTAssertEqual(next.choice(for: .claudeCode, connection: attention).fullTitle, "gone@example.test (Example Org)",
+            "But not the account it named")
+        try FileManager.default.removeItem(at: expiredHome.appending(path: ".claude.json"))
+        await next.check(defaultsOf: [], savedOf: [.claudeCode], connectionIDs: [signedOut.id, expired.id], policy: .restart,
+                         runtimeSelections: try runtime(fakeClaude(in: root)))
+        let last = store(root)
+        XCTAssertEqual(last.knownAccounts[signedOut.id], RememberedAccount(label: "out@example.test", organization: "Example Org"))
+        XCTAssertEqual(last.choice(for: .claudeCode, connection: expired).fullTitle, "expired@example.test (Example Team)")
     }
 
     func testARememberedSignedOutDefaultStaysOutOfTheListUntilACheckSaysOtherwise() throws {
@@ -172,6 +220,33 @@ import XCTest
             "The default login the last check found signed out does not flash in as an unknown account")
     }
 
+    func testAnEarlierCacheFileLoadsAndALoginThatNeedsAttentionKeepsOnlyAnAccount() throws {
+        let url = try directory().appending(path: "account-snapshots.json")
+        try Data(#"""
+        {"version":1,"entries":{"a":{"harness":"claude-code","state":"signedOut","checkedAt":"2026-11-30T09:00:00Z",
+        "usage":[],"lastAccountLabel":"owner@example.test"}}}
+        """#.utf8).write(to: url)
+        var cache = AccountSnapshotCache(fileURL: url)
+        XCTAssertEqual(cache.entries["a"]?.knownAccount, RememberedAccount(label: "owner@example.test", organization: nil))
+
+        let attention = HarnessAccountSnapshot(id: "claude-code", harness: .claudeCode, providerID: nil,
+            state: .actionRequired, accountLabel: nil, detail: "", credentialOwner: "", checkedAt: Date(), usage: [],
+            canLogin: false, canLogout: false)
+        cache.remember(attention, key: "a")
+        XCTAssertEqual(cache.entries["a"]?.state, .actionRequired)
+        XCTAssertEqual(cache.entries["a"]?.knownAccount?.label, "owner@example.test")
+        cache.remember(signedIn(email: "b@example.test", checkedAt: Date(), usage: []), key: "b")
+        cache.forget("a")
+        cache.remember(HarnessAccountSnapshot(id: "claude-code", harness: .claudeCode, providerID: nil, state: .signedOut,
+            accountLabel: nil, detail: "", credentialOwner: "", checkedAt: Date(), usage: [], canLogin: true,
+            canLogout: false), key: "c")
+        XCTAssertNotNil(cache.entries["c"])
+        cache.remember(attention, key: "c")
+        XCTAssertNil(cache.entries["c"], "Needing attention with no account to name remembers nothing")
+        StateFileWriter.shared.flush()
+        XCTAssertEqual(Set(AccountSnapshotCache(fileURL: url).entries.keys), ["b"])
+    }
+
     func testFreshnessWording() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         XCTAssertNil(AccountFreshnessProjection.text(checkedAt: nil, status: nil, isChecking: true, now: now))
@@ -186,7 +261,6 @@ import XCTest
         XCTAssertEqual(AccountFreshnessProjection.text(checkedAt: fiveMinutes, status: .checkFailed, isChecking: true,
             now: now), L10n.format("Updated %@", formatter.localizedString(for: fiveMinutes, relativeTo: now)),
             "While a new check runs the line shows the time, not the last failure")
-        // The Claude app's Korean usage wording for "Updated just now" and "Updated {minutes} min ago".
         XCTAssertEqual(L10n.string("Updated %@", languageCode: "ko"), "%@에 업데이트됨")
         XCTAssertEqual(L10n.string("Updated just now", languageCode: "ko"), "방금 업데이트됨")
 
@@ -321,8 +395,6 @@ import XCTest
         XCTAssertEqual(lines[3]["usageProbeFailed"] as? Bool, true)
     }
 
-    // MARK: - Helpers
-
     private func store(_ root: URL) -> ProviderConnectionStore {
         ProviderConnectionStore(fileURL: root.appending(path: "provider-connections.json"),
             snapshotCacheURL: root.appending(path: ProviderConnectionStore.snapshotCacheFileName))
@@ -367,17 +439,16 @@ import XCTest
         return runtime
     }
 
-    /// Answers `auth status` from marker files in the account folder and the usage probe's two
-    /// control requests; nothing else.
     private func fakeClaude(in root: URL) throws -> URL {
         let url = root.appending(path: "claude")
         try Data(#"""
         #!/bin/sh
-        echo "$1" >> "$CLAUDE_CONFIG_DIR/calls"
+        if [ ! -f "$CLAUDE_CONFIG_DIR/.email" ]; then echo '{"loggedIn":false}'; exit 0; fi
+        if [ "$3" != "--json" ]; then echo "$1" >> "$CLAUDE_CONFIG_DIR/calls"; fi
         if [ "$1" = "auth" ]; then
           if [ -f "$CLAUDE_CONFIG_DIR/.broken" ]; then echo 'unexpected failure'; exit 1; fi
           if [ -f "$CLAUDE_CONFIG_DIR/.signed-out" ]; then echo '{"loggedIn":false}'; exit 0; fi
-          printf '{"loggedIn":true,"email":"%s","orgName":"Example Org","subscriptionType":"max","loginExpiresAt":"2030-01-01T12:00:00Z"}\n' "$(cat "$CLAUDE_CONFIG_DIR/.email")"
+          printf '{"loggedIn":true,"authMethod":"claude.ai","email":"%s","orgId":"org-id","orgName":"Example Org","subscriptionType":"max","loginExpiresAt":"2030-01-01T12:00:00Z"}\n' "$(cat "$CLAUDE_CONFIG_DIR/.email")"
           exit 0
         fi
         read first; read second
