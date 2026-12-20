@@ -600,6 +600,7 @@
 "Claude Code session setting updated" = "Claude Code session setting updated";
 "Claude Code does not expose that setting" = "Claude Code does not expose that setting";
 "Bypass permissions can only be chosen when a Claude Code task starts" = "Bypass permissions can only be chosen when a Claude Code task starts";
+"Bypass permissions starts when this turn and its background work end. Until then the task asks as before." = "Bypass permissions starts when this turn and its background work end. Until then the task asks as before.";
 "Claude Code does not expose that action in this session protocol" = "Claude Code does not expose that action in this session protocol";
 "This harness does not expose live session controls" = "This harness does not expose live session controls";
 "%@ preserves its model and mode inside the harness; its current headless protocol does not expose live selectors." = "%@ preserves its model and mode inside the harness; its current headless protocol does not expose live selectors.";

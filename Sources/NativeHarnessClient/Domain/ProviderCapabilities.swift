@@ -43,8 +43,16 @@ struct ProviderCapabilityState: Equatable, Sendable {
     var offersContextLimit = false
     var contextLimitAppliesLater = false
     var defaultContextLimit: UInt64?
+    var bypassAppliesLater = false
 
     static let empty = ProviderCapabilityState()
+
+    mutating func waitForBypass() {
+        bypassAppliesLater = true
+        if let index = selectors.firstIndex(where: { $0.id == ClaudeLaunchOption.permissionMode }) {
+            selectors[index].currentValue = ClaudePermissionMode.bypassPermissions
+        }
+    }
 }
 
 protocol ProviderCapabilityProviding: Actor {

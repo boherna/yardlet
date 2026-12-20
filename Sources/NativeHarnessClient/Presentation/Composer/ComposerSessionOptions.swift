@@ -330,6 +330,11 @@ enum ComposerSessionOptionsProjection {
             selector(.permission), harness: harness, session: session,
             pendingRequestCount: ConversationSessionStatusProjection.pendingPermissionCount(in: entries),
             isAttached: isAttached)
+        if providerCapabilities?.bypassAppliesLater == true {
+            let text = L10n.string("Bypass permissions starts when this turn and its background work end. Until then the task asks as before.")
+            options.permission?.explanation = .init(text: text, icon: "clock")
+            options.permission?.help = text
+        }
         options.isLoadingSettings = providerCapabilities?.isLoading == true
         options.settingsError = providerCapabilities?.errors.first
         let menu = ComposerModelMenu.provider(

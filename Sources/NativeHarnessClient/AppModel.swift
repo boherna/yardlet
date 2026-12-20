@@ -5115,6 +5115,8 @@ final class AppModel {
             await continuations.chooseContextLimit(value, for: session)
             return
         }
+        if session.harness == .claudeCode, id == ClaudeLaunchOption.permissionMode,
+           await continuations.choosePermissionMode(value, for: session) { return }
         if session.harness == .claudeCode, !isAttached(session.id),
            id == ClaudeLaunchOption.model || id == ClaudeLaunchOption.effort {
             await chooseClaudeModelBeforeAttach(id, value: value, for: session)
@@ -5164,6 +5166,7 @@ final class AppModel {
             state?.defaultContextLimit = claudeDefaultContextLimit
         }
         if continuations.contextLimitRestarts[session.id] != nil { state?.contextLimitAppliesLater = true }
+        if continuations.bypassRestarts.contains(session.id) { state?.waitForBypass() }
         return state
     }
 
@@ -5770,6 +5773,8 @@ final class AppModel {
         sessionTools.taskMayHaveSettled = { [weak self] id in self?.taskMayHaveSettled(id) }
     }
 
+    func isRuntimeStarting(_ id: UUID) -> Bool { runtimeStarts[id] != nil }
+
     func settlesForAccountMove(_ session: SessionRecord, heldMessagesGoAfter: Bool = false) -> Bool {
         accountMoveBlocker(of: session, heldMessagesGoAfter: heldMessagesGoAfter) == nil
     }
@@ -6175,6 +6180,9 @@ final class AppModel {
                     options[ClaudeLaunchOption.sessionName] = store.sessions.first { $0.id == session.id }?.title
                 }
                 await launchConfigurable.setLaunchOptions(options, for: session.id)
+                if session.harness == .claudeCode {
+                    continuations.runtimeLaunches(session.id, in: options[ClaudeLaunchOption.permissionMode])
+                }
             }
             await configureAgentTools(on: adapter, for: session)
             await configureYardletInstructions(on: adapter, harness: session.harness,
@@ -6735,7 +6743,8 @@ final class AppModel {
     }
 
     private func keepAnnouncedPermissionMode(for sessionID: UUID) async {
-        guard let session = store.sessions.first(where: { $0.id == sessionID }),
+        guard !continuations.bypassRestarts.contains(sessionID),
+              let session = store.sessions.first(where: { $0.id == sessionID }),
               session.harness == .claudeCode,
               let mode = providerCapabilitiesBySessionID[sessionID]?.selectors
                 .first(where: { $0.id == ClaudeLaunchOption.permissionMode })?.currentValue,

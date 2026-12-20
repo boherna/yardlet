@@ -15,7 +15,10 @@ lists the changes in short. Behavior the fork shares with upstream stays in the 
 - **Claude Code Bypass permissions:** `--allow-dangerously-skip-permissions` is passed only to a task launched in
   Bypass permissions (`ClaudeProcessTransport.arguments`). Upstream passes it to every launch, which lets any running
   session be switched into the bypass later. A running process enters the bypass only if it was launched with that
-  flag. The CLI is asked nothing.
+  flag. The CLI is asked nothing. When the person chooses and confirms Bypass permissions for a task launched in
+  another mode, Yardlet starts its process again in the bypass, on the same conversation and with no turn
+  (`TaskContinuationCoordinator.choosePermissionMode`): at once when idle, otherwise once its turn and background work
+  end. Until then the composer shows the choice and says that it waits, and choosing another mode takes it back.
 - **Connectors:** a redirect to another origin (scheme, host or port) goes without the `Authorization` header
   (`CrossOriginRedirectGuard`), so a connector's bearer token reaches only the server it was issued for, whatever
   URLSession would otherwise copy over. GitHub's device sign-in asks for `repo read:org` without `workflow`, so an

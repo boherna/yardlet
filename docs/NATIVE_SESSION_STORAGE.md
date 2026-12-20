@@ -257,8 +257,8 @@ read nothing in it, whatever mode the files inside have.
 - **Why a task lost its runtime, and what ended its turn:** `~/.yardlet/logs/task-coordination.log` (one JSON object a
   line, 0600, the newest half kept past 512 KiB) gets a line each time Yardlet takes a runtime off a task
   (`AppModel.detachRuntime`): the time, the task's ID, its harness and the reason (`RuntimeDetachReason`: the task was
-  removed, its account changed, a context limit, the memory saver, next-message suggestions for a task back on screen, a
-  changed CLI, a sign-in, its stream ended, an edited message). It gets one each time a turn ends too
+  removed, its account changed, a context limit, a restart into Bypass permissions, the memory saver, next-message
+  suggestions for a task back on screen, a changed CLI, a sign-in, its stream ended, an edited message). It gets one each time a turn ends too
   (`AppModel.turnEnded`), with what ended it (`TurnEndCause`: the provider's report of the task's state, a provider
   error, the stream ending, a turn that never started, a continuation that had nothing to continue) and the status it
   left. It holds nothing of the conversation, no path, account or

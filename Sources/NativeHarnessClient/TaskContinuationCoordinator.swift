@@ -40,6 +40,9 @@ final class TaskContinuationCoordinator {
         didSet { restartRecordMayHaveChanged() }
     }
     var contextLimitRestarts: [UUID: String] = [:]
+    private(set) var bypassRestarts = Set<UUID>()
+    @ObservationIgnored private var launchedInBypass = Set<UUID>()
+    @ObservationIgnored private var followingBypassRestarts = Set<UUID>()
     private(set) var accountSwitchesAfterTurn: [UUID: ProviderConnection] = [:]
     @ObservationIgnored private var switchingAfterTurn = Set<UUID>()
     @ObservationIgnored private(set) var accountMoveLooks = 0
@@ -59,6 +62,8 @@ final class TaskContinuationCoordinator {
         forgetAccountMoveHold(id)
         model?.taskMayHaveSettled(id)
         contextLimitRestarts.removeValue(forKey: id)
+        bypassRestarts.remove(id)
+        launchedInBypass.remove(id)
     }
 
     func shutdown() {
@@ -72,6 +77,7 @@ final class TaskContinuationCoordinator {
         usageLimitAutoContinueTasks.removeAll()
         connectionResumeWaits.values.forEach { $0.cancel() }
         connectionResumeWaits.removeAll()
+        bypassRestarts.removeAll()
     }
 
     func continuesCutOffTurn(_ id: UUID) -> Bool {
@@ -241,6 +247,70 @@ final class TaskContinuationCoordinator {
         guard let current = model.store.sessions.first(where: { $0.id == id }) else { return }
         do { try await model.attach(current, resumesExistingSession: current.providerSessionID != nil) }
         catch { model.errorBySessionID[id] = error.localizedDescription }
+    }
+
+    func runtimeLaunches(_ id: UUID, in permissionMode: String?) {
+        if ClaudePermissionMode.isElevated(permissionMode) {
+            launchedInBypass.insert(id)
+            if bypassRestarts.contains(id) { bypassRestarts.remove(id) }
+        } else {
+            launchedInBypass.remove(id)
+        }
+    }
+
+    func choosePermissionMode(_ value: String, for session: SessionRecord) async -> Bool {
+        guard let model, let current = model.store.sessions.first(where: { $0.id == session.id }),
+              !model.store.isTemporary(current.id) else { return false }
+        let id = current.id
+        let entersBypass = ClaudePermissionMode.isElevated(value)
+        if !entersBypass, bypassRestarts.remove(id) == nil { return false }
+        if entersBypass, model.handlesBySessionID[id] != nil, launchedInBypass.contains(id) { return false }
+        do {
+            try await model.store.updateProviderOption(id: id, optionID: ClaudeLaunchOption.permissionMode, value: value)
+        } catch {
+            model.updateProviderActionError(error, for: id)
+            return true
+        }
+        guard entersBypass else { return false }
+        guard model.handlesBySessionID[id] != nil else { return true }
+        bypassRestarts.insert(id)
+        await restartIntoBypass(id)
+        if bypassRestarts.contains(id) { Task { await followBypassRestart(of: id) } }
+        return true
+    }
+
+    private func followBypassRestart(of id: UUID) async {
+        guard followingBypassRestarts.insert(id).inserted else { return }
+        defer { followingBypassRestarts.remove(id) }
+        while let model, bypassRestarts.contains(id) {
+            let look = ContinuousClock.now
+            await restartIntoBypass(id)
+            guard bypassRestarts.contains(id) else { return }
+            await model.taskWaits.wait(for: [id], since: look, spacing: model.taskWaitTiming.moveSpacing,
+                                       fallback: model.taskWaitTiming.moveFallback)
+        }
+    }
+
+    private func restartIntoBypass(_ id: UUID) async {
+        guard let model, bypassRestarts.contains(id) else { return }
+        guard model.handlesBySessionID[id] != nil else {
+            if !model.isRuntimeStarting(id) { bypassRestarts.remove(id) }
+            return
+        }
+        guard let task = model.store.sessions.first(where: { $0.id == id }),
+              model.settlesForAccountMove(task, heldMessagesGoAfter: true), model.beginAccountSwitch(of: id) else { return }
+        defer {
+            model.endAccountSwitch(of: id)
+            model.scheduleFollowUpDrain(for: id)
+            model.scheduleShellDelivery(for: id)
+        }
+        await model.detachRuntime(of: id, reason: .permissionMode)?.value
+        guard let current = model.store.sessions.first(where: { $0.id == id }) else { return }
+        do { try await model.attach(current, resumesExistingSession: current.providerSessionID != nil) }
+        catch {
+            bypassRestarts.remove(id)
+            model.errorBySessionID[id] = error.localizedDescription
+        }
     }
 
     func continueWithAccount(_ connection: ProviderConnection, for session: SessionRecord, afterPaymentRefusal: Bool = false) async {

@@ -279,7 +279,8 @@ struct ComposerPermissionMenu: View {
                     .focused(focusedChoice, equals: choice.value)
                 }
                 if !slot.canChoose { ComposerDetachedNotice() }
-            } else if let explanation = slot.explanation {
+            }
+            if let explanation = slot.explanation {
                 Label {
                     Text(explanation.text)
                         .font(.yardlet(.caption, scale: interfaceScale))

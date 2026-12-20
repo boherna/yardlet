@@ -169,6 +169,77 @@ import XCTest
         XCTAssertEqual(afterRefusedMove, [[], [], ["After the move"]])
     }
 
+    func testChoosingTheBypassRestartsTheTaskInItOnceItsTurnEnds() async throws {
+        let root = try directory()
+        let cli = try script(root, "exit 0")
+        let adapters = AdapterLog()
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: testDefaultsSuite("BypassRestart")))
+        let model = AppModel(store: SessionStore(repository: InMemorySessionRepository()),
+            runtimeSelections: RuntimeSelectionStore(discoversRuntimes: false),
+            registry: HarnessRegistry { kind, _ in adapters.make(kind) }, preferences: defaults,
+            restoresIndexOnLaunch: false)
+        addTeardownBlock { await model.shutdown() }
+        let created = await model.createSession(harness: .claudeCode, workspaceURL: root, runtimeExecutableURL: cli,
+                                                title: "Task")
+        let task = try XCTUnwrap(created, model.errorBySessionID.values.first ?? "Missing task")
+        let providerID = try XCTUnwrap(task.providerSessionID)
+        let key = ClaudeLaunchOption.permissionMode, bypass = ClaudePermissionMode.bypassPermissions
+        func current() throws -> SessionRecord { try XCTUnwrap(model.store.sessions.first) }
+        func saved() throws -> String? { try current().providerOptions[key] }
+        func turn(_ status: SessionStatus) async throws {
+            await adapters.emit(.sessionStatusChanged(status), in: task.id)
+            try await waitUntil { model.store.sessions.first?.status == status }
+        }
+        func permission() throws -> ComposerPermissionSlot {
+            try XCTUnwrap(ComposerSessionOptionsProjection.make(
+                harness: .claudeCode, session: try current(),
+                providerCapabilities: model.composerProviderCapabilities(for: try current()), providerUsage: nil,
+                isAttached: true).permission)
+        }
+        func launches() async -> [String?] { await adapters.launchOptions().map { $0[key] } }
+
+        try await turn(.running)
+        await model.setProviderOption(key, value: bypass, for: try current())
+        XCTAssertEqual(try permission().selector?.currentValue, bypass)
+        XCTAssertNotNil(try permission().explanation, "The composer says the bypass waits")
+        let duringTurn = await adapters.resumedIDs()
+        XCTAssertEqual(duringTurn, [], "A turn is not cut off")
+        await model.setProviderOption(key, value: "auto", for: try current())
+        XCTAssertEqual(try saved(), "auto")
+        XCTAssertNil(try permission().explanation)
+        try await turn(.ready)
+        let takenBack = await adapters.resumedIDs()
+        XCTAssertEqual(takenBack, [], "A choice taken back restarts nothing")
+
+        try await turn(.running)
+        await model.setProviderOption(key, value: bypass, for: try current())
+        try await turn(.ready)
+        try await waitUntil { await adapters.resumedIDs() == [providerID] }
+        try await waitUntil { model.handlesBySessionID[task.id] != nil }
+        let afterTurn = await launches()
+        XCTAssertEqual(afterTurn.last, bypass, "The process starts in the bypass, on the same conversation")
+        XCTAssertEqual(try saved(), bypass)
+        XCTAssertNil(try permission().explanation)
+
+        await model.setProviderOption(key, value: bypass, for: try current())
+        let again = await adapters.resumedIDs()
+        XCTAssertEqual(again, [providerID], "A process started in the bypass is not restarted for it")
+
+        try await model.store.updateProviderOption(id: task.id, optionID: key, value: "auto")
+        await model.detachRuntime(of: task.id, reason: .memorySaver)?.value
+        await model.setProviderOption(key, value: bypass, for: try current())
+        XCTAssertEqual(try saved(), bypass)
+        XCTAssertNil(model.handlesBySessionID[task.id], "A task with no process takes it at its next start")
+
+        try await model.store.updateProviderOption(id: task.id, optionID: key, value: "auto")
+        try await model.attach(try current(), resumesExistingSession: true)
+        await model.setProviderOption(key, value: bypass, for: try current())
+        let idle = await launches()
+        XCTAssertEqual(Array(idle.suffix(2)), ["auto", bypass], "An idle task restarts at once")
+        let sent = await adapters.sent()
+        XCTAssertEqual(sent.joined().count, 0, "No turn is started")
+    }
+
     func testAContextLimitRestartsOnlyAnIdleTaskOnItsOwnConversation() async throws {
         let root = try directory()
         let cli = try script(root, "exit 0")

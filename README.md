@@ -6,7 +6,7 @@
 >   always waits for the 6-digit number to be compared and allowed on the Mac, and this Mac never asks for a grant
 >   when it links to another one.
 > - **Claude Code Bypass permissions:** `--allow-dangerously-skip-permissions` is passed only to a task launched in
->   Bypass permissions, so a running task can't be switched into it.
+>   Bypass permissions, so a running process can't be switched into it. Choosing it for a task restarts the task's process.
 > - **Connectors:** a redirect to another origin drops the bearer token. GitHub sign-in no longer asks for the
 >   `workflow` scope.
 > - **Privacy:** address-field suggestions (which send what you type to Google) start off. Report a Problem no
