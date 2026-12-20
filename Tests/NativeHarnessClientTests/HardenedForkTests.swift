@@ -378,6 +378,8 @@ final class HardenedForkTests: XCTestCase {
         model.store.selectedSessionID = nil
         await model.followClaudeAppActivity([conversation: ClaudeAppActivity(isWorking: true, lastActivityAt: before)])
         XCTAssertEqual(model.taskAttentionDetails[task.id]?.isRunningElsewhere, true)
+        XCTAssertEqual(TaskAttentionProjection.activityList(in: model.store.sessions, details: model.taskAttentionDetails)
+            .map(\.id), [task.id], "A task with the running dot is in the activity view")
 
         let ended = before.addingTimeInterval(120)
         await model.followClaudeAppActivity([conversation: ClaudeAppActivity(

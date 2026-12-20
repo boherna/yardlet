@@ -202,7 +202,9 @@ enum TaskAttentionProjection {
         isShellBusy: Bool = false
     ) -> TaskAttentionState {
         if waitingRequest(of: session, detail: detail) != nil || detail?.browserWait != nil { return .waiting }
-        if session.status == .running || detail?.isReconnecting == true { return .active }
+        if session.status == .running || detail?.isReconnecting == true || detail?.isRunningElsewhere == true {
+            return .active
+        }
         if session.hasUnreadUpdate, !session.isParentRead { return .unread }
         if isShellBusy { return .active }
         return .idle
