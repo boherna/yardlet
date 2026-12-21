@@ -24,6 +24,7 @@ enum ClaudeDesktopSessionCatalog {
         var earlierConversations: [EarlierConversation] = []
         var lastTurnEndedAt: Date? = nil
         var waitsOnPerson = false
+        var pullRequests: [TaskPullRequestLink] = []
     }
 
     struct EarlierConversation: Equatable, Sendable {
@@ -75,7 +76,15 @@ enum ClaudeDesktopSessionCatalog {
             additionalDirectories: additionalDirectories(value["additionalDirectories"], besides: workspace),
             scheduledTaskID: text(value["scheduledTaskId"]), createdAt: time("createdAt"),
             earlierConversations: earlier, lastTurnEndedAt: time("lastTurnEdgeAt"),
-            waitsOnPerson: waitsOnPerson(value))
+            waitsOnPerson: waitsOnPerson(value), pullRequests: pullRequests(value["prs"]))
+    }
+
+    private static func pullRequests(_ value: Any?) -> [TaskPullRequestLink] {
+        TaskPullRequestLink.distinct(((value as? [Any]) ?? []).suffix(64).reversed().compactMap { item in
+            (item as? [String: Any]).flatMap {
+                TaskPullRequestLink(number: $0["prNumber"], url: $0["url"], repository: $0["repo"])
+            }
+        })
     }
 
     private static func waitsOnPerson(_ value: [String: Any]) -> Bool {

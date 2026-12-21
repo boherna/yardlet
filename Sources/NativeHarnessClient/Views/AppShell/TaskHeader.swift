@@ -22,6 +22,7 @@ struct TaskHeaderActions {
     var canOpenOriginalConversation: (SessionRecord) -> Bool = { _ in false }
     var onOpenOriginalConversation: ((SessionRecord) -> Void)? = nil
     var pullRequest: (SessionRecord) -> TaskPullRequest? = { _ in nil }
+    var otherPullRequests: (SessionRecord) -> [TaskPullRequest] = { _ in [] }
     var onOpenPullRequest: (URL) -> Void = { NSWorkspace.shared.open($0) }
     var servers: (SessionRecord) -> [TaskServerPort] = { _ in [] }
     var onOpenServer: (SessionRecord, TaskServerPort) -> Void = { _, _ in }
@@ -141,7 +142,7 @@ struct TaskHeaderStatus: View {
 
     var body: some View {
         let servers = showsServers ? actions.servers(session) : []
-        if servers.isEmpty {
+        if servers.isEmpty, actions.otherPullRequests(session).isEmpty {
             row(servers: servers, extent: .none)
         } else {
             ViewThatFits(in: .horizontal) {
@@ -167,6 +168,9 @@ struct TaskHeaderStatus: View {
             }
             if let pullRequest = actions.pullRequest(session) {
                 TaskPullRequestBadgeView(badge: TaskPullRequestBadge(pullRequest), onOpen: actions.onOpenPullRequest)
+                TaskOtherPullRequests(pullRequests: actions.otherPullRequests(session),
+                                      badgeLimit: extent == .all ? 2 : 0, isShort: extent == .none,
+                                      onOpen: actions.onOpenPullRequest)
             }
             if extent != .none {
                 TaskServersLink(servers: servers, listsOthers: extent == .all, compact: compact) {
@@ -175,6 +179,54 @@ struct TaskHeaderStatus: View {
             }
             TaskHeaderActivity(status: session.status)
         }
+    }
+}
+
+struct TaskOtherPullRequests: View {
+    let pullRequests: [TaskPullRequest]
+    let badgeLimit: Int
+    var isShort = false
+    let onOpen: (URL) -> Void
+
+    var body: some View {
+        ForEach(pullRequests.prefix(badgeLimit), id: \.url) { pullRequest in
+            TaskPullRequestBadgeView(badge: TaskPullRequestBadge(pullRequest), onOpen: onOpen)
+        }
+        let rest = Array(pullRequests.dropFirst(badgeLimit))
+        if !rest.isEmpty {
+            Menu {
+                ForEach(rest, id: \.url) { pullRequest in
+                    Button(TaskPullRequestBadge(pullRequest).menuTitle) { onOpen(pullRequest.url) }
+                }
+            } label: {
+                TaskHeaderMoreLabel(count: rest.count, isShort: isShort)
+            }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .parityPointer()
+            .fixedSize()
+            .help(rest.map { TaskPullRequestBadge($0).menuTitle }.joined(separator: "\n"))
+            .accessibilityLabel(L10n.string("This task's other pull requests"))
+        }
+    }
+}
+
+struct TaskHeaderMoreLabel: View {
+    let count: Int
+    var compact = false
+    var isShort = false
+    @Environment(\.yardletInterfaceScale) private var interfaceScale
+
+    var body: some View {
+        HStack(spacing: ParitySpace.s4) {
+            Text(isShort ? "+\(count)" : L10n.format("and %lld more", count))
+                .font(.parity(.caption, scale: interfaceScale))
+            Image(systemName: "chevron.down")
+                .font(.system(size: (compact ? 8 : 8.5) * interfaceScale, weight: .semibold))
+        }
+        .foregroundStyle(.secondary)
+        .contentShape(Rectangle())
     }
 }
 
@@ -210,14 +262,7 @@ struct TaskServersLink: View {
                         Button(Self.line(server)) { onOpen(server) }
                     }
                 } label: {
-                    HStack(spacing: ParitySpace.s4) {
-                        Text(L10n.format("and %lld more", servers.count - 1))
-                            .font(.parity(.caption, scale: interfaceScale))
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: (compact ? 8 : 8.5) * interfaceScale, weight: .semibold))
-                    }
-                    .foregroundStyle(.secondary)
-                    .contentShape(Rectangle())
+                    TaskHeaderMoreLabel(count: servers.count - 1, compact: compact)
                 }
                 .menuStyle(.button)
                 .buttonStyle(.plain)
