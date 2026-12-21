@@ -2320,6 +2320,8 @@
 "Cancel Update" = "取消更新";
 "Yardlet installs the update and restarts once no task is running." = "当没有任务运行时，Yardlet 将安装更新并重启。";
 "Restart to update" = "重启以更新";
+"Install Yardlet %@?" = "安装 Yardlet %@？";
+"Install the Yardlet update?" = "安装 Yardlet 更新？";
 "Yardlet Instructions" = "Yardlet 指令";
 "Use Yardlet instructions" = "使用 Yardlet 指令";
 "Added to tasks Yardlet starts or resumes. A running task gets changes when it next resumes." = "会添加到 Yardlet 启动或恢复的任务中。正在运行的任务将在下次恢复时应用更改。";
@@ -2964,6 +2966,8 @@
 "The browser did not hand over the new passkey." = "浏览器未移交新的通行密钥。";
 "Check for Updates…" = "检查更新…";
 "Automatically check for updates" = "自动检查更新";
+"Send anonymous usage counts" = "发送匿名使用计数";
+"At most once a day, sends the platform, architecture and Yardlet version, and whether this is the first use of the day, week or month. No device ID, IP address, account or conversation is recorded." = "每天最多发送一次平台、架构、Yardlet 版本，以及是否为当日、本周或本月的首次使用。不会记录设备 ID、IP 地址、账号或对话内容。";
 "This page has no code field to fill." = "此页面没有可填充的验证码字段。";
 "No two-factor QR code is on the screen." = "屏幕上没有双重认证二维码。";
 "The two-factor code on the screen is already saved." = "屏幕上的双重认证验证码已保存。";
@@ -4628,7 +4632,7 @@
 "Signs %@ out on this computer." = "将在这台电脑上退出 %@ 的登录。";
 "This copy of Yardlet was not installed, so it does not update itself." = "此 Yardlet 副本未经安装，因此不会自动更新。";
 "Version %@ is ready and installs when Yardlet quits." = "版本 %@ 已就绪，将在退出 Yardlet 时安装。";
-"Yardlet checks for updates once a day." = "Yardlet 每天检查一次更新。";
+"Yardlet checks for updates every four hours." = "Yardlet 每 4 小时检查一次更新。";
 "Couldn't check for updates: %@" = "无法检查更新：%@";
 "Find your computers and connect to them from here." = "在此查找你的电脑并连接。";
 "Computers signed in to this account can connect to this one." = "登录到此账号的电脑可以连接到这台电脑。";

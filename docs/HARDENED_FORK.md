@@ -38,6 +38,11 @@ its own with no inherited descriptors, so ending the app's process group cannot 
 minutes if the app never quits. `RestartResume.Trigger.update` stays only so that records written by upstream builds
 still read. To change versions, build from source and replace the app.
 
+## No usage counts
+
+Upstream's anonymous active counts (`ActiveCounter`, sent to `yardlet.app/_p`) and their setting are removed. The app
+sends no usage data.
+
 ## Claude app sessions by repository
 
 The Claude app lists its Code sessions by Git repository (`gitAnchors[].gitRoot`), not by each session's own folder.

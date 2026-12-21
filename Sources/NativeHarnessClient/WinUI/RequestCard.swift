@@ -45,13 +45,15 @@ final class RequestCard {
     }
 
     func place(in panel: StackPanel) {
-        if let host {
-            var index: UInt32 = 0
-            if host.children.indexOf(view, &index) { host.children.removeAt(index) }
-        }
-        panel.children.append(view)
-        host = panel
+        host = ConversationCardPlacement.place(view, in: panel, from: host)
     }
+
+    func claimed(by panel: StackPanel) -> UIElement {
+        host = ConversationCardPlacement.claim(view, for: panel, from: host)
+        return view
+    }
+
+    var heldFocus: HeldFocus? { HeldFocus(fields) }
 
     private var responses: [ConversationRequestResponse] {
         respond != nil && request.state == .pending ? request.responses : []
@@ -563,8 +565,8 @@ final class RequestCard {
             field.placeholderText = placeholder
             field.password = input.text[step.id] ?? ""
             field.isEnabled = isAnswerable
-            field.passwordChanged.addHandler { [weak self, weak field] _, _ in
-                guard let self, let field, field.password != (self.input.text[step.id] ?? "") else { return }
+            field.passwordChanged.addHandler { [weak self] sender, _ in
+                guard let self, let field = sender as? PasswordBox, field.password != (self.input.text[step.id] ?? "") else { return }
                 self.input.setCustomAnswer(field.password, for: step)
                 if !field.password.isEmpty { self.customChosen.remove(step.id) }
                 self.refresh()
@@ -583,8 +585,8 @@ final class RequestCard {
         field.text = input.text[step.id] ?? ""
         field.textWrapping = .wrap
         field.isEnabled = isAnswerable
-        field.textChanged.addHandler { [weak self, weak field] _, _ in
-            guard let self, let field, field.text != (self.input.text[step.id] ?? "") else { return }
+        field.textChanged.addHandler { [weak self] sender, _ in
+            guard let self, let field = sender as? TextBox, field.text != (self.input.text[step.id] ?? "") else { return }
             self.input.setCustomAnswer(field.text, for: step)
             if !field.text.isEmpty { self.customChosen.remove(step.id) }
             self.refresh()
@@ -688,8 +690,8 @@ final class RequestCard {
         reason.text = input.reason
         reason.textWrapping = .wrap
         try? AutomationProperties.setName(reason, L10n.string("Tell Claude what to change"))
-        reason.textChanged.addHandler { [weak self, weak reason] _, _ in
-            guard let self, let reason else { return }
+        reason.textChanged.addHandler { [weak self] sender, _ in
+            guard let self, let reason = sender as? TextBox else { return }
             self.input.reason = reason.text
         }
         fields.append(reason)
@@ -718,11 +720,11 @@ final class RequestCard {
         if case .boolean = field.kind {
             let box = CheckBox()
             Self.suppressFocusVisual(box)
-            box.content = field.label
+            Self.wrapLabel(box, field.label)
             box.isEnabled = isAnswerable
             try? AutomationProperties.setName(box, field.label)
-            box.click.addHandler { [weak self, weak box] _, _ in
-                guard let self, let box else { return }
+            box.click.addHandler { [weak self] sender, _ in
+                guard let self, let box = sender as? CheckBox else { return }
                 self.input.fields[field.id] = .flag(box.isChecked == true)
                 self.refresh()
             }
@@ -753,8 +755,8 @@ final class RequestCard {
             if case let .text(text)? = form.value(of: field, in: input.fields) { box.text = text }
             box.isEnabled = isAnswerable
             try? AutomationProperties.setName(box, field.label)
-            box.textChanged.addHandler { [weak self, weak box] _, _ in
-                guard let self, let box else { return }
+            box.textChanged.addHandler { [weak self] sender, _ in
+                guard let self, let box = sender as? TextBox else { return }
                 self.input.fields[field.id] = .text(box.text)
                 self.refresh()
             }
@@ -794,7 +796,7 @@ final class RequestCard {
             if isMultiple {
                 let box = CheckBox()
                 Self.suppressFocusVisual(box)
-                box.content = option.title
+                Self.wrapLabel(box, option.title)
                 box.isEnabled = isAnswerable
                 box.click.addHandler { _, _ in pick() }
                 refreshers.append { box.isChecked = isPicked() }
@@ -802,7 +804,7 @@ final class RequestCard {
             } else {
                 let radio = RadioButton()
                 Self.suppressFocusVisual(radio)
-                radio.content = option.title
+                Self.wrapLabel(radio, option.title)
                 radio.groupName = groupName(field.id)
                 radio.isEnabled = isAnswerable
                 radio.click.addHandler { _, _ in pick() }
@@ -921,6 +923,13 @@ final class RequestCard {
         ConversationStyle.text(string, size: size, tone: muted ? .secondary : .primary, semibold: semibold)
     }
 
+    private static func wrapLabel(_ control: ContentControl, _ title: String) {
+        control.content = ConversationStyle.text(title, size: ConversationStyle.calloutSize, selectable: false)
+        control.minWidth = 0
+        control.horizontalAlignment = .stretch
+        try? AutomationProperties.setName(control, title)
+    }
+
     private static func code(_ string: String) -> TextBlock {
         let block = ConversationStyle.text(string, size: ConversationStyle.codeSize)
         block.fontFamily = ConversationStyle.codeFont()
@@ -942,13 +951,13 @@ final class RequestCard {
             let idle = hovered && isAnswerable ? WindowsTheme.hoverFill : ConversationStyle.clear
             target.background = (picked ? WindowsTheme.selectedFill : idle).brush
         }
-        row.pointerEntered.addHandler { [weak row] _, _ in
-            guard let row else { return }
+        row.pointerEntered.addHandler { sender, _ in
+            guard let row = sender as? Border else { return }
             hovered = true
             paint(row)
         }
-        row.pointerExited.addHandler { [weak row] _, _ in
-            guard let row else { return }
+        row.pointerExited.addHandler { sender, _ in
+            guard let row = sender as? Border else { return }
             hovered = false
             paint(row)
         }
@@ -1044,13 +1053,15 @@ final class CodexQuestionCard {
     }
 
     func place(in panel: StackPanel) {
-        if let host {
-            var index: UInt32 = 0
-            if host.children.indexOf(view, &index) { host.children.removeAt(index) }
-        }
-        panel.children.append(view)
-        host = panel
+        host = ConversationCardPlacement.place(view, in: panel, from: host)
     }
+
+    func claimed(by panel: StackPanel) -> UIElement {
+        host = ConversationCardPlacement.claim(view, for: panel, from: host)
+        return view
+    }
+
+    var heldFocus: HeldFocus? { HeldFocus(fields) }
 
     private var steps: [ConversationQuestionStep] { questions.map(ConversationQuestionStep.init) }
 
@@ -1188,8 +1199,8 @@ final class CodexQuestionCard {
         field.text = input.text[step.id] ?? ""
         field.textWrapping = .wrap
         field.isEnabled = isAnswerable
-        field.textChanged.addHandler { [weak self, weak field] _, _ in
-            guard let self, let field, field.text != (self.input.text[step.id] ?? "") else { return }
+        field.textChanged.addHandler { [weak self] sender, _ in
+            guard let self, let field = sender as? TextBox, field.text != (self.input.text[step.id] ?? "") else { return }
             self.input.setCustomAnswer(field.text, for: step)
             if !field.text.isEmpty { self.customChosen.remove(step.id) }
             self.refresh()

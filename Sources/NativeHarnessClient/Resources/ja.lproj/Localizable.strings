@@ -2320,6 +2320,8 @@
 "Cancel Update" = "アップデートをキャンセル";
 "Yardlet installs the update and restarts once no task is running." = "実行中のタスクがなくなると、Yardlet がアップデートをインストールして再起動します。";
 "Restart to update" = "再起動してアップデート";
+"Install Yardlet %@?" = "Yardlet %@ をインストールしますか？";
+"Install the Yardlet update?" = "Yardlet のアップデートをインストールしますか？";
 "Yardlet Instructions" = "Yardlet 指示";
 "Use Yardlet instructions" = "Yardlet 指示を使用";
 "Added to tasks Yardlet starts or resumes. A running task gets changes when it next resumes." = "Yardlet が開始または再開するタスクに追加されます。実行中のタスクには、次回の再開時に変更が反映されます。";
@@ -2964,6 +2966,8 @@
 "The browser did not hand over the new passkey." = "ブラウザが新しいパスキーを引き渡せませんでした。";
 "Check for Updates…" = "アップデートを確認…";
 "Automatically check for updates" = "アップデートを自動的に確認";
+"Send anonymous usage counts" = "匿名の利用カウントを送信";
+"At most once a day, sends the platform, architecture and Yardlet version, and whether this is the first use of the day, week or month. No device ID, IP address, account or conversation is recorded." = "1日に最大1回、プラットフォーム、アーキテクチャ、Yardlet のバージョン、および日・週・月の初回利用かどうかだけを送信します。デバイス ID、IP アドレス、アカウント、会話内容は記録されません。";
 "This page has no code field to fill." = "このページには入力できるコード欄がありません。";
 "No two-factor QR code is on the screen." = "画面上に2要素認証の QR コードがありません。";
 "The two-factor code on the screen is already saved." = "画面上の2要素認証コードはすでに保存されています。";
@@ -4628,7 +4632,7 @@
 "Signs %@ out on this computer." = "このコンピュータで %@ からサインアウトします。";
 "This copy of Yardlet was not installed, so it does not update itself." = "この Yardlet はインストールされていないため、自動ではアップデートされません。";
 "Version %@ is ready and installs when Yardlet quits." = "バージョン %@ の準備ができました。Yardlet を終了するとインストールされます。";
-"Yardlet checks for updates once a day." = "Yardlet は 1 日に 1 回アップデートを確認します。";
+"Yardlet checks for updates every four hours." = "Yardlet は 4 時間ごとにアップデートを確認します。";
 "Couldn't check for updates: %@" = "アップデートを確認できませんでした: %@";
 "Find your computers and connect to them from here." = "自分のコンピュータを検索し、ここから接続します。";
 "Computers signed in to this account can connect to this one." = "このアカウントにサインインしているコンピュータから、このコンピュータに接続できます。";

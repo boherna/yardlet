@@ -26,6 +26,7 @@ const ACCOUNT_EVENTS = ["account.signUp", "account.signIn", "account.signInFaile
 const n = "SUM(_sample_interval * double1) AS n";
 const since = `timestamp > NOW() - INTERVAL '${days}' DAY`;
 const day = "formatDateTime(toStartOfInterval(timestamp, INTERVAL '1' DAY), '%Y-%m-%d') AS day";
+const active = "SUM(_sample_interval * double1) AS dau, SUM(_sample_interval * double2) AS wau, SUM(_sample_interval * double3) AS mau";
 const events = (names) => `blob1 IN (${names.map((name) => `'${name}'`).join(", ")})`;
 
 const sections = [
@@ -48,7 +49,7 @@ const sections = [
           WHERE ${since} AND ${events(ACCOUNT_EVENTS)} GROUP BY event, label1, label2 ORDER BY event, n DESC`,
   },
   {
-    title: "Update checks by version (a Mac checks about once a day, so n / days approximates active installs)",
+    title: "Update checks by version (a Mac checks about every four hours, so n / days is about six per active install; count installs with app.active)",
     columns: ["version", "arch", "n", "perDay"],
     sql: `SELECT blob2 AS version, blob3 AS arch, ${n} FROM ${dataset}
           WHERE ${since} AND blob1 = 'update.check' GROUP BY version, arch ORDER BY n DESC`,
@@ -59,6 +60,18 @@ const sections = [
     columns: ["day", "arch", "n"],
     sql: `SELECT ${day}, blob3 AS arch, ${n} FROM ${dataset}
           WHERE ${since} AND blob1 = 'update.check' GROUP BY day, arch ORDER BY day, arch`,
+  },
+  {
+    title: "Active apps by day (first ping of each UTC day, ISO week and month; a day's wau and mau count only apps whose week or month began that day)",
+    columns: ["day", "dau", "wau", "mau"],
+    sql: `SELECT ${day}, ${active} FROM ${dataset}
+          WHERE ${since} AND blob1 = 'app.active' GROUP BY day ORDER BY day`,
+  },
+  {
+    title: "Active apps by platform, architecture and version (dau summed over the period)",
+    columns: ["platform", "arch", "version", "dau", "wau", "mau"],
+    sql: `SELECT blob2 AS platform, blob3 AS arch, blob4 AS version, ${active} FROM ${dataset}
+          WHERE ${since} AND blob1 = 'app.active' GROUP BY platform, arch, version ORDER BY dau DESC`,
   },
   {
     title: "Downloads by channel and architecture (crawlers and HEAD requests not counted)",
@@ -90,7 +103,7 @@ function table(columns, rows) {
   const cells = rows.map((row) =>
     columns.map((column) => {
       const value = row[column];
-      if (column === "n" || column === "perDay") {
+      if (["n", "perDay", "dau", "wau", "mau"].includes(column)) {
         const number = Number(value);
         return Number.isInteger(number) ? String(number) : number.toFixed(1);
       }

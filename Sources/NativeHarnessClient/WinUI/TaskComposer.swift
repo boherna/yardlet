@@ -64,9 +64,7 @@ final class TaskComposer {
         noticeView.isTextSelectionEnabled = true
         noticeView.foreground = WindowsTheme.secondaryText.brush
         noticeView.fontSize = 12
-        noticeView.maxWidth = WindowsTheme.contentWidth
-        noticeView.horizontalAlignment = .stretch
-        noticeView.margin = Thickness(left: 39, top: 8, right: 39, bottom: 0)
+        WindowsTheme.conversationColumn(noticeView, inset: 15, top: 8)
         noticeView.visibility = .collapsed
 
         let field = card.field
@@ -100,6 +98,7 @@ final class TaskComposer {
         stopButton.visibility = .collapsed
 
         chips.redraw = { [weak self] in self?.redrawControls() }
+        chips.host = { [weak self] in self?.card.view }
         chips.choose = { [weak self] id, value, apply in self?.choose(id, value, apply) }
         chips.prepareModels = { [weak self] hasChoices in
             guard let self, let session = self.session else { return }

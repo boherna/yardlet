@@ -71,6 +71,26 @@ final class QuitConfirmationTests: XCTestCase {
         XCTAssertFalse(off.message.contains("\n\n"), "With the setting off the confirmation is as it was")
     }
 
+    func testAQuitThatArrivesWhileYardletAsksIsTurnedAway() {
+        let task = session(.claudeCode, title: "Release notes", providerSessionID: "claude-1")
+        let model = AppModel(store: SessionStore(sessions: [task], repository: InMemorySessionRepository(sessions: [task])),
+                             runtimeSelections: RuntimeSelectionStore(), restoresIndexOnLaunch: false)
+        let delegate = NativeHarnessClientAppDelegate()
+        delegate.model = model
+        var prompts = 0
+        delegate.terminationPrompt = { [weak delegate] _ in
+            prompts += 1
+            if prompts == 1 {
+                XCTAssertEqual(delegate?.applicationShouldTerminate(NSApplication.shared), .terminateCancel)
+            }
+            return false
+        }
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApplication.shared), .terminateCancel)
+        XCTAssertEqual(prompts, 1, "No second alert while the first is open")
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApplication.shared), .terminateCancel)
+        XCTAssertEqual(prompts, 2, "The next quit asks again")
+    }
+
     func testNoMenuOffersAnUpdate() {
         let sections = SettingsSection.available(hasAccounts: true, hasConnectors: true, hasVault: true, hasRemote: true,
                                                  hasUsage: true)
@@ -79,7 +99,7 @@ final class QuitConfirmationTests: XCTestCase {
         for title in titles {
             XCTAssertFalse(title.localizedCaseInsensitiveContains("update"), title)
         }
-        XCTAssertFalse(YardletSettingCatalog.all.contains { $0.id == "check_for_updates" })
+        XCTAssertFalse(YardletSettingCatalog.all.contains { ["check_for_updates", "anonymous_active_counts"].contains($0.id) })
         XCTAssertNil(Bundle.main.object(forInfoDictionaryKey: "SUFeedURL"))
     }
 

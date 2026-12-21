@@ -201,7 +201,7 @@ final class GeneralSettings {
         if let downloaded = updater.downloaded {
             return L10n.format("Version %@ is ready and installs when Yardlet quits.", downloaded)
         }
-        return L10n.string("Yardlet checks for updates once a day.")
+        return L10n.string("Yardlet checks for updates every four hours.")
     }
 
     private func check() {
@@ -346,8 +346,8 @@ final class SettingsGroup {
             item.text = option.title
             item.groupName = name
             item.isChecked = option.value == selected
-            item.click.addHandler { [weak item] _, _ in
-                item?.isChecked = true
+            item.click.addHandler { sender, _ in
+                (sender as? RadioMenuFlyoutItem)?.isChecked = true
                 label?.title.text = option.title
                 pick(option.value)
             }
