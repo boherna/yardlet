@@ -300,6 +300,7 @@ final class TaskContinuationCoordinator {
         guard let task = model.store.sessions.first(where: { $0.id == id }),
               model.settlesForAccountMove(task, heldMessagesGoAfter: true), model.beginAccountSwitch(of: id) else { return }
         defer {
+            bypassRestarts.remove(id)
             model.endAccountSwitch(of: id)
             model.scheduleFollowUpDrain(for: id)
             model.scheduleShellDelivery(for: id)
@@ -307,10 +308,7 @@ final class TaskContinuationCoordinator {
         await model.detachRuntime(of: id, reason: .permissionMode)?.value
         guard let current = model.store.sessions.first(where: { $0.id == id }) else { return }
         do { try await model.attach(current, resumesExistingSession: current.providerSessionID != nil) }
-        catch {
-            bypassRestarts.remove(id)
-            model.errorBySessionID[id] = error.localizedDescription
-        }
+        catch { model.errorBySessionID[id] = error.localizedDescription }
     }
 
     func continueWithAccount(_ connection: ProviderConnection, for session: SessionRecord, afterPaymentRefusal: Bool = false) async {

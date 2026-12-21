@@ -6180,9 +6180,9 @@ final class AppModel {
                     options[ClaudeLaunchOption.sessionName] = store.sessions.first { $0.id == session.id }?.title
                 }
                 await launchConfigurable.setLaunchOptions(options, for: session.id)
-                if session.harness == .claudeCode {
-                    continuations.runtimeLaunches(session.id, in: options[ClaudeLaunchOption.permissionMode])
-                }
+            }
+            if session.harness == .claudeCode {
+                continuations.runtimeLaunches(session.id, in: session.providerOptions[ClaudeLaunchOption.permissionMode])
             }
             await configureAgentTools(on: adapter, for: session)
             await configureYardletInstructions(on: adapter, harness: session.harness,

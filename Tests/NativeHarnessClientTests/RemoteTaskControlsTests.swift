@@ -240,6 +240,12 @@ final class RemoteTaskControlsTests: XCTestCase {
         try await waitUntil { client.taskSettings[taskID]?.first { $0.role == "permission" }?.elevated == true }
         let selections = await adapter.providerOptionSelections
         XCTAssertEqual(selections[permission.id], ClaudePermissionMode.bypassPermissions)
+        try await waitUntil {
+            host.handlesBySessionID[session.id] != nil
+                && host.store.sessions.first { $0.id == session.id }.map { host.settlesForAccountMove($0) } == true
+        }
+        let restarts = await adapter.closeCount
+        XCTAssertEqual(restarts, 1, "One choice restarts the task's process once")
 
         let listed = await client.composerCommands(taskID)
         let commands = try XCTUnwrap(listed)
