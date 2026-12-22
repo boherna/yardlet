@@ -2582,8 +2582,8 @@ final class AppModel {
     }
 
     func refreshTaskFolder(_ id: UUID) async {
-        guard let session = store.sessions.first(where: { $0.id == id }), taskFolderMissing(session) != nil
-        else { return }
+        guard let session = store.sessions.first(where: { $0.id == id }), taskFolderMissing(session) != nil,
+              await !followMovedClaudeFolder(of: session) else { return }
         let recovery = await worktrees.folderRecovery(
             workspaceURL: session.workspaceURL, repositoryURL: session.originWorkspaceURL, branch: session.branch,
             worktreeName: session.worktreeName
@@ -2597,6 +2597,15 @@ final class AppModel {
                 && isDirectory.boolValue ? origin : nil
         }
         if missingTaskFolders[id] != missing { missingTaskFolders[id] = missing }
+    }
+
+    func beginTaskFolderRecovery(_ id: UUID) -> Bool {
+        recoveringTaskFolders.insert(id).inserted
+    }
+
+    func endTaskFolderRecovery(_ id: UUID) {
+        recoveringTaskFolders.remove(id)
+        taskMayHaveSettled(id)
     }
 
     func recreateTaskWorktree(_ id: UUID) async {
@@ -4549,6 +4558,9 @@ final class AppModel {
         guard !plan.isEmpty else {
             sessionListFollowForget(keptListed.subtracting(store.sessions.map(\.id)))
             return
+        }
+        for (id, folder) in plan.folders.sorted(by: { $0.key.uuidString < $1.key.uuidString }) {
+            if let task = store.sessions.first(where: { $0.id == id }) { await moveClaudeTask(task, to: folder) }
         }
         for (id, date) in plan.activity.sorted(by: { $0.key.uuidString < $1.key.uuidString }) {
             _ = try? await store.moveLastActivity(id: id, forwardTo: date)
