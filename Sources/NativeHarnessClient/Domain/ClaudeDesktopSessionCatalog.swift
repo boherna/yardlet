@@ -89,9 +89,14 @@ enum ClaudeDesktopSessionCatalog {
 
     private static func waitsOnPerson(_ value: [String: Any]) -> Bool {
         if value["standingAsk"] is [String: Any] { return true }
-        guard let summary = value["postTurnSummary"] as? [String: Any], summary["asks_user"] as? Bool == true,
-              let about = text(value["postTurnSummaryFor"]), about == text(value["lastAssistantUuid"]) else { return false }
-        return true
+        let about = text(value["postTurnSummaryFor"])
+        let summary = about != nil && about == text(value["lastAssistantUuid"])
+            ? value["postTurnSummary"] as? [String: Any] : nil
+        let wrapUp = value["turnWrapUp"] as? [String: Any]
+        guard summary?["asks_user"] as? Bool == true || wrapUp?["asksUser"] as? Bool == true else { return false }
+        let category = summary?["status_category"] as? String
+        if let wrapUp { return category != "failed" && text(wrapUp["needsUser"]) != nil }
+        return category == "blocked" || category == "need_input"
     }
 
     private static func additionalDirectories(_ value: Any?, besides workspace: URL) -> [URL] {

@@ -302,6 +302,22 @@ final class HardenedForkTests: XCTestCase {
          "postTurnSummary": {"status_category": "blocked", "asks_user": true}, "postTurnSummaryFor": "a2"}
         """#.utf8)))
         XCTAssertFalse(earlierSummary.waitsOnPerson, "A summary of an earlier turn says nothing of the latest")
+        func waits(_ category: String, asks: Bool, wrapUp: String? = nil) throws -> Bool {
+            let wrap = wrapUp.map { #", "turnWrapUp": \#($0)"# } ?? ""
+            return try XCTUnwrap(ClaudeDesktopSessionCatalog.session(from: Data(#"""
+            {"cliSessionId": "11111111-2222-4333-8444-555555555555", "cwd": "/tmp/w", "lastAssistantUuid": "a2",
+             "postTurnSummary": {"status_category": "\#(category)", "asks_user": \#(asks)}, "postTurnSummaryFor": "a2"\#(wrap)}
+            """#.utf8))).waitsOnPerson
+        }
+        let done = #"{"description": "The roll-up is written."}"#
+        let question = #"{"description": "Two ways to go.", "needsUser": "Which one?", "asksUser": true}"#
+        XCTAssertFalse(try waits("completed", asks: true), "A finished turn waits on nobody")
+        XCTAssertFalse(try waits("completed", asks: true, wrapUp: done))
+        XCTAssertFalse(try waits("blocked", asks: true, wrapUp: done), "What the turn said of itself comes first")
+        XCTAssertTrue(try waits("completed", asks: false, wrapUp: question))
+        XCTAssertFalse(try waits("failed", asks: false, wrapUp: question))
+        XCTAssertTrue(try waits("need_input", asks: true))
+        XCTAssertFalse(try waits("blocked", asks: false))
     }
 
     func testATurnTheClaudeAppRunsShowsTheRunningMark() {
