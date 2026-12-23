@@ -690,8 +690,11 @@ homes, and stores the provider session ID, the `.native` scope and the account b
   only read, without its lock: each table and log is searched for the entry (a file again only when its size or date
   changed), and the write with the highest sequence number is the list. A task on a conversation Yardlet is not
   running itself shows the running dot while that process is `busy`, and the waiting mark while its latest turn asks
-  the person something: `standingAsk` is set, or the app's summary of that turn (`postTurnSummary` for
-  `lastAssistantUuid`) has `asks_user`. Such a task counts as working or waiting wherever tasks are listed by state:
+  the person something: `standingAsk` is set, or the turn asks and ended waiting on them, by the Claude app's own rule.
+  It asks when the app's summary of that turn (`postTurnSummary` for `lastAssistantUuid`) has `asks_user`, or the turn's
+  own closing note (`turnWrapUp`) has `asksUser`. It waits when the note names what it needs (`needsUser`) and the turn
+  did not fail, or, without a note, when the summary's `status_category` is `blocked` or `need_input`. A finished turn
+  can carry `asks_user` too, and shows no mark. Such a task counts as working or waiting wherever tasks are listed by state:
   the activity view, the sidebar grouped by state, the menu bar and the home. A session going onto the unread list
   moves its task's activity forward to the turn and makes the task unread, unless it is in front of the person:
   selected or in the focused split while Yardlet is the active app. A task made unread while selected in a Yardlet in the background is read when Yardlet comes to the
