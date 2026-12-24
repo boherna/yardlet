@@ -24,6 +24,7 @@ enum ClaudeDesktopSessionCatalog {
         var earlierConversations: [EarlierConversation] = []
         var lastTurnEndedAt: Date? = nil
         var waitsOnPerson = false
+        var askedInMessage: String? = nil
         var pullRequests: [TaskPullRequestLink] = []
     }
 
@@ -76,7 +77,8 @@ enum ClaudeDesktopSessionCatalog {
             additionalDirectories: additionalDirectories(value["additionalDirectories"], besides: workspace),
             scheduledTaskID: text(value["scheduledTaskId"]), createdAt: time("createdAt"),
             earlierConversations: earlier, lastTurnEndedAt: time("lastTurnEdgeAt"),
-            waitsOnPerson: waitsOnPerson(value), pullRequests: pullRequests(value["prs"]))
+            waitsOnPerson: waitsOnPerson(value), askedInMessage: askedInMessage(value),
+            pullRequests: pullRequests(value["prs"]))
     }
 
     private static func pullRequests(_ value: Any?) -> [TaskPullRequestLink] {
@@ -97,6 +99,12 @@ enum ClaudeDesktopSessionCatalog {
         let category = summary?["status_category"] as? String
         if let wrapUp { return category != "failed" && text(wrapUp["needsUser"]) != nil }
         return category == "blocked" || category == "need_input"
+    }
+
+    private static func askedInMessage(_ value: [String: Any]) -> String? {
+        guard text((value["turnWrapUp"] as? [String: Any])?["needsUser"]) == nil else { return nil }
+        if let standing = value["standingAsk"] as? [String: Any] { return text(standing["id"]) }
+        return text(value["lastAssistantUuid"])
     }
 
     private static func additionalDirectories(_ value: Any?, besides workspace: URL) -> [URL] {

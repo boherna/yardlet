@@ -47,7 +47,9 @@ struct ClaudeAppActivityReader: Sendable {
 
     private var files: [URL: Cached] = [:]
 
-    mutating func read(root: URL, busy: Set<String>, unread: Set<String>?) -> [String: ClaudeAppActivity] {
+    mutating func read(
+        root: URL, configDirectory: URL, busy: Set<String>, unread: Set<String>?
+    ) -> [String: ClaudeAppActivity] {
         let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey]
         var kept: [URL: Cached] = [:]
         var sessions: [ClaudeDesktopSessionCatalog.Session] = []
@@ -59,7 +61,10 @@ struct ClaudeAppActivityReader: Sendable {
             if let known = files[file], known.modified == modified, known.size == size {
                 cached = known
             } else {
-                let session = (try? Data(contentsOf: file)).flatMap(ClaudeDesktopSessionCatalog.session(from:))
+                var session = (try? Data(contentsOf: file)).flatMap(ClaudeDesktopSessionCatalog.session(from:))
+                if let asking = session, Self.asksOnlyInAQuote(asking, configDirectory: configDirectory) {
+                    session?.waitsOnPerson = false
+                }
                 cached = Cached(modified: modified, size: size, session: session)
             }
             kept[file] = cached
@@ -81,6 +86,16 @@ struct ClaudeAppActivityReader: Sendable {
             activity[id] = ClaudeAppActivity(isWorking: true)
         }
         return activity
+    }
+
+    private static func asksOnlyInAQuote(
+        _ session: ClaudeDesktopSessionCatalog.Session, configDirectory: URL
+    ) -> Bool {
+        guard session.waitsOnPerson, !session.isArchived, let id = session.askedInMessage,
+              let transcript = ClaudeConversationCatalog.transcriptURL(
+                  sessionID: session.cliSessionID, workspace: session.workspaceURL, configDirectory: configDirectory),
+              let message = ClaudeTurnQuestion.message(id: id, in: transcript) else { return false }
+        return ClaudeTurnQuestion.isOnlyQuoted(message)
     }
 }
 

@@ -320,6 +320,43 @@ final class HardenedForkTests: XCTestCase {
         XCTAssertFalse(try waits("blocked", asks: false))
     }
 
+    func testAQuestionInADraftForSomeoneElseIsNotOneForThePerson() throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "yardlet-asks-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let workspace = URL(filePath: "/tmp/acme", directoryHint: .isDirectory)
+        let conversation = "11111111-2222-4333-8444-555555555555"
+        let desktop = folder.appending(path: "desktop/org/account")
+        let projects = folder.appending(path: "config/projects")
+            .appending(path: ClaudeConversationCatalog.projectFolderName(for: workspace))
+        for created in [desktop, projects] {
+            try FileManager.default.createDirectory(at: created, withIntermediateDirectories: true)
+        }
+        func waits(_ message: String, asking id: String = "a2", wrapUp: [String: Any]? = nil) throws -> Bool? {
+            let line: [String: Any] = ["type": "assistant", "uuid": "a2",
+                                       "message": ["content": [["type": "text", "text": message]]]]
+            var transcript = try JSONSerialization.data(withJSONObject: line)
+            transcript.append(Data("\n{\"type\":\"last-prompt\",\"leafUuid\":\"a2\"}\n".utf8))
+            try transcript.write(to: projects.appending(path: conversation + ".jsonl"))
+            var session: [String: Any] = [
+                "cliSessionId": conversation, "cwd": workspace.path, "lastAssistantUuid": "a2",
+                "standingAsk": ["at": 1_797_261_407_237, "id": id]]
+            session["turnWrapUp"] = wrapUp
+            try JSONSerialization.data(withJSONObject: session).write(to: desktop.appending(path: "local_a.json"))
+            var reader = ClaudeAppActivityReader()
+            return reader.read(root: folder.appending(path: "desktop"),
+                               configDirectory: folder.appending(path: "config"), busy: [], unread: nil)[conversation]?
+                .waitsOnPerson
+        }
+        let draft = "I'd put it this way:\n\n> The new plan is ready. What do you think?"
+        XCTAssertEqual(try waits(draft), false)
+        XCTAssertEqual(try waits("Send this:\n\n```\nCould you check it?\n```"), false)
+        XCTAssertEqual(try waits(draft + "\n\nShall I send it?"), true)
+        XCTAssertEqual(try waits("**Which one do you prefer?**\n\n" + draft), true)
+        XCTAssertEqual(try waits("Say when to deploy."), true, "Without a quoted question the Claude app's word stands")
+        XCTAssertEqual(try waits(draft, asking: "a1"), true, "The message that asks was not found")
+        XCTAssertEqual(try waits(draft, wrapUp: ["needsUser": "Which one?", "asksUser": true]), true)
+    }
+
     func testATurnTheClaudeAppRunsShowsTheRunningMark() {
         let task = SessionRecord(harness: .claudeCode, workspaceURL: URL(filePath: "/tmp"),
                                  runtimeExecutableURL: URL(filePath: "/tmp/c"), title: "CTO")
