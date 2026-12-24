@@ -694,9 +694,13 @@ homes, and stores the provider session ID, the `.native` scope and the account b
   It asks when the app's summary of that turn (`postTurnSummary` for `lastAssistantUuid`) has `asks_user`, or the turn's
   own closing note (`turnWrapUp`) has `asksUser`. It waits when the note names what it needs (`needsUser`) and the turn
   did not fail, or, without a note, when the summary's `status_category` is `blocked` or `need_input`. A finished turn
-  can carry `asks_user` too, and shows no mark. Such a task counts as working or waiting wherever tasks are listed by state:
-  the activity view, the sidebar grouped by state, the menu bar and the home. A session going onto the unread list
-  moves its task's activity forward to the turn and makes the task unread, unless it is in front of the person:
+  can carry `asks_user` too, and shows no mark. The app takes any question near the end of the message for one to the
+  person, also one in a text drafted for somebody else. So, unless the note names what the turn needs, Yardlet reads
+  the message that asks (`standingAsk.id`, or else `lastAssistantUuid`) from the end of the conversation file, and shows
+  no mark when its only questions are in block quotes or code blocks (`ClaudeTurnQuestion`). There the Claude app still
+  shows its own mark. A message that is not found keeps the mark. Such a task counts as working or waiting wherever
+  tasks are listed by state: the activity view, the sidebar grouped by state, the menu bar and the home.
+  A session going onto the unread list moves its task's activity forward to the turn and makes the task unread, unless it is in front of the person:
   selected or in the focused split while Yardlet is the active app. A task made unread while selected in a Yardlet in the background is read when Yardlet comes to the
   front with it still selected (`AppModel.readClaudeAppTaskInFront`). A scheduled run is left out, as Yardlet lists
   the runs apart. The tasks made unread so are kept in `Yardlet.claudeAppActivity.mirroredUnread` in Yardlet's

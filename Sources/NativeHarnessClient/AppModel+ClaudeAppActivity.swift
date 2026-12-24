@@ -26,7 +26,7 @@ extension AppModel {
             var unreadList = follow.unreadList
             let busy = ClaudeConversationCatalog.busySessionIDs(configDirectory: config)
             let unread = unreadList.read(folder: unreadFolder)
-            let activity = reader.read(root: root, busy: busy, unread: unread)
+            let activity = reader.read(root: root, configDirectory: config, busy: busy, unread: unread)
             return (reader, unreadList, activity)
         }.value
         guard !Task.isCancelled else { return }
