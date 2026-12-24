@@ -19,6 +19,13 @@ lists the changes in short. Behavior the fork shares with upstream stays in the 
   another mode, Yardlet starts its process again in the bypass, on the same conversation and with no turn
   (`TaskContinuationCoordinator.choosePermissionMode`): at once when idle, otherwise once its turn and background work
   end. Until then the composer shows the choice and says that it waits, and choosing another mode takes it back.
+- **Safety checks in the bypass:** even in Bypass permissions, the CLI holds a shell command that removes a top-level
+  folder, or one it cannot read well enough to rule that out (such as zsh's `${(f)NAME}`). For the Claude app, which it
+  knows by `CLAUDE_CODE_ENTRYPOINT=claude-desktop`, it refuses such a command at once and tells Claude how to go on. Any
+  other client gets a `can_use_tool` request, which would leave the task waiting for the person. In the bypass, Yardlet
+  refuses it the same way (`ClaudeProtocol.bypassRefusal`): a request with `classifier_approvable` false and no
+  `matched_ask_rule`. It never allows one. A command that one of the person's own `ask` rules names still shows its
+  card, as in the Claude app.
 - **Connectors:** a redirect to another origin (scheme, host or port) goes without the `Authorization` header
   (`CrossOriginRedirectGuard`), so a connector's bearer token reaches only the server it was issued for, whatever
   URLSession would otherwise copy over. GitHub's device sign-in asks for `repo read:org` without `workflow`, so an
