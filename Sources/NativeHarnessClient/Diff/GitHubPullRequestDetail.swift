@@ -111,6 +111,8 @@ struct PullRequestDetail: Equatable, Sendable {
 
     var isOpen: Bool { state == .open || state == .draft }
 
+    var standingReviews: [Review] { isOpen ? reviews : reviews.filter { $0.decision == .approved } }
+
     var summary: TaskPullRequest {
         TaskPullRequest(number: number, url: url, repository: nil, state: state, checks: checksState, review: review)
     }

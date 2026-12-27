@@ -981,7 +981,8 @@ below it, `ClaudeSubagentTranscriptReader.pullRequestLinkScan`).
   comment, or asked them for another review, which GitHub shows by leaving them out of `latestReviews`. New commits alone
   don't count, because they can be half-finished. A later comment or review from the reviewer brings "changes requested"
   back, and with several reviewers the badge waits only when all of them have been answered. This changes only what is
-  shown; whether the pull request can be merged is still what GitHub says.
+  shown; whether the pull request can be merged is still what GitHub says. GitHub also keeps the request after a merge,
+  so a merged or closed pull request shows its approvals only (`PullRequestDetail.standingReviews`).
 - Auto-fix acts only for the current pull request and for the others the task lists, because only those have a switch to
   turn it off. A pull request that is neither keeps its choice, but Yardlet doesn't ask `gh` about it or send turns for
   it until the task lists it or it is current again (`PullRequestAutoFixRecord.isActive`). `isListed` is saved with the

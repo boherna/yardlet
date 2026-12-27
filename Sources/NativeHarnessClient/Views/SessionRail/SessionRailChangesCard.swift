@@ -220,7 +220,7 @@ struct SessionRailPullRequestView: View {
     }
 
     @ViewBuilder private func reviews(_ detail: PullRequestDetail) -> some View {
-        let decided = detail.reviews.compactMap { review in
+        let decided = detail.standingReviews.compactMap { review in
             Self.reviewLine(review.decision).map { (text: L10n.format($0.text, review.author), symbol: $0.symbol, color: $0.color) }
         }
         if !decided.isEmpty {

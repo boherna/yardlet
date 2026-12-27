@@ -228,6 +228,8 @@ final class SessionRailRenderingTests: XCTestCase {
                  "reviews":[{"author":{"login":"reviewer"},"state":"CHANGES_REQUESTED","submittedAt":"2026-10-16T08:10:00Z"}],
                  "autoMergeRequest"
                 """)), PullRequestAutoFixRecord(choice: .off)),
+            ("merged-with-a-request", Self.pullRequestState(PullRequestDetailTests.viewJSON(
+                state: "MERGED", lintStatus: "COMPLETED", lintConclusion: "SUCCESS", testConclusion: "SUCCESS")), nil),
             ("no-gh", Self.pullRequestState("", problem: .notInstalled), nil)
         ]
         for (name, state, autoFix) in states {

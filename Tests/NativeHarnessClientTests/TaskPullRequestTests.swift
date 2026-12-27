@@ -228,7 +228,7 @@ final class TaskPullRequestTests: XCTestCase {
             XCTAssertEqual(detail.review, GitHubPullRequestStatus.parse(data, source: .transcriptLink)?.review)
             return detail
         }
-        func decisions(_ detail: PullRequestDetail) -> [String] { detail.reviews.map { "\($0.author) \($0.decision)" }.sorted() }
+        func decisions(_ detail: PullRequestDetail) -> [String] { detail.standingReviews.map { "\($0.author) \($0.decision)" }.sorted() }
         let asked: Entry = ("ann", "CHANGES_REQUESTED", 11)
 
         XCTAssertEqual(try read([asked]).review, .changesRequested)
@@ -251,7 +251,10 @@ final class TaskPullRequestTests: XCTestCase {
         XCTAssertEqual(decisions(one), ["ann awaitingReview", "ben changesRequested"])
         XCTAssertEqual(try read(two, comments: [("me", 14)]).review, .awaitingReview)
         XCTAssertEqual(decisions(try read([asked, ("ann", "APPROVED", 13)], comments: [("me", 14)])), ["ann approved"])
-        XCTAssertEqual(decisions(try read([asked], comments: [("me", 12)], state: "MERGED")), ["ann changesRequested"])
+        for state in ["MERGED", "CLOSED"] {
+            let settled = try read([asked, ("ben", "APPROVED", 13)], comments: [("me", 12)], state: state)
+            XCTAssertEqual(decisions(settled), ["ben approved"], "nobody is waited for once it is \(state)")
+        }
     }
 
     func testGhOutputReadsEachState() throws {
