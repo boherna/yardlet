@@ -39,7 +39,7 @@ enum TokenUsageLines {
     }
 
     static func int(_ value: Any?) -> Int64 {
-        (value as? NSNumber)?.int64Value ?? 0
+        min(max(0, (value as? NSNumber)?.int64Value ?? 0), 1 << 50)
     }
 
     static func object(_ line: Data) -> [String: Any]? {
@@ -158,7 +158,8 @@ enum CodexUsageReader {
                 requests.append(TokenUsageRequest(
                     harness: .codex, date: date, model: carry.model, session: carry.session, folder: carry.folder,
                     freshInput: max(0, used.input - used.cached - used.written), cacheWrite: used.written,
-                    cacheRead: used.cached, output: used.output))
+                    cacheRead: used.cached, output: used.output,
+                    messageID: "codex:\(object["timestamp"] as? String ?? ""):\(totals.input):\(totals.output)"))
             default:
                 continue
             }

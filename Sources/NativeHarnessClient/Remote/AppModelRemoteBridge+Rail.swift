@@ -39,7 +39,7 @@ extension AppModelRemoteBridge {
         if isWatched, let cached = railStates[id]?.cache, cached.key == stateKey {
             git = cached.git; sources = cached.sources
         } else {
-            sources = model.instructionSources(for: session)
+            sources = await model.readInstructionSources(for: session)
             git = await SessionRailGitInfo.read(folder: session.workspaceURL, knownBranch: session.branch)
             if watchedRails.contains(id), railStates[id]?.cacheGeneration == capturedGeneration {
                 railStates[id, default: RailState()].cache = (stateKey, git, sources)
@@ -80,7 +80,8 @@ extension AppModelRemoteBridge {
 
         guard let current = self.session(taskID) else { return .failure(RemoteError(.notFound)) }
         let currentIsWatched = watchedRails.contains(current.id)
-        let hasActiveWork = !terminals.isEmpty || antigravitySubagents.contains { $0.status == .running }
+        let isWorking = current.status == .running || current.status == .waitingForApproval
+        let hasActiveWork = !terminals.isEmpty || (isWorking && antigravitySubagents.contains { $0.status == .running })
 
         let notStale = currentIsWatched && railStates[current.id]?.cacheGeneration == capturedGeneration
         if notStale {
@@ -109,8 +110,9 @@ extension AppModelRemoteBridge {
                     self.railStates[currentID]?.watching = false
                     guard self.watchedRails.contains(currentID) else { return }
                     self.railStates[currentID]?.debounce?.cancel()
+                    let pause = self.railBurstPause
                     self.railStates[currentID]?.debounce = Task { [weak self] in
-                        try? await Task.sleep(for: .milliseconds(500))
+                        await pause()
                         guard !Task.isCancelled, let self,
                               self.watchedRails.contains(currentID) else { return }
                         self.railMayHaveChanged(currentID)
@@ -295,9 +297,9 @@ extension AppModelRemoteBridge {
     }
 
     private static let railAssignment = try! NSRegularExpression(pattern: #"\b[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s]+)"#)
-    private static let railPath = try! NSRegularExpression(pattern: #"(?<![:/A-Za-z0-9])/(?:[^\s"'<>`]+)"#)
+    private static let railPath = paths(startingWith: "(?<![:/A-Za-z0-9])/", without: #"\s"'<>`"#)
 
-    private static func milliseconds(_ date: Date?) -> Int64? { date.map { Int64($0.timeIntervalSince1970 * 1000) } }
+    private static func milliseconds(_ date: Date?) -> Int64? { date.map { Int64(saturating: $0.timeIntervalSince1970 * 1000) } }
     private static func mergeName(_ kind: PullRequestMergeRequest.Kind) -> String {
         switch kind {
         case let .merge(method): "merge:" + method.rawValue
@@ -362,8 +364,14 @@ extension AppModelRemoteBridge {
             case "confirmMerge":
                 guard confirmed, let state = model.pullRequestDetails.state(for: session.id),
                       let pending = state.pendingMerge, let sha = state.detail?.headSHA,
-                      targetID == Self.mergeName(pending) + "|" + sha else {
+                      targetID?.hasPrefix(Self.mergeName(pending) + "|") == true else {
                     return RemoteError(.notAllowed, "Read and confirm the current merge and head first")
+                }
+                guard pending == .disableAuto || targetID == Self.mergeName(pending) + "|" + sha else {
+                    model.pullRequestDetails.refuseMerge(taskID: session.id)
+                    invalidateRailCaches(for: session.id)
+                    changeHandler?(.taskRail(taskID))
+                    return RemoteError(.notAllowed, PullRequestDetailCenter.changedSinceAsked, reason: .failed)
                 }
                 await model.pullRequestDetails.confirmMerge(taskID: session.id)
             case "rerunFailed":

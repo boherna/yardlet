@@ -7,9 +7,16 @@ import YardletAgentTools
 protocol ConnectorHTTPTransport: Sendable {
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse)
     func send(_ request: URLRequest, maximumBytes: Int) async throws -> (Data, HTTPURLResponse)
+    func send(_ request: URLRequest,
+              until isAnswered: @escaping @Sendable (HTTPURLResponse, Data) -> Bool) async throws -> (Data, HTTPURLResponse)
 }
 
 extension ConnectorHTTPTransport {
+    func send(_ request: URLRequest,
+              until isAnswered: @escaping @Sendable (HTTPURLResponse, Data) -> Bool) async throws -> (Data, HTTPURLResponse) {
+        try await send(request)
+    }
+
     func send(_ request: URLRequest, maximumBytes: Int) async throws -> (Data, HTTPURLResponse) {
         let (data, response) = try await send(request)
         guard data.count <= maximumBytes, response.expectedContentLength <= Int64(maximumBytes)
@@ -34,7 +41,12 @@ struct URLSessionConnectorTransport: ConnectorHTTPTransport {
     }
 
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let (data, response) = try await session.data(for: request)
+        let data: Data, response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            throw ProxySignIn.named(error)
+        }
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         return (data, http)
     }
@@ -61,6 +73,146 @@ final class CrossOriginRedirectGuard: NSObject, URLSessionTaskDelegate, Sendable
         func port(_ url: URL) -> Int? { url.port ?? (url.scheme?.lowercased() == "https" ? 443 : url.scheme?.lowercased() == "http" ? 80 : nil) }
         return a.scheme?.lowercased() == b.scheme?.lowercased() && a.host?.lowercased() == b.host?.lowercased()
             && port(a) == port(b)
+    }
+}
+
+#if !canImport(FoundationNetworking)
+extension URLSessionConnectorTransport {
+    func send(_ request: URLRequest,
+              until isAnswered: @escaping @Sendable (HTTPURLResponse, Data) -> Bool) async throws -> (Data, HTTPURLResponse) {
+        do {
+            let (bytes, response) = try await session.bytes(for: request)
+            defer { bytes.task.cancel() }
+            guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+            var data = Data()
+            guard !isAnswered(http, data) else { return (data, http) }
+            for try await byte in bytes {
+                data.append(byte)
+                if byte == 0x0A || byte == 0x0D, isAnswered(http, data) { break }
+            }
+            return (data, http)
+        } catch {
+            throw ProxySignIn.named(error)
+        }
+    }
+}
+#else
+extension URLSessionConnectorTransport {
+    func send(_ request: URLRequest,
+              until isAnswered: @escaping @Sendable (HTTPURLResponse, Data) -> Bool) async throws -> (Data, HTTPURLResponse) {
+        let (results, completion) = AsyncThrowingStream<(Data, HTTPURLResponse), Error>.makeStream()
+        let receiver = StreamedConnectorResponse(isAnswered: isAnswered, redirects: session.delegate as? any URLSessionTaskDelegate,
+                                                 completion: completion)
+        let streamed = URLSession(configuration: session.configuration, delegate: receiver, delegateQueue: nil)
+        defer { streamed.invalidateAndCancel() }
+        streamed.dataTask(with: request).resume()
+        var iterator = results.makeAsyncIterator()
+        let result = try await iterator.next()
+        try Task.checkCancellation()
+        guard let result else { throw URLError(.badServerResponse) }
+        return result
+    }
+}
+
+private final class StreamedConnectorResponse: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let isAnswered: @Sendable (HTTPURLResponse, Data) -> Bool
+    private let redirects: (any URLSessionTaskDelegate)?
+    private let completion: AsyncThrowingStream<(Data, HTTPURLResponse), Error>.Continuation
+    private var response: HTTPURLResponse?
+    private var body = Data()
+
+    init(isAnswered: @escaping @Sendable (HTTPURLResponse, Data) -> Bool, redirects: (any URLSessionTaskDelegate)?,
+         completion: AsyncThrowingStream<(Data, HTTPURLResponse), Error>.Continuation) {
+        self.isAnswered = isAnswered
+        self.redirects = redirects
+        self.completion = completion
+    }
+
+    private func finishIfAnswered() -> Bool {
+        guard let response, isAnswered(response, body) else { return false }
+        completion.yield((body, response))
+        completion.finish()
+        return true
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        self.response = response as? HTTPURLResponse
+        completionHandler(finishIfAnswered() ? .cancel : .allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        body.append(data)
+        if finishIfAnswered() { dataTask.cancel() }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        guard let redirects else { return completionHandler(request) }
+        redirects.urlSession(session, task: task, willPerformHTTPRedirection: response, newRequest: request,
+                             completionHandler: completionHandler)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error {
+            completion.finish(throwing: ProxySignIn.named(error))
+        } else if let response = task.response as? HTTPURLResponse {
+            completion.yield((body, response))
+            completion.finish()
+        } else {
+            completion.finish(throwing: URLError(.badServerResponse))
+        }
+    }
+}
+#endif
+
+final class MCPReplyWatch: @unchecked Sendable {
+    private let id: Int64?
+    private let lock = NSLock()
+    private var readBytes = 0
+    private var eventEnds = EventStreamEnds()
+
+    init(id: Int64?) {
+        self.id = id
+    }
+
+    func isAnswered(_ response: HTTPURLResponse, _ data: Data) -> Bool {
+        let type = response.value(forHTTPHeaderField: "Content-Type")
+        guard (200..<300).contains(response.statusCode), type?.lowercased().contains("text/event-stream") == true else { return false }
+        guard let id else { return true }
+        return lock.withLock {
+            let end = eventEnds.last(in: data)
+            guard end > readBytes else { return false }
+            let news = Data(data.prefix(end).dropFirst(readBytes))
+            readBytes = end
+            return (try? MCPHTTPClient.reply(to: id, in: news, contentType: type)) != nil
+        }
+    }
+}
+
+struct EventStreamEnds {
+    private var seen = 0
+    private var end = 0
+    private var isLineEmpty = true
+    private var isAfterReturn = false
+
+    mutating func last(in data: Data) -> Int {
+        for byte in data.dropFirst(seen) {
+            seen += 1
+            switch byte {
+            case 0x0A where isAfterReturn:
+                if end == seen - 1 { end = seen }
+                isAfterReturn = false
+            case 0x0A, 0x0D:
+                if isLineEmpty { end = seen }
+                isLineEmpty = true
+                isAfterReturn = byte == 0x0D
+            default:
+                isLineEmpty = false
+                isAfterReturn = false
+            }
+        }
+        return end
     }
 }
 
@@ -107,16 +259,31 @@ enum MCPHTTPError: Error, Equatable, LocalizedError {
     case http(status: Int, body: String)
     case rpc(code: Int64, message: String)
     case invalidResponse(String)
+    case webPage
     case sessionExpired
 
     var errorDescription: String? {
         switch self {
         case .unauthorized: L10n.string("The server asked for a new sign-in.")
-        case .http(let status, let body): body.isEmpty ? "HTTP \(status)" : "HTTP \(status): \(body)"
+        case .http(let status, let body): body.isEmpty ? ConnectionWords.status(status) : "HTTP \(status): \(body)"
         case .rpc(_, let message): message
         case .invalidResponse(let detail): L10n.format("The server sent a reply Yardlet could not read (%@).", detail)
+        case .webPage:
+            L10n.string("The server answered with a web page. Check the address, and whether this network wants a sign-in in the browser.")
         case .sessionExpired: L10n.string("The server ended the session.")
         }
+    }
+}
+
+extension Task where Success: Sendable {
+    func valueUnlessCancelled() async throws -> Success {
+        let (results, continuation) = AsyncStream<Result<Success, Failure>>.makeStream()
+        Task<Void, Never> {
+            continuation.yield(await self.result)
+            continuation.finish()
+        }
+        for await result in results { return try result.get() }
+        throw _Concurrency.CancellationError()
     }
 }
 
@@ -132,6 +299,7 @@ actor MCPHTTPClient {
     private var initialized = false
     private(set) var serverIcons: [MCPServerIcon] = []
     private var initialization: Task<Void, Error>?
+    private var initializingCalls: Set<UUID> = []
     private var nextID: Int64 = 1
     private let requestTimeout: TimeInterval
 
@@ -197,11 +365,13 @@ actor MCPHTTPClient {
     }
 
     private func request(_ method: String, _ params: ToolJSON) async throws -> ToolJSON {
+        var usedSession = sessionID
         do {
             try await initializeIfNeeded()
+            usedSession = sessionID
             return try await send(method, params)
         } catch MCPHTTPError.sessionExpired {
-            reset()
+            if sessionID == usedSession { reset() }
             try await initializeIfNeeded()
             return try await send(method, params)
         }
@@ -209,11 +379,15 @@ actor MCPHTTPClient {
 
     private func initializeIfNeeded() async throws {
         guard !initialized else { return }
-        if let initialization { return try await initialization.value }
-        let task = Task { try await self.performInitialize() }
+        let call = UUID(), task = initialization ?? Task { try await self.performInitialize() }
         initialization = task
-        defer { initialization = nil }
-        try await task.value
+        initializingCalls.insert(call)
+        defer {
+            initializingCalls.remove(call)
+            if initialization == task, initializingCalls.isEmpty || !Task.isCancelled { initialization = nil }
+            if initializingCalls.isEmpty, !initialized { task.cancel() }
+        }
+        try await task.valueUnlessCancelled()
     }
 
     private func performInitialize() async throws {
@@ -229,10 +403,12 @@ actor MCPHTTPClient {
         negotiatedVersion = result["protocolVersion"]?.stringValue
         serverIcons = MCPServerIcon.list(in: result["serverInfo"])
         initialized = true
-        _ = try? await post(.object([
-            "jsonrpc": .string("2.0"),
-            "method": .string("notifications/initialized")
-        ]))
+        await Task {
+            _ = try? await post(.object([
+                "jsonrpc": .string("2.0"),
+                "method": .string("notifications/initialized")
+            ]))
+        }.value
     }
 
     private func send(_ method: String, _ params: ToolJSON) async throws -> ToolJSON {
@@ -243,7 +419,7 @@ actor MCPHTTPClient {
             "id": .integer(id),
             "method": .string(method),
             "params": params
-        ]))
+        ]), repliesTo: id)
         if method == "initialize", let session = response.value(forHTTPHeaderField: "Mcp-Session-Id"), !session.isEmpty {
             sessionID = session
         }
@@ -257,7 +433,7 @@ actor MCPHTTPClient {
     }
 
     @discardableResult
-    private func post(_ body: ToolJSON) async throws -> (Data, HTTPURLResponse) {
+    private func post(_ body: ToolJSON, repliesTo id: Int64? = nil) async throws -> (Data, HTTPURLResponse) {
         var request = URLRequest(url: requestURL, timeoutInterval: requestTimeout)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -267,7 +443,8 @@ actor MCPHTTPClient {
         if let sessionID { request.setValue(sessionID, forHTTPHeaderField: "Mcp-Session-Id") }
         if let negotiatedVersion { request.setValue(negotiatedVersion, forHTTPHeaderField: "MCP-Protocol-Version") }
         request.httpBody = try JSONEncoder().encode(body)
-        let (data, response) = try await transport.send(request)
+        let watch = MCPReplyWatch(id: id)
+        let (data, response) = try await transport.send(request, until: { watch.isAnswered($0, $1) })
         switch response.statusCode {
         case 200..<300:
             return (data, response)
@@ -277,7 +454,7 @@ actor MCPHTTPClient {
             let challenge = BearerChallenge(header: response.value(forHTTPHeaderField: "WWW-Authenticate"))
             if challenge?.error == "insufficient_scope" { throw MCPHTTPError.unauthorized(challenge) }
             throw MCPHTTPError.http(status: 403, body: Self.excerpt(data))
-        case 404 where sessionID != nil:
+        case 404 where request.value(forHTTPHeaderField: "Mcp-Session-Id") != nil:
             throw MCPHTTPError.sessionExpired
         default:
             throw MCPHTTPError.http(status: response.statusCode, body: Self.excerpt(data))
@@ -290,7 +467,7 @@ actor MCPHTTPClient {
             messages = eventStreamMessages(data)
         } else {
             guard let message = try? JSONDecoder().decode(ToolJSON.self, from: data) else {
-                throw MCPHTTPError.invalidResponse("not JSON")
+                throw ConnectionWords.isWebPage(data) ? MCPHTTPError.webPage : MCPHTTPError.invalidResponse("not JSON")
             }
             messages = message.arrayValue ?? [message]
         }
@@ -302,7 +479,7 @@ actor MCPHTTPClient {
     }
 
     static func eventStreamMessages(_ data: Data) -> [ToolJSON] {
-        let text = String(decoding: data, as: UTF8.self)
+        let text = String(decoding: data, as: UTF8.self).unicodeScalars
         var messages: [ToolJSON] = []
         var lines: [String] = []
         func flush() {
@@ -310,8 +487,8 @@ actor MCPHTTPClient {
             guard !lines.isEmpty, let message = try? JSONDecoder().decode(ToolJSON.self, from: Data(lines.joined(separator: "\n").utf8)) else { return }
             messages.append(contentsOf: message.arrayValue ?? [message])
         }
-        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
-            let line = rawLine.hasSuffix("\r") ? rawLine.dropLast() : rawLine
+        let returns = text.split(separator: "\n", omittingEmptySubsequences: false).map { $0.last == "\r" ? $0.dropLast() : $0 }
+        for line in returns.flatMap({ $0.split(separator: "\r", omittingEmptySubsequences: false) }).map(String.init) {
             if line.isEmpty {
                 flush()
             } else if line.hasPrefix("data:") {
@@ -325,6 +502,7 @@ actor MCPHTTPClient {
     }
 
     static func excerpt(_ data: Data) -> String {
+        guard !ConnectionWords.isWebPage(data) else { return "" }
         let text = String(decoding: data.prefix(400), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         return text.replacingOccurrences(of: "\n", with: " ")
     }

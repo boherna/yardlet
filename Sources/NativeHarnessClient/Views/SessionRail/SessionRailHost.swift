@@ -37,6 +37,7 @@ struct SessionRailAgentServices {
     var agentRun: @MainActor (UUID) -> AgentRun? = { _ in nil }
     var keptAgentRun: @MainActor (UUID) -> KeptAgentRun? = { _ in nil }
     var stopAgentRun: @MainActor (AgentRun) -> Void = { _ in }
+    var stopChildTask: @MainActor (UUID) -> Void = { _ in }
     var readCodexThread: @MainActor (String) async throws -> CodexTaskState = { _ in
         throw HarnessAdapterError.capabilityUnavailable(L10n.string("The child conversation could not be read."))
     }
@@ -198,9 +199,7 @@ struct SessionRailHost: View {
             let listed = await read()
             guard !Task.isCancelled else { return }
             if listed != antigravitySubagents { antigravitySubagents = listed }
-            let hasRunning = listed.contains { $0.status == .running }
-            let pause: Duration = isTurnRunning || hasRunning ? .seconds(5) : .seconds(30)
-            try? await Task.sleep(for: pause)
+            try? await Task.sleep(for: isTurnRunning ? .seconds(5) : .seconds(30))
         }
     }
 

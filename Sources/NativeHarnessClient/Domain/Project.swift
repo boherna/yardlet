@@ -262,6 +262,13 @@ enum ProjectSidebarPresentation {
         folder(workspaceURL).path
     }
 
+    static func taskSummary(of sessions: [SessionRecord], shellBusy: Set<SessionRecord.ID>) -> String {
+        let active = sessions.count {
+            $0.status == .running || $0.status == .waitingForApproval || shellBusy.contains($0.id)
+        }
+        return L10n.counted(sessions.count, "%lld task · %lld active", "%lld tasks · %lld active", Int64(active))
+    }
+
     static func displayPath(for workspaceURL: URL, rules: PathRules = .current) -> String {
         rules.nativePath(normalizedPath(for: workspaceURL))
     }
@@ -273,7 +280,7 @@ enum ProjectSidebarPresentation {
     private static func folder(_ workspaceURL: URL) -> (path: String, key: String) {
         let spelling = workspaceURL.absoluteString
         if let known = normalizedPaths.value(for: spelling) { return known }
-        let path = withoutTrailingSlash(workspaceURL.standardizedFileURL.path(percentEncoded: false))
+        let path = PathRules.current.withoutTrailingSlash(workspaceURL.standardizedFileURL.path(percentEncoded: false))
         let folder = (path: path, key: PathRules.current.key(path))
         normalizedPaths.set(folder, for: spelling)
         return folder
@@ -310,10 +317,5 @@ enum ProjectSidebarPresentation {
         let home = normalizedPath(for: homeDirectory)
         guard let relative = rules.relativePath(of: path, in: home) else { return path }
         return relative.isEmpty ? "~" : "~/" + relative
-    }
-
-    private static func withoutTrailingSlash(_ path: String) -> String {
-        guard path.count > 1, path.hasSuffix("/") else { return path }
-        return String(path.dropLast())
     }
 }

@@ -1,14 +1,10 @@
 import AppKit
 import SwiftUI
 
-struct NewTaskModelSource {
-    let catalogs: HarnessModelCatalogStore
-    let load: (HarnessKind, URL, ProviderConnection?, URL?) async -> Void
-}
-
 struct NewTaskAccountSource {
     let preview: @MainActor (HarnessKind, String?) -> AccountAssignment?
     let pick: @MainActor (HarnessKind, String?) async -> AppModel.AccountStart?
+    var refusal: @MainActor (HarnessKind, String?) -> String? = { _, _ in nil }
 }
 
 struct NewTaskHome: View {
@@ -170,8 +166,9 @@ struct NewTaskHome: View {
 
     @ViewBuilder
     private func bottom(viewport: GeometryProxy) -> some View {
-        NewTaskHomeNoticeLine(accounts: activity.notices, showsUsage: activity.usage == nil || showsDesk,
-                              conditions: macConditions)
+        NewTaskHomeNoticeLine {
+            activity.notices(besides: macConditions, showsUsage: activity.usage == nil || showsDesk)
+        }
         if let session = replyingSession, let reply {
             replyPane(session, reply: reply, height: NewTaskHomeLayout.replyHeight(viewport.size.height))
         } else {
@@ -343,14 +340,10 @@ struct NewTaskHome: View {
 
 struct NewTaskHomeNoticeLine: View {
     @Environment(\.yardletInterfaceScale) private var interfaceScale
-    let accounts: () -> [NewTaskHomeNotice]
-    let showsUsage: Bool
-    let conditions: [NewTaskHomeNotice]
+    let notices: () -> [NewTaskHomeNotice]
 
     var body: some View {
-        let notices = accounts().filter { notice in
-            if case .usage = notice { return showsUsage } else { return true }
-        } + conditions
+        let notices = notices()
         if !notices.isEmpty {
             HStack(spacing: 7) {
                 Image(systemName: "exclamationmark.triangle.fill")
@@ -573,9 +566,7 @@ enum NewTaskDestination {
 
     @MainActor
     static func select(_ project: Project, draft: NewTaskDraft) {
-        draft.parentTask = nil
-        draft.projectID = project.id
-        draft.workspaceURL = project.primaryRoot
+        draft.choose(project)
     }
 
     @MainActor
@@ -700,9 +691,7 @@ private struct NewTaskComposer: View {
     private var canCreate: Bool {
         guard draft.canCreate(runtimeURL: runtimeURL) else { return false }
         guard let harness = draft.harness, let connections else { return true }
-        if startsOnAutomaticAccount { return true }
-        guard let choice = connections.choices(for: [harness]).first(where: { $0.connection?.id == connections.selection[harness] }) else { return false }
-        return choice.canSelect
+        return connections.canStartNewTask(on: harness)
     }
 
     private var accountNeedingSignIn: AccountChoice? {
@@ -734,6 +723,11 @@ private struct NewTaskComposer: View {
         draft.harness.map { ModelSettingsContext(harness: $0, connection: selectedConnection, workspace: draft.workspaceURL) }
     }
 
+    private struct AccountForNewTask: Equatable {
+        let connection: ProviderConnection?
+        let isAutomatic: Bool
+    }
+
     private var selectedConnection: ProviderConnection? {
         draft.harness.flatMap { connections?.selected(for: $0) }
     }
@@ -763,6 +757,13 @@ private struct NewTaskComposer: View {
                   choice: draft.modelChoices[harness], catalogs: models.catalogs,
                   connection: selectedConnection, workspaceURL: draft.workspaceURL) else { return }
         draft.modelChoices[harness] = chosen
+        draft.notice = nil
+    }
+
+    @discardableResult
+    private func leaveUnofferedModel() -> Bool {
+        guard let harness = draft.harness, let models, !startsOnAutomaticAccount else { return false }
+        return draft.leaveUnofferedModel(of: harness, on: selectedConnection, catalogs: models.catalogs)
     }
 
     @ViewBuilder private var accountPicker: some View {
@@ -858,6 +859,17 @@ private struct NewTaskComposer: View {
                 guard let context = modelSettingsContext, let models else { return }
                 await models.catalogs.refreshDefaults(for: context.harness, connection: context.connection,
                                                       workspaceURL: context.workspace)
+            }
+        }
+        .onChange(of: AccountForNewTask(connection: selectedConnection, isAutomatic: startsOnAutomaticAccount)) { _, account in
+            let connection = account.connection
+            draft.notice = nil
+            guard let harness = draft.harness, let models, chosenModel != nil, !startsOnAutomaticAccount,
+                  let runtimeURL else { return }
+            leaveUnofferedModel()
+            Task {
+                await models.load(harness, runtimeURL, connection, draft.workspaceURL)
+                leaveUnofferedModel()
             }
         }
         .onChange(of: commandContext) { _, _ in
@@ -993,7 +1005,7 @@ private struct NewTaskComposer: View {
 
     private func create(allowing approval: PlanLimit?) {
         guard canCreate else { return }
-        guard !draft.refusesAttachments(options: sessionOptions) else { return }
+        guard !draft.refusesAttachments(options: sessionOptions), !leaveUnofferedModel() else { return }
         guard let begun = draft.beginSubmission(runtimeURL: draft.harness.flatMap { runtimeSelections.selectedURL(for: $0) },
             connection: draft.harness.flatMap { connections?.selected(for: $0) },
             startsInNewWorktree: startsInNewWorktree) else { return }
@@ -1006,6 +1018,9 @@ private struct NewTaskComposer: View {
                 submission.connection = account.connection
                 submission.accountAssignment = account.assignment
                 startingAccount = account.assignment
+            } else if picksAccount != nil, let refusal = accounts?.refusal(submission.harness, model) {
+                draft.complete(submission, succeeded: false, error: refusal)
+                return
             }
             defer { startingAccount = nil }
             do {

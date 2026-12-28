@@ -89,7 +89,7 @@ final class MacAgentToolService: NativeSurfaceResource {
         let tools = BrowserAgentTools(usesMacEditingCommands: true, tabs: tabs)
         tools.setupsPictured = { image in
             await Task.detached(priority: .userInitiated) {
-                VaultQRCodeReader.setups(in: VaultQRCodeReader.messages(in: image)).setups
+                OneTimeCodeSetup.setups(in: VaultQRCodeReader.messages(in: image)).setups
             }.value
         }
         tools.marksPicture = { image, format, marks, width in
@@ -98,9 +98,6 @@ final class MacAgentToolService: NativeSurfaceResource {
             }.value
         }
         tools.clipboardIsConcealed = { VaultClipboard.holdsConcealed() }
-        tools.takesOwnProfile = { session, host, how in
-            MacBrowserHost.isAvailable && MacBrowserHost.shared.takeOwnProfile(for: session, site: host, how: how)
-        }
         broker = AgentToolBroker(
             environment: AgentToolBroker.Environment(
                 executableURL: Self.executableURL,
@@ -125,7 +122,7 @@ final class MacAgentToolService: NativeSurfaceResource {
         }
         connectorEnvironment.xcodeBridge = { XcodeBridge.locate() }
         connectorEnvironment.macData = MacEventKitStore.shared
-        connectorEnvironment.es256 = MacES256Signer()
+        connectorEnvironment.es256 = AppStoreConnectSigner()
         connectorEnvironment.registries = .live
         if let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
             connectorEnvironment.programFolders = caches
@@ -135,6 +132,8 @@ final class MacAgentToolService: NativeSurfaceResource {
         let saved: SavedSettings? = if case let .read(settings) = Self.preparation { settings } else { nil }
         Self.preparation = .made
         connectors = ConnectorCenter(environment: connectorEnvironment, saved: saved?.connectors)
+        let programFolders = connectorEnvironment.programFolders
+        Task.detached(priority: .utility) { await ConnectorPrograms.removeLeftFolders(in: programFolders) }
         broker.connectors = connectors
         computerUse.driver = MacComputerUseHelper()
         computerUse.scrub = { [weak broker = self.broker] in broker?.scrubPageText($0) ?? CredentialText.scrub($0) }
@@ -221,21 +220,7 @@ final class MacAgentToolService: NativeSurfaceResource {
     }
 
     func runConnectorQAIfRequested() {
-        let environment = ProcessInfo.processInfo.environment
-        if environment["YARDLET_CONNECTOR_QA_REMOVE_ALL"] == "1" {
-            connectors.connectors.map(\.id).forEach(connectors.remove)
-        }
-        guard let request = environment["YARDLET_CONNECTOR_QA_ADD"], !request.isEmpty else { return }
-        let parts = request.split(separator: "|", maxSplits: 1).map(String.init)
-        guard parts.count == 2, let url = URL(string: parts[1]) else { return }
-        if let existing = connectors.connectors.first(where: { $0.serverURL == url }) {
-            if existing.status != .connected { connectors.connect(existing.id) }
-        } else {
-            Task {
-                guard let record = try? await connectors.add(name: parts[0], serverURL: url) else { return }
-                connectors.connect(record.id)
-            }
-        }
+        connectors.followQARequest()
     }
 #endif
 

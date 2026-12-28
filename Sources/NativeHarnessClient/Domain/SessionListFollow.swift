@@ -42,7 +42,7 @@ enum SessionListFollow {
         var isBusy: (SessionRecord) -> Bool
         var keptListed: Set<UUID> = []
         var skipsFolder: (URL) -> Bool = SessionListFollow.isTemporaryFolder
-        var folderExists: (URL) -> Bool = { TaskFolderMissing(workspaceURL: $0) == nil }
+        var folderExists: (URL) -> Bool = { !DiskLook.isQuick($0) || TaskFolderMissing(workspaceURL: $0) == nil }
         var now = Date()
     }
 
@@ -103,7 +103,8 @@ enum SessionListFollow {
     }
 
     static func isTemporaryFolder(_ folder: URL) -> Bool {
-        let path = folder.standardizedFileURL.resolvingSymlinksInPath().path(percentEncoded: false)
+        let named = folder.standardizedFileURL
+        let path = (DiskLook.isQuick(named) ? named.resolvingSymlinksInPath() : named).path(percentEncoded: false)
         let temporary = URL(filePath: NSTemporaryDirectory(), directoryHint: .isDirectory)
             .standardizedFileURL.resolvingSymlinksInPath().path(percentEncoded: false)
         let roots = [temporary, "/private/var/folders/", "/var/folders/", "/private/tmp/", "/tmp/"]
@@ -116,7 +117,7 @@ enum SessionListFollow {
 
         mutating func begin(at now: Date, asked: Bool = false) -> Bool {
             guard !isRunning else { return false }
-            if !asked, let lastStart, now.timeIntervalSince(lastStart) < SessionListFollow.interval { return false }
+            if !asked, let lastStart, (0..<SessionListFollow.interval).contains(now.timeIntervalSince(lastStart)) { return false }
             lastStart = now
             isRunning = true
             return true

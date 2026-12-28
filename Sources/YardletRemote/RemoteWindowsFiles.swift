@@ -214,7 +214,7 @@ extension RemoteFileReader {
             for entry in entries where !limited {
                 visited += 1
                 guard visited <= 100_000 else { limited = true; break }
-                guard !entry.isReparsePoint, WindowsScopedFolder.isPlainName(entry.name) else { continue }
+                guard !entry.isLink, WindowsScopedFolder.isPlainName(entry.name) else { continue }
                 let path = prefix + entry.name
                 if entry.isDirectory {
                     guard !indexSkipped.contains(entry.name.lowercased()),
@@ -255,6 +255,20 @@ extension RemoteFileReader {
         guard read else { return nil }
         data.count = total
         return data
+    }
+}
+
+public enum DownloadMark {
+    public static func set(on url: URL) {
+        let stream = PathRules.windows.nativePath(of: url) + ":Zone.Identifier"
+        let file = stream.withCString(encodedAs: UTF16.self) {
+            CreateFileW($0, DWORD(GENERIC_WRITE), 0, nil, DWORD(CREATE_ALWAYS), DWORD(FILE_ATTRIBUTE_NORMAL), nil)
+        }
+        guard let file, file != INVALID_HANDLE_VALUE else { return }
+        defer { CloseHandle(file) }
+        Data("[ZoneTransfer]\r\nZoneId=3\r\n".utf8).withUnsafeBytes {
+            _ = WriteFile(file, $0.baseAddress, DWORD($0.count), nil, nil)
+        }
     }
 }
 #endif

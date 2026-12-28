@@ -1,0 +1,154 @@
+import Foundation
+import UWP
+import WinUI
+
+@MainActor
+final class ConversationPieces {
+    struct Piece {
+        let source: any Equatable
+        let element: UIElement
+        let texts: FindableTexts
+        var message: ConversationAgentMessage? = nil
+    }
+
+    private var kept: [String: Piece] = [:]
+    private var used: [String: Piece] = [:]
+
+    func element<Source: Equatable>(_ id: String, from source: Source,
+                                    make: (FindableTexts) -> UIElement?) -> (element: UIElement, texts: FindableTexts)? {
+        let id = unused(id)
+        if let piece = kept[id], piece.source as? Source == source {
+            used[id] = piece
+            return (piece.element, piece.texts)
+        }
+        let texts = FindableTexts()
+        guard let element = make(texts) else { return nil }
+        used[id] = Piece(source: source, element: element, texts: texts)
+        return (element, texts)
+    }
+
+    func message(_ item: ConversationItem, text: String, isCommentary: Bool, isStreaming: Bool,
+                 harness: HarnessKind, links: ConversationLinks,
+                 answers: ConversationDisclosureChoices) -> ConversationAgentMessage {
+        let id = unused("message:" + item.id)
+        let label = ConversationAgentMessage.label(item, isCommentary: isCommentary)
+        let message: ConversationAgentMessage
+        if let piece = kept[id], piece.source as? String == label, let kept = piece.message {
+            message = kept
+            message.show(text, isStreaming: isStreaming)
+        } else {
+            message = ConversationAgentMessage(text, id: item.id, label: label, isSummary: item.isSummary,
+                                               isStreaming: isStreaming, harness: harness, links: links, answers: answers)
+        }
+        used[id] = Piece(source: label, element: message.view, texts: message.texts, message: message)
+        return message
+    }
+
+    func finishDrawing() {
+        kept = used
+        used = [:]
+    }
+
+    func left() -> [String: Piece] {
+        kept.filter { used[$0.key] == nil && ($0.key.hasPrefix("item:") || $0.key.hasPrefix("message:")) }
+    }
+
+    func take(_ pieces: [String: Piece]) {
+        kept.merge(pieces) { own, _ in own }
+    }
+
+    func forget() {
+        kept = [:]
+    }
+
+    private func unused(_ id: String) -> String {
+        var id = id
+        while used[id] != nil { id += "+" }
+        return id
+    }
+}
+
+struct ConversationMessageButtons: Equatable {
+    var copiesFullResponse = false
+    var forks = false
+    var restoresFiles = false
+}
+
+@MainActor
+final class ConversationAgentMessage {
+    let view = Grid()
+    let texts: FindableTexts
+    var details: String? {
+        get { texts.menu?.details }
+        set { texts.menu?.details = newValue }
+    }
+    private let actions: StackPanel
+    private let time = MessageTimeLabel()
+    private var buttons = ConversationMessageButtons()
+    private let markdown: GrowingMarkdown
+    private let shown: Shown
+    private var isStreaming: Bool
+
+    static func label(_ item: ConversationItem, isCommentary: Bool) -> String {
+        var words: [String] = []
+        if isCommentary { words.append(L10n.string("Commentary")) }
+        if item.isSummary { words.append(L10n.string("Summarized")) }
+        return words.joined(separator: " · ")
+    }
+
+    init(_ text: String, id: String, label: String, isSummary: Bool, isStreaming: Bool, harness: HarnessKind,
+         links: ConversationLinks, answers: ConversationDisclosureChoices) {
+        let dialect = TranscriptMarkdownDialect(messagesOf: harness)
+        let shown = Shown(text)
+        self.shown = shown
+        self.isStreaming = isStreaming
+        texts = FindableTexts()
+        texts.menu = MessageTextMenu(details: nil) { dialect.copyText(shown.text) }
+        markdown = GrowingMarkdown(id: id, choices: answers, dialect: dialect, texts: texts, links: links)
+        markdown.show(text, isStreaming: isStreaming)
+        actions = ConversationStyle.row([ConversationStyle.copyButton(L10n.string("Copy response")) {
+            dialect.copyText(shown.text)
+        }, time.view], spacing: 12)
+        actions.visibility = isStreaming ? .collapsed : .visible
+        let body = StackPanel()
+        body.spacing = 4
+        if !label.isEmpty {
+            let words = ConversationStyle.text(label, size: ConversationStyle.captionSize, tone: .secondary)
+            if isSummary {
+                try? ToolTipService.setToolTip(words, L10n.string(
+                    "A summary that came as thinking. Claude's own wording did not come through."))
+            }
+            body.children.append(words)
+        }
+        body.children.append(markdown.view)
+        let stack = StackPanel()
+        stack.spacing = 8
+        stack.children.append(body)
+        stack.children.append(actions)
+        view.background = ConversationStyle.clear.brush
+        view.children.append(stack)
+        ConversationStyle.revealOnHover(actions, in: view, time: time)
+        try? AutomationProperties.setName(view, harness.displayName)
+    }
+
+    func show(_ text: String, isStreaming: Bool) {
+        actions.visibility = isStreaming ? .collapsed : .visible
+        guard text != shown.text || isStreaming != self.isStreaming else { return }
+        shown.text = text
+        self.isStreaming = isStreaming
+        markdown.show(text, isStreaming: isStreaming)
+    }
+
+    func offer(_ buttons: ConversationMessageButtons, sentAt: Date?, make: (ConversationMessageButtons) -> [UIElement]) {
+        time.show(sentAt)
+        guard buttons != self.buttons else { return }
+        self.buttons = buttons
+        while actions.children.size > 2 { actions.children.removeAt(1) }
+        for button in make(buttons) { actions.children.insertAt(actions.children.size - 1, button) }
+    }
+
+    private final class Shown {
+        var text: String
+        init(_ text: String) { self.text = text }
+    }
+}

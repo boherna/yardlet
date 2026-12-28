@@ -31,7 +31,7 @@ final class TokenUsageLedgerTests: XCTestCase {
     }
 
     private func claude(_ id: String, session: String, output: Int64, read: Int64 = 100_000, write1h: Int64 = 2_000,
-                        model: String = "claude-opus-5-5", minutesAgo: Double = 5) throws -> String {
+                        model: String = "claude-opus-5-6-20261221", minutesAgo: Double = 5) throws -> String {
         try line(["type": "assistant", "sessionId": session, "cwd": "/work/app", "requestId": "req_\(id)",
                   "timestamp": timestamp(minutesAgo),
                   "message": ["id": id, "model": model, "role": "assistant", "content": [["type": "text", "text": "ok"]],
@@ -106,6 +106,27 @@ final class TokenUsageLedgerTests: XCTestCase {
         counted = box.counted
         XCTAssertEqual(counted.output, 250)
         await ledger.stop()
+    }
+
+    func testClaude56PricesIncludeFastModeAndDatedIDs() throws {
+        let opus = try XCTUnwrap(TokenUsagePrices.rates(model: "claude-opus-5-6-20261221", prompt: 1, fast: false,
+                                                        usOnly: false))
+        XCTAssertEqual(opus, TokenUsagePrices.Rates(input: 4, cacheWrite: 5, longCacheWrite: 8, cacheRead: 0.2, output: 20))
+        XCTAssertEqual(TokenUsagePrices.rates(model: "claude-opus-5-6", prompt: 1, fast: true, usOnly: false),
+                       opus.scaled(2))
+        XCTAssertEqual(TokenUsagePrices.rates(model: "claude-sonnet-5-6", prompt: 1, fast: true, usOnly: false),
+                       TokenUsagePrices.Rates(input: 2, cacheWrite: 2.5, longCacheWrite: 4, cacheRead: 0.1, output: 10))
+    }
+
+    func testGPT63AstraAndGeminiHeliumPrices() throws {
+        XCTAssertEqual(TokenUsagePrices.rates(model: "gpt-6.3-astra", prompt: 272_000, fast: false, usOnly: false),
+                       TokenUsagePrices.Rates(input: 8, cacheWrite: 10, longCacheWrite: 10, cacheRead: 0.4, output: 40))
+        XCTAssertEqual(TokenUsagePrices.rates(model: "gpt-6.3-astra", prompt: 272_001, fast: false, usOnly: false),
+                       TokenUsagePrices.Rates(input: 16, cacheWrite: 20, longCacheWrite: 20, cacheRead: 0.8, output: 60))
+        let helium = AntigravityUsageReader.modelID("gemini-helium-xhigh")
+        XCTAssertEqual(helium, "gemini-helium")
+        XCTAssertEqual(TokenUsagePrices.rates(model: helium, prompt: 1_000_000, fast: false, usOnly: false),
+                       TokenUsagePrices.Rates(input: 1.5, cacheWrite: 0, longCacheWrite: 0, cacheRead: 0.075, output: 7.5))
     }
 
     func testCodexCountsItsRunningTotalsLeavingOutReplayedHistory() async throws {
@@ -447,5 +468,94 @@ final class TokenUsageLedgerTests: XCTestCase {
         center.setEnabled(false, roots: roots)
         XCTAssertNil(center.summary)
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appending(path: "usage").path))
+    }
+
+    @MainActor final class ReleaseLog {
+        var onMain: [Bool] = []
+    }
+
+    func testSummaryDeduplicationAndOffMainRelease() async throws {
+        let file = claudeRoot.appending(path: "-work-app/session-dedupe.jsonl")
+        try write(try claude("msg_1", session: "dedupe", output: 10), to: file)
+
+        let rawLedger = TokenUsageLedger(directory: root.appending(path: "usage-raw"), roots: roots)
+        let box = try await start(rawLedger)
+        XCTAssertEqual(box.summaries.count, 1)
+        await rawLedger.republish()
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(box.summaries.count, 1, "Unchanged republish should be deduplicated inside TokenUsageLedger")
+        await rawLedger.stop()
+
+        let center = TokenUsageCenter(directory: root.appending(path: "usage-center"))
+        let releases = ReleaseLog()
+        let defaultRelease = center.releaseSummaryOffMain
+        center.releaseSummaryOffMain = { work in
+            defaultRelease {
+                let onMain = Thread.isMainThread
+                work()
+                Task { @MainActor in releases.onMain.append(onMain) }
+            }
+        }
+        center.setEnabled(true, roots: roots)
+        try await waitUntil { center.publications == 1 }
+        let ledger = try XCTUnwrap(center.ledger)
+
+        await ledger.republish()
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(center.publications, 1)
+        XCTAssertEqual(releases.onMain.count, 0)
+
+        try write(try claude("msg_2", session: "dedupe", output: 20, minutesAgo: 1), to: file, appending: true)
+        await ledger.changed([file.path])
+        try await waitUntil { center.publications == 2 }
+        try await waitUntil { releases.onMain.count == 1 }
+        XCTAssertEqual(center.summary?.days.reduce(0) { $0 + $1.amount.requests }, 2)
+        XCTAssertEqual(releases.onMain, [false])
+
+        let now = Date()
+        func largeSummary(extraRequests: Int, updatedAt: Date) -> TokenUsageSummary {
+            var tasks: [TokenUsageSummary.Key: TokenUsageAmount] = [:]
+            tasks.reserveCapacity(4_000)
+            for index in 0..<4_000 {
+                let key = TokenUsageSummary.Key(harness: .claudeCode, value: "session-\(index)",
+                                                folder: "/work/project-\(index % 50)/workspace")
+                var amount = TokenUsageAmount(freshInput: 100, cacheWrite: 20, cacheRead: 1_000,
+                                              output: 50 + Int64(index == 0 ? extraRequests : 0),
+                                              requests: 1 + (index == 0 ? extraRequests : 0))
+                amount.kindCost = [.freshInput: 0.0004, .cacheRead: 0.0002, .output: 0.001]
+                tasks[key] = amount
+            }
+            let day = TokenUsageDay(start: Calendar.current.startOfDay(for: now),
+                                    amount: TokenUsageAmount(output: Int64(extraRequests), requests: 4_000 + extraRequests))
+            return TokenUsageSummary(days: [day], groups: [.month: [.task: tasks]], updatedAt: updatedAt)
+        }
+
+        center.receive(largeSummary(extraRequests: 0, updatedAt: now))
+        XCTAssertEqual(center.publications, 3)
+        try await waitUntil { releases.onMain.count == 2 }
+        XCTAssertEqual(releases.onMain, [false, false])
+
+        center.receive(largeSummary(extraRequests: 0, updatedAt: now.addingTimeInterval(30)))
+        XCTAssertEqual(center.publications, 3)
+        try await waitUntil { releases.onMain.count == 3 }
+        XCTAssertEqual(releases.onMain, [false, false, false])
+
+        let updated = largeSummary(extraRequests: 1, updatedAt: now.addingTimeInterval(60))
+        center.receive(updated)
+        XCTAssertEqual(center.publications, 4)
+        XCTAssertEqual(center.summary, updated)
+        try await waitUntil { releases.onMain.count == 4 }
+        XCTAssertEqual(releases.onMain, [false, false, false, false])
+
+        center.setEnabled(false, roots: roots)
+        XCTAssertNil(center.summary)
+        try await waitUntil { releases.onMain.count == 5 }
+        XCTAssertEqual(releases.onMain, [false, false, false, false, false])
+
+        center.receive(largeSummary(extraRequests: 2, updatedAt: now.addingTimeInterval(90)))
+        XCTAssertEqual(center.publications, 4)
+        XCTAssertNil(center.summary)
+        try await waitUntil { releases.onMain.count == 6 }
+        XCTAssertEqual(releases.onMain, [false, false, false, false, false, false])
     }
 }

@@ -43,17 +43,29 @@ let simulatorHost = true
 #else
 let simulatorHost = false
 #endif
-let macOSLayers = ["Views", "Browser", "Development", "Platform/macOS", "NativeHarnessClientApp.swift", "Resources/Mermaid"]
-let windowsLayers = ["WinUI", "Platform/Windows"]
+let macOSLayers = ["Views", "Browser", "Development", "Platform/macOS", "NativeHarnessClientApp.swift"]
+let appOnlyResources = ["Resources/Mermaid"]
+let windowsLayers = ["WinUI", "Platform/Windows", "Resources/Fonts"]
 let linuxLayers = ["Platform/Linux"]
+let terminalLayers = ["Platform/Terminal"]
 let posixLayers = ["Platform/POSIX"]
 let otherPlatformLayers = ["Platform/Portable"]
 let portableFilesWindowsReplaces = ["Platform/Portable/PortableProcesses.swift", "Platform/Portable/PortableRemoteHost.swift",
                                     "Platform/Portable/PortableNotifications.swift", "Platform/Portable/PortableAccounts.swift",
-                                    "Platform/Portable/PortableScopedFiles.swift",
-                                    "Platform/Portable/PortableWorkspaceFileReplacement.swift"]
+                                    "Platform/Portable/PortableScopedFiles.swift", "Platform/Portable/PortableFileLinks.swift",
+                                    "Platform/Portable/PortableProcessTable.swift",
+                                    "Platform/Portable/PortableTrash.swift", "Platform/Portable/PortableSearchPath.swift",
+                                    "Platform/Portable/PortableWorkspaceFileReplacement.swift",
+                                    "Platform/Portable/PortableSendShortcut.swift", "Platform/Portable/PortableLaunchAtLogin.swift",
+                                    "Platform/Portable/PortableMissingTaskDirectory.swift",
+                                    "Platform/Portable/PortableAppearanceSettings.swift",
+                                    "Platform/Portable/PortableClaudeRunningSessions.swift",
+                                    "Platform/Portable/PortableShell.swift", "Platform/Portable/PortableTerminalSession.swift",
+                                    "Platform/Portable/PortableMailSocket.swift",
+                                    "Platform/Portable/PortableTaskShell.swift",
+                                    "Platform/Portable/RemoteTerminalBridge.swift"]
 let portableFilesLinuxReplaces = ["Platform/Portable/PortableProcesses.swift", "Platform/Portable/PortableRemoteHost.swift",
-                                  "Platform/Portable/PortableScopedFiles.swift",
+                                  "Platform/Portable/PortableScopedFiles.swift", "Platform/Portable/PortableFileLinks.swift",
                                   "Platform/Portable/PortableWorkspaceFileReplacement.swift"]
 
 let mobileCore = !(linuxHost || windowsApp)
@@ -87,6 +99,7 @@ let appTarget: Target = windowsApp
             .product(name: "Crypto", package: "swift-crypto"),
             .product(name: "Markdown", package: "swift-markdown"),
             .product(name: "WinUIBindings", package: "Bindings"),
+            .product(name: "SwiftTerm", package: "SwiftTerm"),
             qrCode
         ],
         exclude: macOSLayers + linuxLayers + posixLayers + portableFilesWindowsReplaces,
@@ -97,6 +110,7 @@ let appTarget: Target = windowsApp
             .unsafeFlags(["-static"], .when(platforms: [.windows]))
         ],
         linkerSettings: windowsTests ? [] : [
+            .unsafeFlags(["-Xlinker", "/STACK:8388608"], .when(platforms: [.windows])),
             .unsafeFlags(["-Xlinker", "/SUBSYSTEM:WINDOWS", "-Xlinker", "/ENTRY:mainCRTStartup"],
                          .when(platforms: [.windows], configuration: .release))
         ]
@@ -112,7 +126,7 @@ let appTarget: Target = windowsApp
             .product(name: "Markdown", package: "swift-markdown"),
             qrCode
         ],
-        exclude: macOSLayers + windowsLayers + portableFilesLinuxReplaces,
+        exclude: macOSLayers + windowsLayers + terminalLayers + portableFilesLinuxReplaces + appOnlyResources,
         resources: [
             .process("Resources")
         ]
@@ -128,7 +142,7 @@ let appTarget: Target = windowsApp
             .product(name: "Markdown", package: "swift-markdown"),
             qrCode
         ],
-        exclude: macOSLayers + windowsLayers + linuxLayers + posixLayers,
+        exclude: macOSLayers + windowsLayers + linuxLayers + posixLayers + terminalLayers + appOnlyResources,
         resources: [
             .process("Resources")
         ]
@@ -197,7 +211,7 @@ let package = Package(
         )
     ] + (windowsApp ? [
         .package(path: "Windows/Bindings")
-    ] : []) + (engineOnly || windowsApp || linuxHost ? [] : [
+    ] : []) + (engineOnly || linuxHost ? [] : [
         .package(
             url: "https://github.com/migueldeicaza/SwiftTerm.git",
             exact: "1.18.0"
@@ -281,7 +295,9 @@ let package = Package(
     ] : []) + (windowsTests ? [
         .testTarget(
             name: "YardletWindowsTests",
-            dependencies: ["NativeHarnessClient", "YardletRemote"]
+            dependencies: ["NativeHarnessClient", "YardletRemote", "YardletAgentTools", "CSQLite", qrCode,
+                           .product(name: "Crypto", package: "swift-crypto"),
+                           .product(name: "SwiftTerm", package: "SwiftTerm")]
         )
     ] : []) + (engineOnly || windowsApp || linuxHost ? [] : [
         .testTarget(

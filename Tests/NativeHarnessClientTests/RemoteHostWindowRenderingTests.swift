@@ -48,8 +48,8 @@ final class RemoteHostWindowRenderingTests: XCTestCase {
                 .background(ParityTheme.elevated)
         }
         try await render("remote-banked-reset", size: size, titled: false) {
-            UsageResetConfirmationContent(title: remote.title, resets: remote.resets, quotas: remote.quotas,
-                state: remote.localState, close: {}, use: {})
+            UsageResetConfirmationContent(remote.confirmation(isPending: false, hasFailed: false),
+                close: {}, use: {})
                 .frame(width: size.width, height: size.height, alignment: .top)
                 .background(ParityTheme.elevated)
         }
@@ -295,7 +295,7 @@ final class RemoteHostWindowRenderingTests: XCTestCase {
             }
             let nesting = SidebarNesting()
             let groups = name == "local" ? host.projects.visibleGroups(sessions: host.sidebarSessions) : remote.sidebar.groups
-            nesting.layout = SidebarProjection.layout(visibleGroups: groups, allGroups: groups, splits: [], isFiltering: false)
+            nesting.list(SidebarProjection.layout(visibleGroups: groups, allGroups: groups, splits: [], isFiltering: false))
             let row = SidebarTaskEntry(session: record, title: record.title, isSelected: false, onSelect: {},
                 onTogglePinned: { _ in }, onArchive: { _ in }, onDelete: { _ in }, onRename: { _ in },
                 onChooseAccount: actions.onChooseAccount, onMarkRead: { _ in }, onMarkUnread: { _ in },
@@ -1125,7 +1125,7 @@ final class RemoteHostWindowRenderingTests: XCTestCase {
             XCTAssertTrue(elements.contains { $0.label == L10n.string("Permissions") }, elements.description)
         }
         let tabbed = RemoteHostShell()
-        tabbed.tabs = [.session(parser.id), .session(guide.id)]
+        tabbed.tabs.items = [.session(parser.id), .session(guide.id)]
         try await render("remote-controls-codex-tabs", size: size, titled: true, title: model.name) {
             RemoteHostView(model: model, directory: hosts, shell: tabbed)
         } check: { elements in
@@ -2212,7 +2212,7 @@ final class RemoteHostWindowRenderingTests: XCTestCase {
         XCTAssertTrue(accounts.contains { !$0.usage.isEmpty && $0.checkedAt != nil }, accounts.description)
         var listed = accounts
         listed[0].organization = "Acme"
-        XCTAssertEqual(RemoteTaskAccounts.choice(listed[0], harness: .claudeCode).snapshot?.accountOrganization, "Acme")
+        XCTAssertEqual(listed[0].choice(harness: .claudeCode).snapshot?.accountOrganization, "Acme")
         listed.insert(RemoteAccount(id: AppModelRemoteBridge.automaticAccountID, name: L10n.string("Automatic"),
                                     current: true, available: true), at: 0)
         try await render("remote-new-task-accounts", size: NSSize(width: 650, height: 520), titled: false) {
@@ -2227,7 +2227,7 @@ final class RemoteHostWindowRenderingTests: XCTestCase {
             XCTAssertFalse(elements.contains { $0.label.contains(L10n.string("Status not verified")) }, elements.description)
         }
 
-        let history = RemoteHostShell()
+        let history = HostWindowTabs()
         let gone = UUID()
         history.noteVisit(.session(gone), from: .session(parser.id))
         history.noteVisit(.session(guide.id), from: .session(gone))
@@ -2244,7 +2244,7 @@ final class RemoteHostWindowRenderingTests: XCTestCase {
         model.select(.task(parser.id.uuidString))
         try await waitUntil { model.conversations[parser.id.uuidString]?.isLoaded == true }
         let single = RemoteHostShell()
-        single.noteVisit(.session(parser.id), from: .session(guide.id))
+        single.tabs.noteVisit(.session(parser.id), from: .session(guide.id))
         try await render("remote-history-single-tab", size: size, titled: true, title: model.name) {
             RemoteHostView(model: model, directory: hosts, shell: single)
         } check: { elements in
@@ -2252,8 +2252,8 @@ final class RemoteHostWindowRenderingTests: XCTestCase {
             XCTAssertTrue(elements.contains { $0.label == L10n.string("Forward") })
         }
         let tabbed = RemoteHostShell()
-        tabbed.tabs = [.session(parser.id), .session(guide.id)]
-        tabbed.noteVisit(.session(parser.id), from: .home)
+        tabbed.tabs.items = [.session(parser.id), .session(guide.id)]
+        tabbed.tabs.noteVisit(.session(parser.id), from: .home)
         try await render("remote-history-tabs", size: size, titled: true, title: model.name) {
             RemoteHostView(model: model, directory: hosts, shell: tabbed)
         } check: { elements in
@@ -2281,7 +2281,7 @@ final class RemoteHostWindowRenderingTests: XCTestCase {
         drag.move(subject, preview: WindowDragPreview(title: guide.title), from: start, to: before)
         XCTAssertEqual(drag.target, .windowTabs(index: 0))
         drag.end(subject, at: before)
-        XCTAssertEqual(tabbed.tabs, [.session(guide.id), .session(parser.id)], "The dragged tab moves before the first")
+        XCTAssertEqual(tabbed.tabs.items, [.session(guide.id), .session(parser.id)], "The dragged tab moves before the first")
         XCTAssertEqual(model.selection, .task(guide.id.uuidString), "The dragged tab shows")
         await host.shutdown()
     }

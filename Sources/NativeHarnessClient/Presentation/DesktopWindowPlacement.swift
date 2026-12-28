@@ -10,8 +10,11 @@ struct DesktopWindowPlacement: Codable, Equatable {
 
     var frame: Frame
     var isMaximized: Bool
+    var countsPixels: Bool?
 
     static let mainWindowKey = "WindowsMainWindowPlacement"
+    static func mainWindowKey(number: Int) -> String { number > 1 ? "\(mainWindowKey)-\(number)" : mainWindowKey }
+
     static let remoteWindowKey = "WindowsRemoteWindowPlacement"
 
     func fitted(into area: Frame, minimumWidth: Int, minimumHeight: Int) -> DesktopWindowPlacement {
@@ -22,8 +25,41 @@ struct DesktopWindowPlacement: Codable, Equatable {
         return DesktopWindowPlacement(frame: Frame(x: x, y: y, width: width, height: height), isMaximized: isMaximized)
     }
 
+    static func over(_ source: Frame?, width: Int, height: Int, offset: Int, in area: Frame) -> Frame {
+        let anchor = source ?? area
+        let frame = Frame(x: anchor.x + (anchor.width - width) / 2 + offset, y: anchor.y + (anchor.height - height) / 2 + offset,
+                          width: width, height: height)
+        return DesktopWindowPlacement(frame: frame, isMaximized: false).fitted(into: area, minimumWidth: 0, minimumHeight: 0).frame
+    }
+
+    func beside(_ offset: Int) -> DesktopWindowPlacement {
+        DesktopWindowPlacement(frame: Frame(x: frame.x + offset, y: frame.y + offset, width: frame.width, height: frame.height),
+                               isMaximized: false, countsPixels: countsPixels)
+    }
+
+    func inPixels(scale: Double) -> DesktopWindowPlacement {
+        guard countsPixels != true else { return self }
+        func pixels(_ length: Int) -> Int { Int(saturating: (Double(length) * scale).rounded()) }
+        return DesktopWindowPlacement(frame: Frame(x: pixels(frame.x), y: pixels(frame.y), width: pixels(frame.width),
+                                                   height: pixels(frame.height)),
+                                      isMaximized: isMaximized, countsPixels: true)
+    }
+
+    func inPoints(scale: Double) -> DesktopWindowPlacement {
+        guard countsPixels == true, scale > 0 else { return self }
+        func points(_ length: Int) -> Int { Int(saturating: (Double(length) / scale).rounded()) }
+        return DesktopWindowPlacement(frame: Frame(x: points(frame.x), y: points(frame.y), width: points(frame.width),
+                                                   height: points(frame.height)),
+                                      isMaximized: isMaximized)
+    }
+
     static func saved(_ key: String, in defaults: UserDefaults = .yardlet) -> DesktopWindowPlacement? {
         defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(DesktopWindowPlacement.self, from: $0) }
+    }
+
+    static func forget(_ key: String, in defaults: UserDefaults = .yardlet) {
+        defaults.removeObject(forKey: key)
+        defaults.synchronize()
     }
 
     func save(_ key: String, in defaults: UserDefaults = .yardlet) {
@@ -33,14 +69,27 @@ struct DesktopWindowPlacement: Codable, Equatable {
     }
 }
 
+enum DesktopDialogWidth {
+    static func fitting(_ width: Double, windowWidth: Double) -> Double {
+        guard windowWidth.isFinite, windowWidth > 0 else { return width }
+        return min(width, max(280, windowWidth - 96))
+    }
+}
+
 enum DesktopSidebarWidth {
-    static let minimum: Double = 200
-    static let maximum: Double = 360
+    static let minimum: Double = 240
+    static let maximum: Double = 520
     static let standard: Double = 240
     static let key = "WindowsSidebarWidth"
 
     static func clamped(_ width: Double) -> Double {
         min(max(width.rounded(), minimum), maximum)
+    }
+
+    static func fitting(_ width: Double, windowWidth: Double) -> Double {
+        let set = clamped(width)
+        guard windowWidth.isFinite, windowWidth > 0 else { return set }
+        return max(minimum, min(set, (windowWidth - 1 - SplitPaneSizes.minimumWidth).rounded(.down)))
     }
 
     static func saved(in defaults: UserDefaults = .yardlet) -> Double {

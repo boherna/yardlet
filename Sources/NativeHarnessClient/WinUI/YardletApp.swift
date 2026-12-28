@@ -5,93 +5,198 @@ import WinUIApplication
 
 @main
 final class YardletApp: XamlApplication {
-    private var mainWindow: MainWindow?
+    private var mainWindows: MainWindows?
     private var updater: WindowsUpdater?
     private var tray: WindowsTrayIcon?
-    private var closeToTray: WindowsCloseToTray?
     private var links: WindowsLinkReceiver?
+    private var workActivity: WindowsWorkActivity?
+    private var quit: AppQuit?
+    private var hangWatch: WindowsHangWatch?
 
     required init() {
         super.init()
     }
 
     override class func willStart() {
+        WindowsRelaunch.leaveStartFolder()
+        _ = WindowsComponents.stayLoaded
+        let displayScale = WindowsDisplayScale.followScreens()
         let timeZone = WindowsTimeZone.adopt()
-        VelopackStart.run()
-        if let link = WindowsLinkProtocol.link(in: CommandLine.arguments), WindowsLinkForwarding.forward(link) {
+        let left = HostSessionEnvironment.detachFromHostSession(keeping: QABackground.isOn ? ["CLAUDE_CONFIG_DIR"] : [])
+        if VelopackStart.isHook(CommandLine.arguments) { VelopackStart.run(appliesWaitingUpdate: false) }
+        let start = WindowsSingleCopy.startAsking(link: WindowsLinkProtocol.link(in: CommandLine.arguments), click: {
+            WindowsNotificationLaunch.isClick(CommandLine.arguments) ? WindowsNotificationLaunch.argumentForAnotherCopy() : nil
+        })
+        if !start.opens {
+            if let note = start.note { QAEventLog.append(note) }
+            if start == .administratorsCopy { WindowsSingleCopy.tellOfAdministratorsCopy() }
             ExitProcess(0)
         }
-        MainActor.assumeIsolated { QAEventLog.shared.write(timeZone) }
-        let note = WindowsAppRuntimeDeployment.ensure(within: 180)
+        VelopackStart.run(appliesWaitingUpdate: start == .only)
+        MainActor.assumeIsolated {
+            QAEventLog.shared.write(timeZone)
+            QAEventLog.shared.write(displayScale)
+            if left > 0 { QAEventLog.shared.write("start: left \(left) variables of an outer session") }
+            if let note = start.note { QAEventLog.shared.write(note) }
+        }
+        let note = WindowsAppRuntimeDeployment.ensure(within: WindowsAppRuntimeDeployment.startLimit, showsWait: true)
         MainActor.assumeIsolated { QAEventLog.shared.write(note) }
     }
 
     override func shutDown(exitCode: Int32) {
-        let (updater, tray) = (updater, tray)
+        hangWatch?.stop()
+        let (updater, tray, links) = (updater, tray, links)
         MainActor.assumeIsolated {
+            links?.remove()
             tray?.remove()
             updater?.applyOnExit()
         }
-        let links = links
-        MainActor.assumeIsolated { links?.remove() }
         self.links = nil
+        MainActor.assumeIsolated {
+            WindowsAgentToolService.shared.shutDown()
+            MermaidDiagrams.shared.stop()
+            MermaidDiagrams.drawings.stop()
+            AppBrowser.shared.shutDown()
+        }
         self.updater = nil
+        workActivity = nil
+        let quit = quit
+        MainActor.assumeIsolated {
+            if quit?.reopens == true { QAEventLog.shared.write("quit: opening again: \(WindowsRelaunch.open())") }
+        }
+        self.quit = nil
         self.tray = nil
-        closeToTray = nil
-        mainWindow = nil
+        mainWindows = nil
     }
 
     override func launched() {
         let console = WindowsConsole.makeHidden()
-        let (window, updater, tray, closeToTray, links) = MainActor.assumeIsolated {
+        let (windows, updater, tray, links, workActivity, quit) = MainActor.assumeIsolated {
+            InterfaceFonts.shared.use(ColorTheme.current().font)
+            AttachmentCheck.redrawsPictures(with: WindowsAttachmentPictures.redraw)
+            let updater = WindowsUpdater.installed { QAEventLog.shared.write($0) }
+            PrivateFeedbackContext.installedVersion = updater?.currentVersion
             let attention = WindowsApplicationAttention()
-            let model = AppModel.live(applicationAttention: attention)
+            let model = AppModel.live(applicationAttention: attention,
+                                      browserClient: { AppBrowser.shared.client })
+            XamlApplication.keyDown = { HeldKeys.ignores($0) || WebPageKeys.take($0) }
+            WindowsAgentToolService.shared.attach(to: model)
+            WindowsProblemReport.runtimeSelections = model.runtimeSelections
+            AppBrowser.shared.notifications = model.systemNotificationCenter
             let remote = RemoteControlService.live(model: model)
             model.remoteControl = remote
-            Task { await remote.start() }
             let directory = RemoteHostDirectory.live()
-            let updater = WindowsUpdater.installed { QAEventLog.shared.write($0) }
-            let window = MainWindow(model: model, directory: directory, updater: updater)
-            window.open()
+            model.followRemoteHosts(directory)
+            model.launchAtLogin = .live()
+            if let updater {
+                model.settingsUpdateChecks = YardletSettingSwitch(get: { [weak updater] in updater?.checksAutomatically == true },
+                                                                  set: { [weak updater] in updater?.checksAutomatically = $0 })
+            }
+            let windows = MainWindows(model: model, directory: directory, updater: updater)
+            windows.onRestored = { Task { await remote.start() } }
+            windows.start()
+            WindowsAppRuntimeDeployment.closeWaitWindow()
             let executable = Bundle.main.executableURL
             QAEventLog.shared.write(WindowsLinkProtocol.register(
                 executable: executable, replacing: WindowsUpdater.feed(besides: executable) != nil))
-            let links = WindowsLinkReceiver { [weak window] link in window?.receive(link) }
-            if let link = WindowsLinkProtocol.link(in: CommandLine.arguments) { window.receive(link) }
+            QAEventLog.shared.write(WindowsBrowserRegistration.register(executable: executable))
+            let links = WindowsLinkReceiver(open: { [weak model] in model?.bringForwardFromMenuBar() },
+                                            receive: { [weak windows] link in windows?.receive(link) },
+                                            clicked: { [weak model] click in
+                                                Task { await model?.handleNotificationResponse(click) }
+                                            })
+            if let link = WindowsLinkProtocol.link(in: CommandLine.arguments) { windows.receive(link) }
             directory.startAutoConnect()
-            let handle = HWND(bitPattern: UInt(window.windowHandle))
-            attention.mainWindow = handle
-            attention.onBringForward = { [weak window] in window?.cameForward() }
-            let tray = WindowsTrayIcon.live(model: model) { [weak window] in
-                window?.close()
+            directory.followNetwork(RemoteHostPlatform.current.watchNetwork)
+            attention.front = { [weak windows] in windows?.front?.windowHandle }
+            attention.windows = { [weak windows] in windows?.all.map(\.windowHandle) ?? [] }
+            attention.onBringForward = { [weak windows] in windows?.front?.cameForward() }
+            WindowsHelloQuestion.mainWindow = { [weak windows] in windows?.front?.windowHandle }
+            let quit = AppQuit(model: model, updater: updater, owner: { [weak windows] in windows?.front?.dialogOwner })
+            let tray = WindowsTrayIcon.live(model: model, update: { [weak updater] in updater?.line },
+                                            installUpdate: { [weak quit] in quit?.offerUpdate() },
+                                            quit: { [weak quit] in quit?.start() })
+            quit.bringForward = { [weak windows] in windows?.bringForward($0) }
+            windows.onOfferUpdate = { [weak quit] in quit?.offerUpdate() }
+            windows.onRestart = { [weak quit] in quit?.restart() }
+            quit.onLeave = { [weak windows, weak tray, weak links] in
+                links?.remove()
+                windows?.hideForQuit()
+                tray?.remove()
+            }
+            quit.onEnd = { [weak windows] in
+                windows?.close()
                 PostQuitMessage(0)
             }
+            tray.isOnlyWayBack = { [weak windows] in windows?.all.allSatisfy(\.isInTray) == true }
             tray.update()
-            window.onTrayPreferenceChange = { [weak tray] in tray?.update() }
             QAEventLog.shared.write(console)
             QAEventLog.shared.write("language: \(L10n.windowsLanguageNote)")
             QAHarnessCheck.runIfAsked(model: model)
+            QABrowserCheck.runIfAsked()
             updater?.start()
-            let closeToTray = handle.map { handle in
-                WindowsCloseToTray(
+            let workActivity = WindowsWorkActivity()
+            workActivity.follow(model)
+            windows.onOpen = { [weak windows, weak tray, weak quit, weak updater, weak workActivity] window in
+                guard let handle = HWND(bitPattern: UInt(window.windowHandle)) else { return }
+                _ = WindowsCloseToTray(
                     window: handle,
-                    keepsRunning: { [weak tray] in tray.map { $0.isShown && !$0.isQuitting } ?? false },
-                    onHide: { [weak window] in window?.hiddenToTray() },
-                    onSessionEnd: { [weak window, weak tray, weak updater] in
-                        window?.saveWindowState()
-                        tray?.remove()
-                        updater?.applyOnExit()
+                    answer: { [weak windows, weak window, weak tray, weak quit] in
+                        guard let windows, let window else { return .close }
+                        return windows.answer(closing: window, quit: quit, tray: tray)
                     },
-                    onSleep: { asleep in
-                        if asleep { directory.pauseAutoConnect() } else { directory.wakeAutoConnect() }
-                    })
+                    onHide: { [weak window] in window?.hiddenToTray() },
+                    onSeen: { [weak window, weak tray] in
+                        window?.setSeen($0)
+                        tray?.update()
+                    },
+                    onSessionEnd: { [weak model, weak windows, weak tray] in
+                        windows?.saveBeforeQuit()
+                        model?.interruptAgentRunsForQuit()
+                        model?.finishSavesBeforeQuit()
+                        AppBrowser.shared.saveAddresses()
+                        tray?.remove()
+                    },
+                    onSleep: { [weak model] asleep in
+                        if asleep {
+                            model?.scheduledTasks.computerSleeps()
+                            return directory.pauseAutoConnect()
+                        }
+                        directory.wakeAutoConnect()
+                        model?.scheduledTasks.computerWoke()
+                        model?.remoteControl?.computerWoke()
+                    },
+                    onLock: { WindowsAgentToolService.shared.vault?.lock() },
+                    onPowerChange: { [weak workActivity, weak model] in
+                        workActivity?.refresh()
+                        model?.remoteControl?.refreshAwake()
+                    },
+                    onColorsChange: { WindowsTheme.readContrastSoon() },
+                    onTaskbarButton: { [weak attention] in attention?.taskbarButtonCreated() },
+                    onScaleChange: { [weak attention] in attention?.scaleChanged() })
+                WindowsHeldTitleBar.follow(window.windowHandle)
+                if !IsWindowVisible(handle) { window.goneToTray() }
             }
-            return (window, updater, tray, closeToTray, links)
+            for window in windows.all { windows.onOpen(window) }
+            windows.onChange = { [weak attention] in attention?.windowsChanged() }
+            attention.windowsChanged()
+            return (windows, updater, tray, links, workActivity, quit)
         }
-        mainWindow = window
+        mainWindows = windows
         self.updater = updater
         self.tray = tray
-        self.closeToTray = closeToTray
         self.links = links
+        self.workActivity = workActivity
+        self.quit = quit
+        hangWatch = MainActor.assumeIsolated { Self.watchForHangs() }
+    }
+
+    @MainActor
+    private static func watchForHangs() -> WindowsHangWatch? {
+        guard let folder = WindowsProblemReport.logFolder else { return nil }
+        let watch = WindowsHangWatch.logging(to: folder.appending(path: "hangs.log"), app: PrivateFeedbackContext.currentApp)
+        guard watch.start() else { return nil }
+        XamlApplication.turned = { watch.turned(busy: $0) }
+        return watch
     }
 }

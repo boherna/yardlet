@@ -2,7 +2,7 @@ import Foundation
 
 extension AccountChoice {
     var switchTarget: ProviderConnection? {
-        connection ?? (harness == .codex ? TaskAccountSwitch.defaultCodex : nil)
+        connection ?? TaskAccountSwitch.defaultAccount(for: harness)
     }
 }
 
@@ -43,10 +43,14 @@ enum AccountListProjection {
         case let .switchTask(session), let .continueAfterLimit(session):
             let accounts = store.connections(for: session.harness).filter {
                 $0.id == session.connection?.id || (store.duplicateOwners[$0.id] == nil
-                    && !store.isMovingAway($0) && TaskAccountSwitch.allows($0, for: session, defaultHome: store.codexDefaultHome))
+                    && !store.isMovingAway($0)
+                    && TaskAccountSwitch.allows($0, for: session, defaultHome: store.codexDefaultHome,
+                                                environment: store.defaultLoginEnvironment))
             }
             var choices = accounts.map { store.choice(for: $0.harness, connection: $0) }
-            if TaskAccountSwitch.allows(TaskAccountSwitch.defaultCodex, for: session, defaultHome: store.codexDefaultHome) {
+            if let defaultAccount = TaskAccountSwitch.defaultAccount(for: session.harness),
+               TaskAccountSwitch.allows(defaultAccount, for: session, defaultHome: store.codexDefaultHome,
+                                        environment: store.defaultLoginEnvironment) {
                 choices.append(store.choice(for: session.harness, connection: nil))
             }
             if case .switchTask = mode, TaskAccountSwitch.supports(session.harness),
@@ -118,7 +122,8 @@ enum AccountListProjection {
         }
     }
 
-    static func emptyText(_ mode: AccountListMode, choices: [AccountChoice], search: String = "") -> String? {
+    static func emptyText(_ mode: AccountListMode, choices: [AccountChoice], search: String = "",
+                          findsAddable: Bool = false) -> String? {
         switch mode {
         case .newTask:
             return choices.isEmpty ? L10n.string("Connect a harness to use an account.") : nil
@@ -126,7 +131,7 @@ enum AccountListProjection {
             guard choices.allSatisfy({ $0.connection?.id == session.connection?.id }) else { return nil }
             return noOtherAccountText(for: session.harness)
         case .manage:
-            guard choices.isEmpty else { return nil }
+            guard choices.isEmpty, search.isEmpty || !findsAddable else { return nil }
             return L10n.string(search.isEmpty ? "Connect a harness to use an account." : "No matching accounts.")
         }
     }

@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 
 @MainActor
 @Observable
-final class BrowserHostPaneController {
+final class BrowserHostPaneController: BrowserVaultPanel {
     let session: UUID
     @ObservationIgnored let workspace: TaskWorkspaceState
     private(set) var key: UUID
@@ -70,6 +70,7 @@ final class BrowserHostPaneController {
     var isVaultPickerShown = false
     var vaultPickerKind: VaultPickerKind?
     var vaultPickerQuery = ""
+    var vaultPickerOrigin: String?
     var vaultLinkOffer: BrowserVaultLinkOffer?
     @ObservationIgnored var vaultPasteboard: NSPasteboard = .general
     @ObservationIgnored var dismissedSetups: Set<Data> = []
@@ -121,17 +122,12 @@ final class BrowserHostPaneController {
         self.workspace = workspace
         self.client = client
         placeAddress(workspace.browserTabs.tab(key)?.address ?? "")
-        isBlankPage = Self.isBlank(workspace.browserTabs.tab(key)?.address)
+        isBlankPage = BrowserTabAddress.isBlank(workspace.browserTabs.tab(key)?.address)
     }
 
     var hasTab: Bool { tab != nil }
 
     var showsStartPage: Bool { isBlankPage && errorMessage == nil && crash == nil && !isUnresponsive }
-
-    static func isBlank(_ address: String?) -> Bool {
-        guard let address, !address.isEmpty else { return true }
-        return address == "about:blank"
-    }
 
     var favicon: Data? { workspace.browserTabs.tab(key)?.favicon }
 
@@ -188,7 +184,7 @@ final class BrowserHostPaneController {
         isEditingAddress = false
         autocomplete.close()
         placeAddress(workspace.browserTabs.tab(key)?.address ?? "")
-        isBlankPage = Self.isBlank(workspace.browserTabs.tab(key)?.address)
+        isBlankPage = BrowserTabAddress.isBlank(workspace.browserTabs.tab(key)?.address)
         open()
     }
 
@@ -304,7 +300,7 @@ final class BrowserHostPaneController {
 
     private func present(_ tab: BrowserTab, in view: BrowserHostView) {
         tab.panel = self
-        if let failure = tab.openFailure { errorMessage = Self.message(for: failure) }
+        if let failure = tab.openFailure { errorMessage = BrowserPanelText.message(for: failure) }
         title = tab.title
         isLoading = tab.isLoading
         canGoBack = tab.canGoBack
@@ -363,7 +359,7 @@ final class BrowserHostPaneController {
         view.resendViewport()
         client.setPanelKeyboard(view.hasKeyboardFocus && view.window?.isKeyWindow == true, on: tab)
         showAddress(tab.currentURL ?? workspace.browserTabs.tab(key)?.address ?? "")
-        isBlankPage = Self.isBlank(tab.currentURL ?? workspace.browserTabs.tab(key)?.address)
+        isBlankPage = BrowserTabAddress.isBlank(tab.currentURL ?? workspace.browserTabs.tab(key)?.address)
         showJavaScriptDialog(tab.javaScriptDialog)
         showFileDialog(of: tab)
     }
@@ -411,15 +407,6 @@ final class BrowserHostPaneController {
         guard let tab, tab.isAgentHolding else { return }
         tab.takeControl()
         if let view { view.window?.makeFirstResponder(view) }
-    }
-
-    static func status(isUnresponsive: Bool, isCrashed: Bool = false, hasError: Bool, isLoading: Bool,
-                       hasTab: Bool) -> String? {
-        if isUnresponsive { return L10n.string("Not responding") }
-        if isCrashed { return L10n.string("Crashed") }
-        if hasError { return L10n.string("Unavailable") }
-        if isLoading { return L10n.string("Loading") }
-        return hasTab ? L10n.string("Ready") : nil
     }
 
     func waitForUnresponsivePage() {
@@ -506,7 +493,7 @@ final class BrowserHostPaneController {
             }
             if let view { view.window?.makeFirstResponder(view) }
         } catch {
-            showNotice(Self.message(for: error))
+            showNotice(BrowserPanelText.message(for: error))
         }
     }
 
@@ -664,15 +651,8 @@ final class BrowserHostPaneController {
     }
 
     func openExternally() {
-        guard let url = BrowserTabMenuActions.externalURL(tab?.currentURL ?? workspace.browserTabs.tab(key)?.address) else { return }
+        guard let url = BrowserTabAddress.external(tab?.currentURL ?? workspace.browserTabs.tab(key)?.address) else { return }
         OutsideBrowser.open(url)
-    }
-
-    static let statusTextLength = 2048
-
-    static func statusText(_ text: String?, carriesFilledValue: (String) -> Bool) -> String? {
-        guard let text, !text.isEmpty, !carriesFilledValue(text) else { return nil }
-        return String(text.prefix(statusTextLength))
     }
 
     func pageMenuItems(for menu: BrowserContextMenu) -> BrowserPanelMenuItems {
@@ -687,7 +667,7 @@ final class BrowserHostPaneController {
     private func perform(_ action: BrowserPageMenuAction) {
         guard let tab, action.mayRun(from: tab.currentURL) else { return }
         guard !client.carriesFilledValue(action.value) else {
-            return showNotice(L10n.string("The page tried to put the filled password in its address. Yardlet stopped it, so the page did not move."))
+            return showNotice(BrowserPanelText.filledValueBlocked)
         }
         tab.notePersonInput()
         switch action {
@@ -844,7 +824,7 @@ final class BrowserHostPaneController {
         case .tooltip(_, let text):
             view?.setTooltip(text)
         case .statusText(_, let text):
-            statusText = Self.statusText(text, carriesFilledValue: client.carriesFilledValue)
+            statusText = BrowserPanelText.status(text, carriesFilledValue: client.carriesFilledValue)
         case .zoomLevel(_, let percent):
             zoomPercent = percent
         case .contextMenu(_, let menu):
@@ -858,7 +838,7 @@ final class BrowserHostPaneController {
         case .address(_, let url):
             statusText = nil
             showAddress(url)
-            isBlankPage = Self.isBlank(url)
+            isBlankPage = BrowserTabAddress.isBlank(url)
             vaultPageMoved(to: url)
             if let pending = pendingError, BrowserURLPolicy.sameAddress(url, pending.address) {
                 pendingError = nil
@@ -872,14 +852,14 @@ final class BrowserHostPaneController {
             self.isLoading = isLoading
             self.canGoBack = canGoBack
             self.canGoForward = canGoForward
-            if !isLoading, let url = tab?.currentURL { isBlankPage = Self.isBlank(url) }
+            if !isLoading, let url = tab?.currentURL { isBlankPage = BrowserTabAddress.isBlank(url) }
             if isLoading {
                 pendingError = nil
             } else if let pending = pendingError {
                 pendingError = nil
-                showNotice(L10n.format("Could not open %@.", Self.shortAddress(pending.address)))
+                showNotice(L10n.format("Could not open %@.", BrowserTabAddress.short(pending.address)))
             }
-        case .loadError(_, let url, let code, let message) where code != -3 && !Self.isCertificateError(code):
+        case .loadError(_, let url, let code, let message) where code != -3 && !BrowserPanelText.isCertificateError(code):
             let text = "\(message) (\(code))\n\(url)"
             if BrowserURLPolicy.sameAddress(tab?.currentURL, url) {
                 showError(text, at: url)
@@ -896,7 +876,7 @@ final class BrowserHostPaneController {
         case .navigationBlocked(_, let url):
             showNotice(L10n.format("Blocked %@: only http, https, file, about and data addresses open here.", url))
         case .filledValueBlocked:
-            showNotice(L10n.string("The page tried to put the filled password in its address. Yardlet stopped it, so the page did not move."))
+            showNotice(BrowserPanelText.filledValueBlocked)
         case .pageCrashed:
             statusText = nil
             blockedPopupRequests = []
@@ -928,7 +908,7 @@ final class BrowserHostPaneController {
         case .accessibilityTree, .accessibilityLocations, .scrollOffset:
             accessibility?.handle(event)
         case .failed(let message, let failed, let limit):
-            errorMessage = failed == nil ? message : Self.message(for: BrowserTabOpenFailure(message: message, limit: limit))
+            errorMessage = failed == nil ? message : BrowserPanelText.message(for: BrowserTabOpenFailure(message: message, limit: limit))
             errorAddress = nil
         case .terminated(let reason):
             statusText = nil
@@ -986,12 +966,6 @@ final class BrowserHostPaneController {
         errorMessage = nil
         errorAddress = nil
         pendingError = nil
-    }
-
-    static func shortAddress(_ address: String) -> String {
-        guard let url = URL(string: address), ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
-              let host = url.host(), !host.isEmpty else { return address }
-        return host
     }
 
     private func showAddress(_ url: String) {
@@ -1076,20 +1050,6 @@ final class BrowserHostPaneController {
         client.setPopupsAllowed(allowed, for: tab)
     }
 
-    static func externalAppText(_ question: BrowserExternalAppQuestion) -> (title: String, message: String, alwaysAllow: String) {
-        let site = URL(string: question.origin).map { url in
-            (url.scheme == "https" ? "" : (url.scheme ?? "") + "://") + (url.host() ?? question.origin) + (url.port.map { ":\($0)" } ?? "")
-        } ?? question.origin
-        return (L10n.format("Open %@?", question.app),
-                question.origin.isEmpty ? L10n.string("A website wants to open this application.")
-                    : L10n.format("%@ wants to open this application.", question.origin),
-                L10n.format("Always allow %@ to open links of this type in the associated app", site))
-    }
-
-    static func isCertificateError(_ code: Int) -> Bool {
-        (code <= -200 && code > -220) || code == -150
-    }
-
     private func showJavaScriptDialog(_ dialog: BrowserJavaScriptDialog?) {
         guard dialog != javaScriptDialog else { return }
         javaScriptDialog = dialog
@@ -1104,14 +1064,6 @@ final class BrowserHostPaneController {
                                          text: dialog.kind == .prompt ? dialogText : nil))
         showJavaScriptDialog(tab.javaScriptDialog)
         if hadKeyboard, let view { view.window?.makeFirstResponder(view) }
-    }
-
-    static func dialogTitle(_ dialog: BrowserJavaScriptDialog) -> String {
-        if dialog.kind == .beforeUnload {
-            return dialog.isReload ? L10n.string("Reload site?") : L10n.string("Leave site?")
-        }
-        let host = URL(string: dialog.origin)?.host() ?? ""
-        return host.isEmpty ? L10n.string("This page says") : L10n.format("%@ says", host)
     }
 
     private func showFileDialog(of tab: BrowserTab) {
@@ -1136,21 +1088,6 @@ final class BrowserHostPaneController {
     func cancelFileDialog() {
         guard let tab, let dialog = tab.fileDialog else { return }
         tab.send(.fileDialogResult(tab: tab.id, dialog: dialog.id, paths: nil))
-    }
-
-    static func message(for failure: BrowserTabOpenFailure) -> String {
-        failure.limit != nil
-            ? L10n.string("The browser has too many tabs open. Close a tab in this or another task, then try again.")
-            : L10n.format("This tab could not open: %@", failure.message)
-    }
-
-    private static func message(for error: Error) -> String {
-        switch error as? BrowserURLPolicy.AddressError {
-        case .blockedScheme(let scheme):
-            L10n.format("Blocked %@: only http, https, file, about and data addresses open here.", scheme + ":")
-        case .empty, .invalid, .none:
-            L10n.string("Enter a valid address.")
-        }
     }
 }
 
@@ -1219,7 +1156,7 @@ struct BrowserHostPane: View {
                         .help(L10n.string("The agent is using this browser"))
                         .accessibilityLabel(L10n.string("The agent is using this browser"))
                 }
-                if let profiles = controller.taskProfiles, BrowserProfilePill.isShown(profiles, session: controller.session) {
+                if let profiles = controller.taskProfiles, profiles.isPillShown(for: controller.session) {
                     BrowserProfilePill(profiles: profiles, session: controller.session,
                                        choose: { controller.chooseProfile($0) }, newProfile: { isCreatingProfile = true })
                 }
@@ -1245,7 +1182,7 @@ struct BrowserHostPane: View {
                         if let handoff = controller.handoff { handoffBar(handoff) }
                         if controller.isUnresponsive { unresponsiveBar }
                         if let prompt = controller.permissionPrompt {
-                            BrowserPermissionBar(text: BrowserPermissionBar.text(prompt)) { controller.answerPermission($0) }
+                            BrowserPermissionBar(text: BrowserPanelText.question(prompt)) { controller.answerPermission($0) }
                         }
                         if let question = controller.externalAppQuestion { externalAppBar(question) }
                         if let chooser = controller.fileDialog, controller.fileDialogByAgent { fileChooserBar(chooser) }
@@ -1286,7 +1223,7 @@ struct BrowserHostPane: View {
                     } else if let crash = controller.crash {
                         errorState(title: L10n.string("This page crashed"),
                                    message: L10n.format("%@ ended unexpectedly. Error code: %@",
-                                                        BrowserHostPaneController.shortAddress(controller.tab?.currentURL ?? ""),
+                                                        BrowserTabAddress.short(controller.tab?.currentURL ?? ""),
                                                         crash.errorCode),
                                    action: L10n.string("Reload"))
                     } else if let errorMessage = controller.errorMessage {
@@ -1376,19 +1313,14 @@ struct BrowserHostPane: View {
             Divider()
             Menu(L10n.string("Viewport")) {
                 Picker(L10n.string("Viewport"), selection: viewportSelection) {
-                    Text(viewportTitle(L10n.string("Responsive"), id: "responsive")).tag("responsive")
-                    ForEach(Self.viewportPresets, id: \.preset.id) { item in
-                        Text(viewportTitle(item.title, id: item.preset.id)).tag(item.preset.id)
-                    }
-                    if let emulation = controller.emulation, emulation.preset == nil {
-                        Text(viewportTitle(L10n.format("Custom (%@)", Self.size(emulation.width, emulation.height)), id: "custom"))
-                            .tag("custom")
+                    ForEach(BrowserViewportChoice.all(for: controller.emulation)) { choice in
+                        Text(choice.title).tag(choice.id)
                     }
                 }
                 .pickerStyle(.inline)
                 .labelsHidden()
             }
-            if let profiles = controller.taskProfiles, !BrowserProfilePill.isShown(profiles, session: controller.session) {
+            if let profiles = controller.taskProfiles, !profiles.isPillShown(for: controller.session) {
                 Menu(L10n.string("Profile")) {
                     BrowserProfileMenuContent(profiles: profiles, session: controller.session,
                                               choose: { controller.chooseProfile($0) }, newProfile: { isCreatingProfile = true })
@@ -1404,29 +1336,12 @@ struct BrowserHostPane: View {
         }
     }
 
-    private static let viewportPresets: [(title: String, preset: BrowserViewportEmulation.Preset)] = [
-        (size(1280, 800), BrowserViewportEmulation.laptop),
-        (size(1024, 768), BrowserViewportEmulation.computer),
-        (L10n.format("Mobile (%@)", size(375, 812)), BrowserViewportEmulation.mobile),
-        (L10n.format("Tablet (%@)", size(768, 1024)), BrowserViewportEmulation.tablet)
-    ]
-
-    private static func size(_ width: Int, _ height: Int) -> String {
-        L10n.format("%@ × %@", String(width), String(height))
-    }
-
-    private func viewportTitle(_ title: String, id: String) -> String {
-        guard controller.emulation?.owner == .agent, viewportSelection.wrappedValue == id else { return title }
-        return L10n.format("%@ · Set by the agent", title)
-    }
-
     private var viewportSelection: Binding<String> {
         Binding {
-            guard let emulation = controller.emulation else { return "responsive" }
-            return emulation.preset?.id ?? "custom"
+            BrowserViewportChoice.current(in: controller.emulation)
         } set: { id in
-            guard id != "custom" else { return }
-            controller.setViewport(Self.viewportPresets.first { $0.preset.id == id }?.preset)
+            guard id != BrowserViewportChoice.custom else { return }
+            controller.setViewport(BrowserViewportChoice.all(for: nil).first { $0.id == id }?.preset)
         }
     }
 
@@ -1548,7 +1463,7 @@ struct BrowserHostPane: View {
             VaultPickerView(vault: vault, origin: controller.tab?.currentURL.flatMap(VaultSite.origin(of:)),
                             kind: controller.vaultPickerKind,
                             first: controller.vaultItemFromEarlierStep(on: controller.tab?.currentURL),
-                            query: $controller.vaultPickerQuery, onPick: controller.fillForPerson,
+                            query: $controller.vaultPickerQuery, onPick: controller.fillFromPicker,
                             onCopyPassword: controller.copyPasswordForPerson)
         }
     }
@@ -1573,7 +1488,7 @@ struct BrowserHostPane: View {
     }
 
     private func externalAppBar(_ question: BrowserExternalAppQuestion) -> some View {
-        let text = BrowserHostPaneController.externalAppText(question)
+        let text = BrowserPanelText.externalApp(question)
         return HStack(alignment: .top, spacing: 10) {
             Image(systemName: "arrow.up.forward.app").foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 4) {
@@ -1652,15 +1567,7 @@ struct BrowserHostPane: View {
 
     private func vaultCodeBar(_ offer: BrowserVaultCodeOffer) -> some View {
         vaultBar(systemName: "number") {
-            if let site = offer.newSite {
-                Text(offer.items.count == 1
-                     ? L10n.format("Fill the two-factor code from “%@” and link it to %@?", offer.items[0].name, site)
-                     : L10n.format("Fill a two-factor code and link it to %@?", site))
-            } else {
-                Text(offer.items.count == 1
-                     ? L10n.format("Fill the two-factor code from “%@”?", offer.items[0].name)
-                     : L10n.format("Fill a two-factor code for %@?", VaultSite.host(of: offer.origin)))
-            }
+            Text(offer.question)
         } actions: {
             Button(L10n.string("Not Now")) { controller.vaultCodeOffer = nil }
                 .controlSize(.small)
@@ -1677,7 +1584,7 @@ struct BrowserHostPane: View {
             } else {
                 Menu(L10n.string("Fill Code")) {
                     ForEach(offer.items) { item in
-                        Button([item.accountTitle, item.accountDetail].filter { !$0.isEmpty }.joined(separator: " · ")) {
+                        Button(item.menuTitle) {
                             controller.fillCodeForPerson(item)
                         }
                     }
@@ -1692,9 +1599,7 @@ struct BrowserHostPane: View {
 
     private func vaultLinkBar(_ offer: BrowserVaultLinkOffer) -> some View {
         vaultBar(systemName: "key") {
-            Text(offer.item.sites.isEmpty
-                 ? L10n.format("Save %@ as the site of “%@”?", offer.site, offer.item.name)
-                 : L10n.format("Also save %@ in “%@”?", offer.site, offer.item.name))
+            Text(offer.question)
         } actions: {
             Button(L10n.string("Not Now")) { controller.vaultLinkOffer = nil }
                 .controlSize(.small)
@@ -1704,19 +1609,8 @@ struct BrowserHostPane: View {
     }
 
     private func vaultSignInBar(_ offer: BrowserVaultSignInOffer) -> some View {
-        let host = VaultSite.host(of: offer.origin)
-        return vaultBar(systemName: "person.crop.circle") {
-            if offer.items.count == 1 {
-                let item = offer.items[0]
-                let name = item.username.isEmpty ? item.name : item.username
-                Text(offer.step == .password
-                     ? L10n.format("Fill the password for “%@” on %@?", name, host)
-                     : L10n.format("Sign in as %@ on %@?", name, host))
-            } else {
-                Text(offer.step == .password
-                     ? L10n.format("Fill a password for %@?", host)
-                     : L10n.format("Sign in on %@ with a saved account?", host))
-            }
+        vaultBar(systemName: "person.crop.circle") {
+            Text(offer.question)
         } actions: {
             Button(L10n.string("Not Now")) { controller.dismissSignInOffer() }
                 .controlSize(.small)
@@ -1726,7 +1620,7 @@ struct BrowserHostPane: View {
             } else {
                 Menu(L10n.string("Fill")) {
                     ForEach(offer.items) { item in
-                        Button([item.accountTitle, item.accountDetail].filter { !$0.isEmpty }.joined(separator: " · ")) {
+                        Button(item.menuTitle) {
                             controller.fillFromSignInOffer(item)
                         }
                     }
@@ -1739,7 +1633,7 @@ struct BrowserHostPane: View {
 
     private func vaultPasswordBar(_ offer: BrowserVaultPasswordOffer) -> some View {
         vaultBar(systemName: "key") {
-            Text(L10n.format("Use a strong password for %@? The password manager saves it.", VaultSite.host(of: offer.origin)))
+            Text(offer.question)
         } actions: {
             Button(L10n.string("Not Now")) { controller.vaultPasswordOffer = nil }
                 .controlSize(.small)
@@ -1850,7 +1744,7 @@ struct BrowserHostPane: View {
                         .foregroundStyle(download.state == .completed ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
                     VStack(alignment: .leading, spacing: 1) {
                         Text(verbatim: download.fileName).font(.callout).lineLimit(1).truncationMode(.middle)
-                        Text(verbatim: downloadStatus(download)).font(.caption).foregroundStyle(.secondary)
+                        Text(verbatim: BrowserPanelText.download(download)).font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 4)
                     switch download.state {
@@ -1871,24 +1765,10 @@ struct BrowserHostPane: View {
         .overlay(alignment: .top) { Rectangle().fill(ParityTheme.separator).frame(height: 1) }
     }
 
-    private func downloadStatus(_ download: BrowserDownload) -> String {
-        switch download.state {
-        case .started, .inProgress:
-            guard download.totalBytes > 0 else {
-                return ByteCountFormatter.string(fromByteCount: download.receivedBytes, countStyle: .file)
-            }
-            return L10n.format("%@ of %@", ByteCountFormatter.string(fromByteCount: download.receivedBytes, countStyle: .file),
-                               ByteCountFormatter.string(fromByteCount: download.totalBytes, countStyle: .file))
-        case .completed: return L10n.string("Saved to Downloads")
-        case .cancelled: return L10n.string("Cancelled")
-        case .interrupted: return L10n.string("Download failed")
-        }
-    }
-
     private var statusText: String? {
-        BrowserHostPaneController.status(isUnresponsive: controller.isUnresponsive, isCrashed: controller.crash != nil,
-                                         hasError: controller.errorMessage != nil,
-                                         isLoading: controller.isLoading, hasTab: controller.hasTab)
+        BrowserPanelText.state(isUnresponsive: controller.isUnresponsive, isCrashed: controller.crash != nil,
+                               hasError: controller.errorMessage != nil, isLoading: controller.isLoading,
+                               hasTab: controller.hasTab)
     }
 }
 
@@ -1934,33 +1814,28 @@ struct BrowserVaultSaveBar: View {
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: "key").foregroundStyle(.secondary)
-            let host = VaultSite.host(of: offer.origin)
-            Text(offer.updates == nil
-                 ? (offer.username.isEmpty ? L10n.format("Save the password for %@?", host)
-                    : L10n.format("Save the password for %@ on %@?", offer.username, host))
-                 : offer.addsAccount ? L10n.format("Add %@ to the saved password for %@?", offer.account, host)
-                 : L10n.format("Update the saved password of %@ for %@?", offer.account, host))
+            Text(offer.question)
                 .font(.callout)
                 .lineLimit(2)
             Spacer(minLength: 8)
             Button(L10n.string("Not for This Site"), action: neverSave)
                 .controlSize(.small)
-            if offer.updates != nil, !offer.addsAccount, offer.choices.count > 1 {
+            if offer.offersChoice {
                 Menu {
                     ForEach(offer.choices) { item in
-                        Button(item.identity.isEmpty ? item.name : "\(item.name) · \(item.identity)") { accept(.item(item)) }
+                        Button(BrowserVaultSaveOffer.title(of: item)) { accept(.item(item)) }
                     }
                     Divider()
                     Button(L10n.string("New Item")) { accept(.newItem) }
                 } label: {
-                    Text(L10n.string("Update"))
+                    Text(offer.actionTitle)
                 } primaryAction: {
                     accept(nil)
                 }
                 .controlSize(.small)
                 .fixedSize()
             } else {
-                Button(offer.updates == nil || offer.addsAccount ? L10n.string("Save") : L10n.string("Update")) { accept(nil) }
+                Button(offer.actionTitle) { accept(nil) }
                     .controlSize(.small)
             }
             ParityIconButton(systemName: "xmark", help: L10n.string("Close"), action: close)
@@ -1982,7 +1857,7 @@ struct BrowserVaultSetupBar: View {
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: "qrcode").foregroundStyle(.secondary)
-            Text(question)
+            Text(offer.question)
                 .font(.callout)
                 .lineLimit(2)
             Spacer(minLength: 8)
@@ -1994,7 +1869,7 @@ struct BrowserVaultSetupBar: View {
             } else if !offer.choices.isEmpty {
                 Menu {
                     ForEach(offer.choices) { item in
-                        Button(item.username.isEmpty ? item.name : "\(item.name) · \(item.username)") { accept(.item(item)) }
+                        Button(BrowserVaultSetupOffer.title(of: item)) { accept(.item(item)) }
                     }
                     Divider()
                     Button(L10n.string("New Item")) { accept(.newItem) }
@@ -2017,31 +1892,6 @@ struct BrowserVaultSetupBar: View {
         .overlay(alignment: .bottom) { Rectangle().fill(ParityTheme.separator).frame(height: 1) }
         .accessibilityElement(children: .contain)
     }
-
-    private var question: String {
-        if offer.isImport {
-            return offer.setups.count == 1
-                ? L10n.format("Save the two-factor code for “%@”?", offer.setups[0].itemName)
-                : L10n.format("Import %lld two-factor codes?", Int64(offer.setups.count))
-        }
-        let host = VaultSite.host(of: offer.origin)
-        let account = offer.setups.first?.account ?? ""
-        guard let target = offer.target else {
-            if !account.isEmpty {
-                return offer.ask == nil ? L10n.format("Save the two-factor code for %@ on %@?", account, host)
-                    : L10n.format("Save the two-factor code the agent set up for %@ on %@?", account, host)
-            }
-            return offer.ask == nil ? L10n.format("Save the two-factor code for %@?", host)
-                : L10n.format("Save the two-factor code the agent set up for %@?", host)
-        }
-        let targetLabel = target.username.isEmpty ? target.name : "\(target.name) \u{00B7} \(target.username)"
-        if target.hasOneTimeCode {
-            return offer.ask == nil ? L10n.format("Replace the two-factor code in “%@” with this one?", targetLabel)
-                : L10n.format("Replace the two-factor code in “%@” with the one the agent set up?", targetLabel)
-        }
-        return offer.ask == nil ? L10n.format("Save the two-factor code for %@ in “%@”?", host, targetLabel)
-            : L10n.format("Save the two-factor code the agent set up for %@ in “%@”?", host, targetLabel)
-    }
 }
 
 struct BrowserWalletSaveBar: View {
@@ -2052,9 +1902,7 @@ struct BrowserWalletSaveBar: View {
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: offer.card == nil ? "house" : "creditcard").foregroundStyle(.secondary)
-            Text(offer.card.map { offer.updates ? L10n.format("Update the saved card %@?", $0.label)
-                                                : L10n.format("Save the card %@?", $0.label) }
-                 ?? L10n.format("Save the address %@?", offer.address?.summary ?? ""))
+            Text(offer.question)
                 .font(.callout)
                 .lineLimit(2)
             Spacer(minLength: 8)
@@ -2091,10 +1939,7 @@ struct BrowserWalletFillBar: View {
             : wallet.addresses.map { address in (address.summary, { fillAddress(address) }) }
         HStack(spacing: 10) {
             Image(systemName: offer.which == .card ? "creditcard" : "house").foregroundStyle(.secondary)
-            Text(entries.count == 1
-                 ? (offer.which == .card ? L10n.format("Fill the card %@?", entries[0].label)
-                                         : L10n.format("Fill the address %@?", entries[0].label))
-                 : (offer.which == .card ? L10n.string("Fill a saved card?") : L10n.string("Fill a saved address?")))
+            Text(offer.question(offer.labels(in: wallet)))
                 .font(.callout)
                 .lineLimit(2)
             Spacer(minLength: 8)

@@ -52,14 +52,9 @@ struct GrokSessionMetadataSnapshot: Equatable, Sendable {
     }
 
     private static func reasoningEffortDisplayName(_ value: String) -> String {
-        switch value.lowercased() {
-        case "minimal": "Minimal Effort"
-        case "low": "Low Effort"
-        case "medium": "Medium Effort"
-        case "high": "High Effort"
-        case "xhigh", "extra-high", "extra_high": "Extra High Effort"
-        default: value
-        }
+        let level = value.lowercased(), known = ["extra-high", "extra_high"].contains(level) ? "xhigh" : level
+        let name = CodexReasoningLabel.name(known)
+        return name == known ? value : name
     }
 }
 
@@ -168,11 +163,7 @@ enum GrokSessionMetadataProjection {
     }
 
     private static func unsigned(_ value: JSONValue?) -> UInt64? {
-        guard let number = value?.doubleValue,
-              number.isFinite,
-              number >= 0,
-              number <= Double(UInt64.max) else { return nil }
-        return UInt64(number)
+        value?.unsignedCount
     }
 
     private static func cost(from usage: JSONValue?) -> Double? {

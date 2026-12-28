@@ -63,6 +63,7 @@ struct TranscriptEntry: Codable, Equatable, Identifiable, Sendable {
     var origin: TranscriptRequestOrigin?
     var isProgressUpdate: Bool?
     var turnStoppedAt: Date?
+    var isUnsent: Bool?
 
     static let unrecordedTime = Date(timeIntervalSince1970: 0)
 
@@ -72,11 +73,16 @@ struct TranscriptEntry: Codable, Equatable, Identifiable, Sendable {
 
     func made(at date: Date) -> TranscriptEntry {
         TranscriptEntry(id: id, createdAt: date, content: content, joinsRunningTurn: joinsRunningTurn, origin: origin,
-                        isProgressUpdate: isProgressUpdate, turnStoppedAt: turnStoppedAt)
+                        isProgressUpdate: isProgressUpdate, turnStoppedAt: turnStoppedAt, isUnsent: isUnsent)
     }
 
     var pendingPermission: PermissionRequest? {
         if case let .permission(request, .pending) = content { return request }
+        return nil
+    }
+
+    var activityID: String? {
+        if case let .activity(activity, _) = content { return activity.id }
         return nil
     }
 
@@ -87,7 +93,8 @@ struct TranscriptEntry: Codable, Equatable, Identifiable, Sendable {
         joinsRunningTurn: Bool? = nil,
         origin: TranscriptRequestOrigin? = nil,
         isProgressUpdate: Bool? = nil,
-        turnStoppedAt: Date? = nil
+        turnStoppedAt: Date? = nil,
+        isUnsent: Bool? = nil
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -96,5 +103,6 @@ struct TranscriptEntry: Codable, Equatable, Identifiable, Sendable {
         self.origin = origin
         self.isProgressUpdate = isProgressUpdate
         self.turnStoppedAt = turnStoppedAt
+        self.isUnsent = isUnsent
     }
 }

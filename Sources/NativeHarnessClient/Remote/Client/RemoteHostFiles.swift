@@ -9,6 +9,18 @@ final class RemoteHostFiles {
         case notServed
         case tooLarge
         case unavailable(RemoteError?)
+
+        @MainActor func message(host: String) -> String {
+            switch self {
+            case .notServed: L10n.format("This file opens only on %@.", host)
+            case .tooLarge: L10n.format("The file is too large to open from %@.", host)
+            case let .unavailable(error): RemoteHostModel.message(for: error, host: host)
+            }
+        }
+    }
+
+    private struct OpenPanel {
+        weak var state: WorkspaceFilesState?
     }
 
     private(set) var outputs: [String: [RemoteOutput]] = [:]
@@ -17,7 +29,10 @@ final class RemoteHostFiles {
     @ObservationIgnored weak var model: RemoteHostModel?
     @ObservationIgnored private let folder: URL
     @ObservationIgnored private let panelsFile: URL?
+    @ObservationIgnored private var openPanels: [String: OpenPanel] = [:]
     @ObservationIgnored private var panelsChanged = false
+    @ObservationIgnored private var isUnread = false
+    @ObservationIgnored private var lateDrafts: [String: [String: WorkspaceFileDraft]] = [:]
     @ObservationIgnored private var pendingSave: Task<Void, Never>?
     @ObservationIgnored static let rateLimitedRetries = 30
 
@@ -28,12 +43,20 @@ final class RemoteHostFiles {
     }
 
     func panel(for taskID: String) -> WorkspaceFilePreferences {
-        loadedPanels()[taskID] ?? .init()
+        lateDrafts[taskID] = nil
+        return loadedPanels()[taskID] ?? .init()
+    }
+
+    func openPanel(for taskID: String) -> WorkspaceFilesState? { openPanels[taskID]?.state }
+
+    func note(openPanel state: WorkspaceFilesState, for taskID: String) {
+        openPanels = openPanels.filter { $0.value.state != nil }
+        openPanels[taskID] = OpenPanel(state: state)
     }
 
     func keep(_ panel: WorkspaceFilePreferences, for taskID: String) {
         let isKept = loadedPanels()[taskID]?.drafts != nil || panel.drafts != nil
-        panels?[taskID] = panel
+        panels?[taskID] = panel.joined(with: lateDrafts[taskID])
         guard isKept, panelsFile != nil else { return }
         panelsChanged = true
         pendingSave?.cancel()
@@ -48,18 +71,38 @@ final class RemoteHostFiles {
         pendingSave?.cancel()
         pendingSave = nil
         guard panelsChanged, let file = panelsFile else { return }
+        if isUnread, !StateFile.isHeld(file) { joinSavedPanels(in: file) }
+        guard !isUnread else { return }
         panelsChanged = false
         let kept = (panels ?? [:]).filter { $0.value.drafts != nil }
         StateFile.save(file, isPrivate: true) { kept.isEmpty ? nil : try JSONEncoder().encode(kept) }
     }
 
+    private func joinSavedPanels(in file: URL) {
+        let saved = savedPanels(in: file)
+        guard !isUnread else { return }
+        lateDrafts = saved.compactMapValues(\.drafts).filter { panels?[$0.key] != nil }
+        panels = saved.merging(panels ?? [:]) { $1.joined(with: $0.drafts) }
+    }
+
     private func loadedPanels() -> [String: WorkspaceFilePreferences] {
         if let panels { return panels }
-        let read = panelsFile.flatMap { file in
-            try? StateFile.read(file) { try JSONDecoder().decode([String: WorkspaceFilePreferences].self, from: $0) }
+        let read = panelsFile.map(savedPanels) ?? [:]
+        panels = read
+        return read
+    }
+
+    private func savedPanels(in file: URL) -> [String: WorkspaceFilePreferences] {
+        do {
+            let read = try StateFile.readUnlessHeld(file) {
+                try JSONDecoder().decode([String: WorkspaceFilePreferences].self, from: $0)
+            }
+            isUnread = false
+            return read ?? [:]
+        } catch {
+            isUnread = true
+            return [:]
         }
-        panels = read ?? [:]
-        return panels ?? [:]
     }
 
     func loadOutputs(_ taskID: String) {
@@ -130,10 +173,13 @@ final class RemoteHostFiles {
         return .failure(.unavailable(nil))
     }
 
-    private func makeCopy(named name: String) -> (url: URL, handle: FileHandle)? {
+    func makeCopy(named name: String) -> (url: URL, handle: FileHandle)? {
         let manager = FileManager.default
-        let last = URL(filePath: name).lastPathComponent
-        let safe = last.isEmpty || last == "." || last == ".." || last == "/" ? "file" : last
+#if os(Windows)
+        let safe = MailAttachmentDownload.safeName(name)
+#else
+        let safe = RemoteFileDownload.safeName(URL(filePath: name).lastPathComponent)
+#endif
         let directory = folder.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         do {
             try manager.createDirectory(at: directory, withIntermediateDirectories: true,
@@ -141,9 +187,21 @@ final class RemoteHostFiles {
             try? manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path(percentEncoded: false))
             let url = directory.appending(path: safe)
             try StateFile.write(Data(), to: url, isPrivate: true)
+#if os(Windows)
+            DownloadMark.set(on: url)
+#endif
             return (url, try FileHandle(forWritingTo: url))
         } catch {
             return nil
         }
+    }
+}
+
+private extension WorkspaceFilePreferences {
+    func joined(with earlier: [String: WorkspaceFileDraft]?) -> Self {
+        guard let earlier else { return self }
+        var all = self
+        all.drafts = earlier.merging(drafts ?? [:]) { $1 }
+        return all
     }
 }

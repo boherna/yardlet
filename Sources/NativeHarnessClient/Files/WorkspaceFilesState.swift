@@ -21,6 +21,35 @@ struct WorkspaceFileDraft: Codable, Equatable {
     var encoding: WorkspaceFileEncoding
 }
 
+extension WorkspaceFileDraft {
+    private enum CodingKeys: String, CodingKey {
+        case text, originalText, digest, encoding
+    }
+
+    private static let mark: Unicode.Scalar = "\u{FEFF}"
+
+    init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        text = try values.decode(String.self, forKey: .text)
+        originalText = try values.decode(String.self, forKey: .originalText)
+        digest = try values.decode(String.self, forKey: .digest)
+        encoding = try values.decode(WorkspaceFileEncoding.self, forKey: .encoding)
+        guard encoding == .utf8, originalText.unicodeScalars.first == Self.mark else { return }
+        encoding = .utf8WithMark
+        originalText.unicodeScalars.removeFirst()
+        if text.unicodeScalars.first == Self.mark { text.unicodeScalars.removeFirst() }
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        let mark = encoding == .utf8WithMark ? String(Self.mark) : ""
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(mark + text, forKey: .text)
+        try values.encode(mark + originalText, forKey: .originalText)
+        try values.encode(digest, forKey: .digest)
+        try values.encode(encoding == .utf8WithMark ? .utf8 : encoding, forKey: .encoding)
+    }
+}
+
 @MainActor @Observable
 final class WorkspaceFilesState {
     var preferences: WorkspaceFilePreferences { didSet { if preferences != oldValue { onChange?() } } }
@@ -30,7 +59,9 @@ final class WorkspaceFilesState {
     private(set) var media: WorkspaceFileMedia?
     private(set) var isIndexing = false
     private(set) var isLoading = false
-    private(set) var isSaving = false
+    private var savingPaths: Set<String> = []
+    var isSaving: Bool { document.map { savingPaths.contains($0.path) } ?? false }
+    var hasSaves: Bool { !savingPaths.isEmpty }
     private(set) var saveError: String?
     private(set) var indexError: String?
     private(set) var fileError: String?
@@ -44,13 +75,14 @@ final class WorkspaceFilesState {
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var highlightTask: Task<Void, Never>?
     @ObservationIgnored private var loadID = UUID()
-    @ObservationIgnored private var indexID = UUID()
+    @ObservationIgnored private var saveFailures: [String: String] = [:]
+    @ObservationIgnored private var indexing: [(id: UUID, workspace: URL)] = []
 
     @ObservationIgnored let provider: any WorkspaceFiles
     var isLocal: Bool { provider.isLocal }
 
     init(preferences: WorkspaceFilePreferences = .init(), provider: any WorkspaceFiles = LocalWorkspaceFiles(),
-         viewDefaults: UserDefaults = .standard) {
+         viewDefaults: UserDefaults = .yardlet) {
         self.preferences = preferences
         self.provider = provider
         self.viewDefaults = viewDefaults
@@ -95,8 +127,10 @@ final class WorkspaceFilesState {
     func save(in workspace: URL) async {
         guard !isSaving, let document, let draft = preferences.drafts?[document.path] else { return }
         let path = document.path
-        isSaving = true; saveError = nil
-        defer { isSaving = false }
+        savingPaths.insert(path)
+        saveError = nil
+        saveFailures[path] = nil
+        defer { savingPaths.remove(path) }
         do {
             let result = try await provider.save(path: path, text: draft.text, expectedDigest: draft.digest,
                                                  encoding: draft.encoding, in: workspace)
@@ -106,11 +140,17 @@ final class WorkspaceFilesState {
             preferences.drafts = drafts.isEmpty ? nil : drafts
             if let current = self.document, current.path == path {
                 let text = drafts[path]?.text ?? result.text
-                self.document = WorkspaceFileDocument(id: document.id, path: path, text: text, sourceDigest: result.sourceDigest,
+                self.document = WorkspaceFileDocument(id: current.id, path: path, text: text, sourceDigest: result.sourceDigest,
                                                       encoding: result.encoding, highlight: .later(keeping: current.highlightID))
                 highlightLater()
             }
-        } catch { saveError = error.localizedDescription }
+        } catch {
+            if self.document?.path == path {
+                saveError = error.localizedDescription
+            } else {
+                saveFailures[path] = error.localizedDescription
+            }
+        }
     }
 
     func discard(in workspace: URL) {
@@ -129,19 +169,23 @@ final class WorkspaceFilesState {
     func loadIndex(in workspace: URL, force: Bool = false) async {
         guard force || indexedWorkspace != workspace else { return }
         let id = UUID()
-        indexID = id
+        indexing.removeAll { $0.workspace != workspace }
+        indexing.append((id, workspace))
         isIndexing = true
         indexError = nil
         do {
             let result = try await provider.index(in: workspace)
             try Task.checkCancellation()
-            guard indexID == id else { return }
+            guard let place = indexing.firstIndex(where: { $0.id == id }) else { return }
+            indexing.removeFirst(place + 1)
+            indexError = nil
             index = result
             resolvedWorkspace = result.workspaceURL ?? (isLocal ? workspace : nil)
             indexedWorkspace = result.workspaceURL ?? workspace
         } catch is CancellationError { }
-        catch { if indexID == id { indexError = error.localizedDescription } }
-        if indexID == id { isIndexing = false }
+        catch { if indexing.last?.id == id { indexError = error.localizedDescription } }
+        indexing.removeAll { $0.id == id }
+        isIndexing = !indexing.isEmpty
     }
 
     func open(_ url: URL, in workspace: URL) {
@@ -159,7 +203,7 @@ final class WorkspaceFilesState {
             requestedLocation = nil
             document = nil
             media = nil
-            fileError = error.localizedDescription
+            fileError = WorkspaceFileError.words(for: error)
             isLoading = false
         }
     }
@@ -195,17 +239,21 @@ final class WorkspaceFilesState {
                     }.value
                 }
                 guard let self, !Task.isCancelled, self.loadID == id else { return }
+                guard self.preferences.drafts?[location.relativePath] == draft else {
+                    return self.open(location, in: workspace, refresh: true)
+                }
                 switch content {
                 case let .media(media): self.media = media
                 case let .document(file):
                     self.document = shown ?? file
+                    let failure = self.saveFailures.removeValue(forKey: file.path)
                     self.saveError = draft.map { file.sourceDigest != $0.digest } == true
-                        ? WorkspaceFileError.changedOnDisk.localizedDescription : nil
+                        ? WorkspaceFileError.changedOnDisk.localizedDescription : failure
                 }
                 self.isLoading = false
             } catch {
                 guard let self, !Task.isCancelled, self.loadID == id else { return }
-                self.fileError = error.localizedDescription
+                self.fileError = WorkspaceFileError.words(for: error)
                 self.isLoading = false
             }
         }

@@ -3,101 +3,325 @@ import UWP
 import WinSDK
 import WinUI
 
+struct RecordedPress {
+    private var key: Int32?
+
+    mutating func took(_ key: Int32) { self.key = key }
+
+    mutating func ignores(_ key: Int32, isHeld: Bool) -> Bool {
+        if isHeld, key == self.key { return true }
+        self.key = nil
+        return false
+    }
+}
+
 @MainActor
 final class TaskKeys {
     var shown: () -> (selection: WindowItem, session: SessionRecord?) = { (.home, nil) }
+    var shownRemote: () -> RemoteTaskRef? = { nil }
     var activate: (WindowItem) -> Void = { _ in }
     var newTask: () -> Void = {}
-    var openModelMenu: (() -> Void)?
-    var openSettings: (() -> Void)?
+    var openModelMenu: (@MainActor () -> Void)?
+    var openSettings: (@MainActor () -> Void)?
+    var toggleRail: (@MainActor () -> Void)?
+    var newWindow: (@MainActor () -> Void)?
+    var newTab: (@MainActor () -> Void)?
+    var closeTab: (@MainActor () -> Void)?
+    var reopenClosedTab: (@MainActor () -> Void)?
+    var selectTab: (@MainActor (_ offset: Int) -> Void)?
+    struct Panes {
+        var split: @MainActor (SplitDirection) -> Void
+        var close: @MainActor () -> Void
+        var toggleMaximized: @MainActor () -> Void
+        var moveFocus: @MainActor (PaneFocusDirection) -> Void
+    }
+
+    var panes: Panes?
+    var panel: @MainActor () -> TaskSidePanel? = { nil }
+    var focusMessage: (@MainActor () -> Void)?
+    var titleButtons: [FrameworkElement] = []
+    var goBack: (@MainActor () -> Void)?
+    var goForward: (@MainActor () -> Void)?
+    var openPalette: (_ focused: Control?) -> Void = { _ in }
+    var isCovered: () -> Bool = { false }
+    var findOnPage: () -> Bool = { false }
+    var findNext: (_ backward: Bool) -> Bool = { _ in false }
 
     private let source: TaskSource
+    private let splits: SplitStore?
     private let sidebar: TaskSidebar
     private let splitter: SidebarSplitter
     private let actions: TaskActions
 
-    init(source: TaskSource, sidebar: TaskSidebar, splitter: SidebarSplitter, actions: TaskActions) {
+    init(source: TaskSource, splits: SplitStore? = nil, sidebar: TaskSidebar, splitter: SidebarSplitter, actions: TaskActions) {
         self.source = source
+        self.splits = splits
         self.sidebar = sidebar
         self.splitter = splitter
         self.actions = actions
+        splitter.onLeave = { [weak self] in self?.focusMessage?() }
     }
+
+    struct Recorder {
+        let window: UInt64?
+        let record: @MainActor (WindowsKeyChord) -> Void
+    }
+
+    static var recorders: [ObjectIdentifier: Recorder] = [:]
+    private static var recorded = RecordedPress()
 
     func install(on element: UIElement) {
         element.previewKeyDown.addHandler { [weak self] _, args in
-            guard let self, let args,
-                  let action = self.action(for: args.key, typing: args.originalSource is TextBox
-                                               || args.originalSource is PasswordBox) else { return }
+            guard let self, let args else { return }
+            if Self.recorded.ignores(args.key.rawValue, isHeld: args.keyStatus.wasKeyDown) {
+                args.handled = true
+                return
+            }
+            let press = Self.terminalPress(args.key.rawValue)
+            if let recorder = Self.recorder(for: args.originalSource as? UIElement) {
+                guard let press, !BrowserPanelCommand.isModifier(press), Self.isRecorded(press) else { return }
+                args.handled = true
+                Self.recorded.took(press.key)
+                recorder.record(WindowsKeyChord(press))
+                return
+            }
+            guard let press, !self.isCovered() else { return }
+            let focused = args.originalSource as? Control
+            if WebPageKeys.takeInPanel(press, isHeld: args.keyStatus.wasKeyDown) {
+                args.handled = true
+                return
+            }
+            if TerminalGridView.isInput(focused),
+               TerminalKeys.keepsFromWindow(press, table: WindowsShortcutPreferences.shared.table) { return }
+            if focused is TextBox, ComposerMarkdownKeys.keeps(WindowsKeyChord(press)) { return }
+            guard let action = self.action(for: press, typing: focused is TextBox || focused is PasswordBox,
+                                           focused: focused) else { return }
             args.handled = true
-            action()
+            if !args.keyStatus.wasKeyDown || !Self.actsOnce(press) { action() }
+        }
+        followStrayKeyboard(in: element)
+    }
+
+    private static func recorder(for element: UIElement?) -> Recorder? {
+        guard !recorders.isEmpty else { return nil }
+        let window = window(of: element)
+        return recorders.values.first { $0.window == window }
+    }
+
+    static func window(of element: UIElement?) -> UInt64? {
+        element?.xamlRoot?.contentIslandEnvironment?.appWindowId.value
+    }
+
+    static func actsOnce(_ press: TerminalKeys.Press) -> Bool {
+        WindowsShortcutPreferences.shared.table.actsOnce(WindowsKeyChord(press))
+    }
+
+    static func isRecorded(_ press: TerminalKeys.Press) -> Bool {
+        let chord = WindowsKeyChord(press)
+        if chord.key == WindowsKeyChord.tab { return chord.control || chord.alt }
+        return !chord.isPlain || (chord.key != WindowsKeyChord.enter && chord.key != WindowsKeyChord.space)
+    }
+
+    func take(_ press: TerminalKeys.Press) -> Bool {
+        guard !isCovered(), let action = action(for: press, typing: true, focused: nil) else { return false }
+        action()
+        return true
+    }
+
+    private func action(for press: TerminalKeys.Press, typing: Bool, focused: Control?) -> (@MainActor () -> Void)? {
+        let chord = WindowsKeyChord(press)
+        if chord.isPlain, press.key == UWP.VirtualKey.goBack.rawValue { return goBack }
+        if chord.isPlain, press.key == UWP.VirtualKey.goForward.rawValue { return goForward }
+        for command in WindowsShortcutPreferences.shared.table.commands(for: chord, in: .window) {
+            if typing, press.key == UWP.VirtualKey.f2.rawValue, command == .rename { continue }
+            if let action = action(for: command, focused: focused) { return action }
+        }
+        return chord == .letter("S") ? panel()?.saveFile : nil
+    }
+
+    private func action(for command: WindowsShortcut, focused: Control?) -> (@MainActor () -> Void)? {
+        switch command {
+        case .settings: openSettings
+        case .palette: { [weak self] in self?.openPalette(focused) }
+        case .help: { _ = WindowsBrowser.open(YardletProduct.helpURL) }
+        case .newTask: { [weak self] in self?.newTask() }
+        case .newWindow: newWindow
+        case .toggleSidebar: { [weak self] in self?.splitter.toggle() }
+        case .searchTasks: { [weak self] in self?.searchTasks() }
+        case .conversationFind: { [weak self] in
+            if let self, self.panel()?.openFind() != true, !self.findOnPage() { self.searchTasks() }
+        }
+        case .nextResult: { [weak self] in self?.goToResult(backward: false) }
+        case .previousResult: { [weak self] in self?.goToResult(backward: true) }
+        case .previousTask: { [weak self] in self?.go(\.previousRow) }
+        case .nextTask: { [weak self] in self?.go(\.nextRow) }
+        case .toggleActivityView: { [weak self] in
+            if let self { self.sidebar.toggleActivity(in: self.splitter) }
+        }
+        case let .pinnedRow(number): { [weak self] in self?.showPinned(number - 1) }
+        case .nextTaskNeedingAttention, .togglePinned, .markUnread, .rename, .archive: taskAction(for: command, focused: focused)
+        case .openModelMenu: openModelMenu
+        case .back: goBack
+        case .forward: goForward
+        case .newTab: newTab
+        case .closeTab: panel()?.closeFile ?? closeTab
+        case .reopenClosedTab: reopenClosedTab
+        case .nextTab: tabAction(1)
+        case .previousTab: tabAction(-1)
+        case .zoomIn: { InterfaceScale.shared.zoomIn() }
+        case .zoomOut: { InterfaceScale.shared.zoomOut() }
+        case .actualSize: { InterfaceScale.shared.actualSize() }
+        case .toggleSessionRail: toggleRail
+        case .toggleSidePanel: panelAction { $0.toggle() }
+        case .surfaceChat: panelAction { $0.closeAll() }
+        case .surfaceReview: panelAction { $0.toggle(.review) }
+        case .surfaceBrowser: panelAction { $0.toggle(.browser) }
+        case .toggleTerminal, .surfaceTerminal: terminalAction()
+        default: panes.flatMap { paneAction(for: command, panes: $0) }
         }
     }
 
-    private func action(for key: UWP.VirtualKey, typing: Bool) -> (@MainActor () -> Void)? {
-        let control = Self.isDown(VK_CONTROL), shift = Self.isDown(VK_SHIFT), alt = Self.isDown(VK_MENU)
-        if alt, Self.isDown(VK_RMENU) { return nil }
-        switch (key.rawValue, control, shift, alt) {
-        case (UWP.VirtualKey.n.rawValue, true, false, false):
-            return { [weak self] in self?.newTask() }
-        case (219, true, true, false):
-            return { [weak self] in self?.go(\.previousRow) }
-        case (221, true, true, false):
-            return { [weak self] in self?.go(\.nextRow) }
-        case (UWP.VirtualKey.a.rawValue, true, false, true):
-            return { [weak self] in
-                guard let self, let id = self.targets().sessionNeedingAttention else { return }
-                self.activate(.session(id))
-            }
-        case (UWP.VirtualKey.p.rawValue, true, false, true):
-            return { [weak self] in
-                guard let self, case let .session(id, _)? = self.targets().pin else { return }
-                self.actions.togglePinned(id)
-            }
-        case (UWP.VirtualKey.u.rawValue, true, true, false) where source.managesTasks:
-            return { [weak self] in
-                guard let self, let id = self.targets().markUnread else { return }
-                self.actions.markUnread(id)
-            }
-        case (UWP.VirtualKey.a.rawValue, true, true, false):
-            return { [weak self] in
-                guard let self, let id = self.targets().archive else { return }
-                self.actions.archive(id)
-            }
-        case (UWP.VirtualKey.m.rawValue, true, true, false):
-            guard openModelMenu != nil else { return nil }
-            return { [weak self] in self?.openModelMenu?() }
-        case (UWP.VirtualKey.b.rawValue, true, false, false), (220, true, false, false):
-            return { [weak self] in self?.splitter.toggle() }
-        case (UWP.VirtualKey.f.rawValue, true, false, false):
-            return { [weak self] in
-                self?.splitter.show()
-                self?.sidebar.focusSearch()
-            }
-        case (188, true, false, false):
-            guard openSettings != nil else { return nil }
-            return { [weak self] in self?.openSettings?() }
-        case (UWP.VirtualKey.f2.rawValue, false, false, false) where !typing && source.managesTasks:
-            return { [weak self] in
-                guard let self, let id = self.targets().archive else { return }
-                self.actions.rename(id)
-            }
-        default:
-            return nil
+    private func searchTasks() {
+        splitter.show()
+        sidebar.focusSearch()
+    }
+
+    private func goToResult(backward: Bool) {
+        if panel()?.findNext(backward: backward) != true { _ = findNext(backward) }
+    }
+
+    private func tabAction(_ offset: Int) -> (@MainActor () -> Void)? {
+        guard let selectTab else { return nil }
+        return { selectTab(offset) }
+    }
+
+    private func terminalAction() -> (@MainActor () -> Void)? {
+        guard let terminal = panel()?.terminal else { return nil }
+        return { terminal.toggle() }
+    }
+
+    private func perform(_ command: WindowsShortcut, on item: WindowItem) {
+        switch item {
+        case let .session(id): actions.perform(command, on: id)
+        case let .split(id): actions.perform(command, onSplit: id)
+        case let .remoteTask(ref): sidebar.hostActions(ref.hostID)?.perform(command, on: ref.taskID)
+        case .home, .personalAgent: break
         }
+    }
+
+    private func taskAction(for command: WindowsShortcut, focused: Control?) -> (@MainActor () -> Void)? {
+        if command == .markUnread || command == .rename, !source.managesTasks { return nil }
+        return { [weak self] in
+            guard let self else { return }
+            if command != .nextTaskNeedingAttention, let place = self.sidebar.keyboardPlace(of: focused) {
+                if case let .row(item) = place { self.perform(command, on: item) }
+                return
+            }
+            let targets = self.targets()
+            if command != .nextTaskNeedingAttention, targets.pin == nil || command != .togglePinned, let remote = self.shownRemote() {
+                return self.perform(command, on: .remoteTask(remote))
+            }
+            switch command {
+            case .nextTaskNeedingAttention:
+                if let id = targets.sessionNeedingAttention { self.activate(.session(id)) }
+            case .togglePinned:
+                switch targets.pin {
+                case let .session(id, _)?: self.actions.togglePinned(id)
+                case let .split(id, _)?: self.actions.togglePinnedSplit(id)
+                case nil: break
+                }
+            case .markUnread:
+                if let id = targets.markUnread { self.actions.markUnread(id) }
+            case .rename:
+                if let id = targets.archive { self.actions.rename(id) }
+            default:
+                if let id = targets.archive { self.actions.archive(id) }
+            }
+        }
+    }
+
+    private func paneAction(for command: WindowsShortcut, panes: Panes) -> (@MainActor () -> Void)? {
+        switch command {
+        case .splitRight: { panes.split(.right) }
+        case .splitDown: { panes.split(.down) }
+        case .closePane: { panes.close() }
+        case .maximizePane: { panes.toggleMaximized() }
+        case .focusLeft: { panes.moveFocus(.left) }
+        case .focusRight: { panes.moveFocus(.right) }
+        case .focusUp: { panes.moveFocus(.up) }
+        case .focusDown: { panes.moveFocus(.down) }
+        default: nil
+        }
+    }
+
+    private func followStrayKeyboard(in root: UIElement) {
+        root.gettingFocus.addHandler { [weak self] sender, args in
+            guard let self, let args, let root = sender as? UIElement, args.direction == .none,
+                  let next = args.newFocusedElement as? Control,
+                  self.getsStrays(next, isPointer: args.focusState == .pointer) else { return }
+            let before = args.oldFocusedElement
+            Task { @MainActor in
+                guard next.focusState != .unfocused, !Self.isShown(before, in: root) else { return }
+                self.focusMessage?()
+            }
+        }
+    }
+
+    private func getsStrays(_ control: Control, isPointer: Bool) -> Bool {
+        if let slider = control as? Slider { return DividerSlider.isDivider(slider) }
+        return !isPointer && titleButtons.contains { $0 == control }
+    }
+
+    private static func isShown(_ element: DependencyObject?, in root: UIElement) -> Bool {
+        guard (element as? Control)?.isEnabled != false else { return false }
+        var above = element
+        while let part = above {
+            if (part as? UIElement)?.visibility == .collapsed { return false }
+            if part == root { return true }
+            above = try? VisualTreeHelper.getParent(part)
+        }
+        return false
+    }
+
+    private func panelAction(_ change: @escaping @MainActor (TaskSidePanel) -> Void) -> (@MainActor () -> Void)? {
+        guard let panel = panel() else { return nil }
+        return { [weak self] in
+            change(panel)
+            if panel.state.mode == nil { self?.focusMessage?() }
+        }
+    }
+
+    private func showPinned(_ index: Int) {
+        if let item = sidebar.pinnedItem(at: index) { activate(item) }
     }
 
     private func targets() -> TaskCommandTargets {
         let (selection, session) = shown()
-        let lists = source.lists()
+        let lists = source.lists(splits: splits)
         return TaskCommandTargets.make(
             layout: sidebar.layout, selection: selection, shownSession: session,
-            sidebarSessions: lists.groups.flatMap(\.sessions) + lists.chats, splits: [], details: lists.details,
+            sidebarSessions: lists.groups.flatMap(\.sessions) + lists.chats, splits: lists.splits, details: lists.details,
             shellBusy: lists.shellBusy)
     }
 
     private func go(_ row: KeyPath<TaskCommandTargets, WindowItem?>) {
         guard let item = targets()[keyPath: row] else { return }
         activate(item)
+    }
+
+    static var isControlDown: Bool { isDown(VK_CONTROL) }
+    static var isShiftDown: Bool { isDown(VK_SHIFT) }
+    static var isAltDown: Bool { isDown(VK_MENU) }
+
+    static func chord(_ key: UWP.VirtualKey) -> WindowsKeyChord? { terminalPress(key.rawValue).map(WindowsKeyChord.init) }
+
+    static func command(_ key: UWP.VirtualKey, in scope: WindowsShortcut.Scope) -> WindowsShortcut? {
+        chord(key).flatMap { WindowsShortcutPreferences.shared.table.commands(for: $0, in: scope).first }
+    }
+
+    static func terminalPress(_ key: Int32) -> TerminalKeys.Press? {
+        guard !isDown(VK_RMENU) || !isDown(VK_LCONTROL) else { return nil }
+        return TerminalKeys.Press(key: key, control: isControlDown, shift: isShiftDown, alt: isAltDown)
     }
 
     private static func isDown(_ key: Int32) -> Bool {

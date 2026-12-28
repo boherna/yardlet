@@ -1,23 +1,9 @@
 import Foundation
 
-struct FileTasks: Equatable, Sendable {
-    struct Item: Identifiable, Equatable, Sendable {
-        let id: UUID
-        let title: String
-        let harness: HarnessKind
-        let at: Date
-        let callID: String
-    }
-
-    var edited: [Item] = []
-    var readOnly: [Item] = []
-
-    var isEmpty: Bool { edited.isEmpty && readOnly.isEmpty }
-}
-
 struct ConversationPlaceRequest: Equatable, Sendable {
     let id = UUID()
     let callID: String
+    var window: UUID?
 }
 
 extension AppModel {
@@ -37,8 +23,7 @@ extension AppModel {
         var knownWorktrees: [String: String] = [:]
         for session in sessions {
             guard let origin = session.originWorkspaceURL else { continue }
-            knownWorktrees[FileRepositoryResolver.standardized(session.workspaceURL.path(percentEncoded: false))]
-                = FileRepositoryResolver.standardized(origin.path(percentEncoded: false))
+            knownWorktrees[session.workspaceURL.path(percentEncoded: false)] = origin.path(percentEncoded: false)
         }
         let matches = await fileTaskIndex.matches(for: fileURL.path(percentEncoded: false), among: candidates,
                                                   knownWorktrees: knownWorktrees)
@@ -92,11 +77,11 @@ extension AppModel {
     }
 
     private static func absolute(_ path: String, in folder: String) -> String {
-        PathRules.current.isAbsolute(path) ? path : URL(filePath: folder, directoryHint: .isDirectory).appending(path: path)
-            .path(percentEncoded: false)
+        PathRules.current.isAbsolute(path) ? path
+            : PathRules.current.url(for: path, in: URL(filePath: folder, directoryHint: .isDirectory)).path(percentEncoded: false)
     }
 
-    func revealCall(_ callID: String, in id: UUID) async {
+    func revealCall(_ callID: String, in id: UUID, window: UUID? = nil) async {
         guard let session = store.sessions.first(where: { $0.id == id }) else { return }
         switch session.harness {
         case .claudeCode:
@@ -121,7 +106,7 @@ extension AppModel {
             break
         }
         guard store.sessions.contains(where: { $0.id == id }) else { return }
-        conversationPlaceRequests[id] = ConversationPlaceRequest(callID: callID)
+        conversationPlaceRequests[id] = ConversationPlaceRequest(callID: callID, window: window)
     }
 
     func finishConversationPlace(_ request: ConversationPlaceRequest, in id: UUID) {

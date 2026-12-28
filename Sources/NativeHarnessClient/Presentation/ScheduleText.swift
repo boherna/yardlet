@@ -41,9 +41,8 @@ enum ScheduleText {
     static func moment(_ date: Date, relativeTo now: Date = Date(), calendar: Calendar = .autoupdatingCurrent) -> String {
         let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: now),
                                            to: calendar.startOfDay(for: date)).day ?? 0
-        let style: ScheduleDateFormatters.Style = if (-1...1).contains(days) {
-            .relativeDay
-        } else if (2...6).contains(days) {
+        if (-1...1).contains(days) { return relativeDay(date, days: days, calendar: calendar) }
+        let style: ScheduleDateFormatters.Style = if (2...6).contains(days) {
             .template("EEE jmm")
         } else if calendar.isDate(date, equalTo: now, toGranularity: .year) {
             .template("MMMd EEE jmm")
@@ -53,10 +52,25 @@ enum ScheduleText {
         return ScheduleDateFormatters.shared.formatter(style, calendar: calendar).string(from: date)
     }
 
+    private static func relativeDay(_ date: Date, days: Int, calendar: Calendar) -> String {
+#if os(Windows)
+        let time = ScheduleDateFormatters.shared.formatter(.time, calendar: calendar).string(from: date)
+        return switch days {
+        case ..<0: L10n.format("Yesterday %@", time)
+        case 0: L10n.format("Today %@", time)
+        default: L10n.format("Tomorrow %@", time)
+        }
+#else
+        return ScheduleDateFormatters.shared.formatter(.relativeDay, calendar: calendar).string(from: date)
+#endif
+    }
+
     static func runTitle(_ name: String, at date: Date, calendar: Calendar = .autoupdatingCurrent) -> String {
         let formatter = ScheduleDateFormatters.shared.formatter(.template("MMMd jmm"), calendar: calendar)
         return "\(name) · \(formatter.string(from: date))"
     }
+
+    static var cutOff: String { L10n.string("Cut off: Yardlet closed while it was starting") }
 
     static func status(_ schedule: ScheduledTask, nextRun: Date?, isStarting: Bool, now: Date = Date(),
                        calendar: Calendar = .autoupdatingCurrent) -> String {
@@ -66,17 +80,26 @@ enum ScheduleText {
             return L10n.format("Turned off after %lld failed starts", Int64(ScheduleRunPolicy.failureLimit))
         case .finished?:
             return L10n.string("Ran once")
+        case .expired? where schedule.wasCutOff:
+            return cutOff
         case .expired?:
             return L10n.string("Its time passed while it could not run")
         case nil:
             break
         }
         guard schedule.isEnabled else { return L10n.string("Paused") }
-        if schedule.state.runs.contains(where: { $0.outcome == .deferred }) {
-            return L10n.string("Waiting until the task is available")
-        }
+        if let waiting = waiting(schedule) { return waiting }
         guard let nextRun else { return L10n.string("No next run") }
         return L10n.format("Next run %@", moment(nextRun, relativeTo: now, calendar: calendar))
+    }
+
+    static func waiting(_ schedule: ScheduledTask) -> String? {
+        switch schedule.state.wait?.reason {
+        case .network?: L10n.string("Waiting for the network")
+        case .drive?: L10n.string("Waiting for the folder’s drive")
+        case nil:
+            schedule.state.runs.contains { $0.outcome == .deferred } ? L10n.string("Waiting until the task is available") : nil
+        }
     }
 
     static func cadence(_ trigger: ScheduleTrigger, calendar: Calendar = .autoupdatingCurrent) -> String {
@@ -108,9 +131,7 @@ enum ScheduleText {
             break
         }
         guard schedule.isEnabled else { return "\(L10n.string("Paused")) · \(cadence)" }
-        if schedule.state.runs.contains(where: { $0.outcome == .deferred }) {
-            return L10n.string("Waiting until the task is available")
-        }
+        if let waiting = waiting(schedule) { return waiting }
         guard let nextRun else { return "\(L10n.string("No next run")) · \(cadence)" }
         return "\(moment(nextRun, relativeTo: now, calendar: calendar)) · \(cadence)"
     }
@@ -118,7 +139,7 @@ enum ScheduleText {
     static func listRow(_ schedule: ScheduledTask, nextRun: Date?, isStarting: Bool, now: Date = Date(),
                         calendar: Calendar = .autoupdatingCurrent) -> (time: String?, line: String) {
         guard !isStarting, schedule.isEnabled, schedule.state.stopReason == nil, let nextRun,
-              !schedule.state.runs.contains(where: { $0.outcome == .deferred }) else {
+              waiting(schedule) == nil else {
             return (nil, row(schedule, nextRun: nextRun, isStarting: isStarting, now: now, calendar: calendar))
         }
         return (time(nextRun, in: ScheduleListSections.Day(nextRun, now: now, calendar: calendar), calendar: calendar),
@@ -137,7 +158,7 @@ enum ScheduleText {
     static func shortMoment(_ date: Date, relativeTo now: Date = Date(), calendar: Calendar = .autoupdatingCurrent) -> String {
         let day = ScheduleListSections.Day(date, now: now, calendar: calendar)
         guard day == .tomorrow else { return time(date, in: day, calendar: calendar) }
-        return ScheduleDateFormatters.shared.formatter(.relativeDay, calendar: calendar).string(from: date)
+        return relativeDay(date, days: 1, calendar: calendar)
     }
 
     static func title(of day: ScheduleListSections.Day) -> String {
@@ -152,7 +173,7 @@ enum ScheduleText {
     static func railDetail(_ schedule: ScheduledTask, nextRun: Date?, now: Date = Date(),
                            calendar: Calendar = .autoupdatingCurrent) -> String {
         guard schedule.isEnabled, schedule.state.stopReason == nil,
-              !schedule.state.runs.contains(where: { $0.outcome == .deferred }) else {
+              waiting(schedule) == nil else {
             return row(schedule, nextRun: nil, isStarting: false, now: now, calendar: calendar)
         }
         let repeats = schedule.trigger.isRecurring ? summary(schedule.trigger, calendar: calendar, now: now)
@@ -176,6 +197,7 @@ enum ScheduleText {
         case .deferred: return L10n.string("Waiting until the task is available")
         case .expired: return L10n.string("Missed: the task was unavailable for 24 hours")
         case .skipped: return "\(when) · \(skipReason(run.skipReason ?? .previousRunActive))"
+        case .failed where run.isCutOff == true: return "\(when) · \(cutOff)"
         case .failed: return "\(when) · \(couldNotStart(run.failure ?? ""))"
         }
     }

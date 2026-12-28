@@ -74,6 +74,19 @@ struct ComposerConnectorList: Equatable, Sendable {
     let rows: [Row]
     var toolListFollowsNextTurn = false
 
+    static let followPauses: [Duration] = [.seconds(1), .seconds(2)]
+
+    @MainActor
+    func follow(refresh: () async -> Void, pause: (Duration) async throws -> Void) async {
+        await refresh()
+        guard rows.contains(where: { $0.state == .pending }) else { return }
+        for duration in Self.followPauses {
+            do { try await pause(duration) } catch { return }
+            guard !Task.isCancelled else { return }
+            await refresh()
+        }
+    }
+
     var needsReconnectionCount: Int { rows.filter(\.needsAttention).count }
 
     var hint: String? {
@@ -82,6 +95,19 @@ struct ComposerConnectorList: Equatable, Sendable {
         case 1: L10n.string("1 needs reconnection")
         case let count: L10n.format("%lld need reconnection", Int64(count))
         }
+    }
+
+    func footnotes(switches: Bool) -> [String] {
+        var notes: [String] = []
+        if switches, rows.contains(where: { $0.state == .offInTask }) {
+            notes.append(toolListFollowsNextTurn
+                ? L10n.string("A connector turned off here stops at once; the task's tool list follows from its next turn.")
+                : L10n.string("A connector turned off here stops at once; the task's tool list follows when it next starts or resumes."))
+        }
+        if rows.isEmpty {
+            notes.append(L10n.string("No connectors yet."))
+        }
+        return notes
     }
 
     static func make(

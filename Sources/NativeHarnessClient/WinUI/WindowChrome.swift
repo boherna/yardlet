@@ -6,36 +6,127 @@ import WinUI
 
 @MainActor
 final class WindowChrome {
+    private struct LayerPlace: Equatable {
+        var leading: Double
+        var trailing: Double
+        var hasTabs: Bool
+    }
+
     static let titleBarHeight: Double = 48
 
     let surface = Grid()
     let body = Border()
+    let footer = Border()
+    private let layer = Border()
+    private let titleLayer = Border()
     private let band = Border()
+    private let bandLine = Grid()
+    private let lines = [WindowTabShape.line(), WindowTabShape.line(), WindowTabShape.line()]
+    private let title = Border()
+    private let area = Border()
+    private let header: FrameworkElement
+    private var tabs: FrameworkElement?
+    private(set) var isBodyRaised = false
+    var onTitleRow: @MainActor () -> Void = {}
     private let passthrough: () -> [FrameworkElement]
     private var pointerSource: InputNonClientPointerSource?
     private var window: Window?
     private var root: Grid?
     private var shownPassthrough: [[Int32]] = []
-    private var shownInset: Double = -1
-    private var leading: Double = 0
+    private var layout = TitleBarLayout()
+    private lazy var padding = TitleBarPaddingApplier(
+        set: { [band] layout in
+            try XamlSetters.setPadding(Thickness(left: layout.leading, top: 0, right: layout.trailing, bottom: 0), on: band)
+        },
+        log: { QAEventLog.shared.write($0) })
+    private var ignoredInset: Int32?
+    private var isPlacing = false
+    private var isClosed = false
     private var brand: Grid?
-    private static let brandLeading: Double = 16
-    private static let brandTrailing: Double = 12
+    private let name = TextBlock()
+    private var buttons: SidebarTitleButtons?
+    private var place = SidebarTitlePlace()
+    private var layerPlace: LayerPlace?
+    private var scaled: ScaledWindowRoot?
+    private var zoom = 1.0
 
-    init(header: FrameworkElement, passthrough: @escaping () -> [FrameworkElement]) {
+    init(header: FrameworkElement, leading: FrameworkElement? = nil, passthrough: @escaping () -> [FrameworkElement]) {
         self.passthrough = passthrough
-        for height in [GridLength(value: Self.titleBarHeight, gridUnitType: .pixel), GridLength(value: 1, gridUnitType: .star)] {
+        self.header = header
+        for height in [GridLength(value: Self.titleBarHeight, gridUnitType: .pixel), GridLength(value: 0, gridUnitType: .auto),
+                       GridLength(value: 1, gridUnitType: .star), GridLength(value: 0, gridUnitType: .auto)] {
             let row = RowDefinition()
             row.height = height
             surface.rowDefinitions.append(row)
         }
-        band.child = header
+        layer.background = WindowsTheme.canvas.brush
+        try? Grid.setRowSpan(layer, 4)
+        surface.children.append(layer)
+        titleLayer.borderBrush = Self.layerStroke.brush
+        titleLayer.borderThickness = Thickness(left: 1, top: 0, right: 0, bottom: 0)
+        titleLayer.visibility = .collapsed
+        surface.children.append(titleLayer)
+        SidebarStyle.columns(bandLine, [SidebarStyle.auto, SidebarStyle.star])
+        if let leading { bandLine.children.append(leading) }
+        bandLine.children.append(lines[0])
+        try? Grid.setColumn(title, 1)
+        bandLine.children.append(title)
+        title.child = header
+        band.child = bandLine
         surface.children.append(band)
-        try? Grid.setRow(body, 1)
-        surface.children.append(body)
+        lines[1].horizontalAlignment = .left
+        lines[2].horizontalAlignment = .right
+        for line in lines { line.visibility = .collapsed }
+        surface.children.append(lines[1])
+        surface.children.append(lines[2])
+        for (row, slot) in [(1, area), (2, body), (3, footer)] {
+            try? Grid.setRow(slot, Int32(row))
+            surface.children.append(slot)
+        }
+        surface.sizeChanged.addHandler { [weak self] _, _ in self?.onTitleRow() }
     }
 
-    func frame(_ window: Window, title: String, subtitle: TextBlock? = nil, sidebar: FrameworkElement, content: Grid) {
+    var titleRow: SplitTitleRow {
+        SplitTitleRow(width: surface.actualWidth, leading: layout.leading + HistoryButtons.width, trailing: layout.trailing)
+    }
+
+    func raiseBody(_ isRaised: Bool) {
+        guard isRaised != isBodyRaised else { return }
+        isBodyRaised = isRaised
+        title.visibility = isRaised ? .collapsed : .visible
+        try? Grid.setRow(body, isRaised ? 0 : 2)
+        try? Grid.setRowSpan(body, isRaised ? 3 : 1)
+    }
+
+    func show(tabs: FrameworkElement?) {
+        guard tabs !== self.tabs else { return }
+        self.tabs = tabs
+        title.child = nil
+        area.child = nil
+        title.child = tabs ?? header
+        area.child = tabs == nil ? nil : header
+        placeLayer()
+    }
+
+    private func placeLayer() {
+        let next = LayerPlace(leading: layout.leading, trailing: layout.trailing, hasTabs: tabs != nil)
+        guard next != layerPlace else { return }
+        layerPlace = next
+        let isParted = next.leading > 0
+        titleLayer.visibility = isParted ? .visible : .collapsed
+        titleLayer.margin = Thickness(left: next.leading, top: 0, right: 0, bottom: 0)
+        titleLayer.background = next.hasTabs ? SidebarStyle.clear : WindowsTheme.canvas.brush
+        lines[1].width = next.leading
+        lines[2].width = next.trailing
+        for line in lines { line.visibility = next.hasTabs ? .visible : .collapsed }
+        let coversTitle = !next.hasTabs && !isParted
+        try? Grid.setRow(layer, coversTitle ? 0 : 1)
+        try? Grid.setRowSpan(layer, coversTitle ? 4 : 3)
+        onTitleRow()
+    }
+
+    func frame(_ window: Window, title: String, subtitle: TextBlock? = nil, sidebar: FrameworkElement,
+               buttons: SidebarTitleButtons, content: Grid, keys: TaskKeys?) {
         self.window = window
         window.title = title
         window.extendsContentIntoTitleBar = true
@@ -44,49 +135,122 @@ final class WindowChrome {
         sidebar.margin = Thickness(left: 0, top: Self.titleBarHeight, right: 0, bottom: 0)
         let root = Grid()
         self.root = root
+        keys?.titleButtons = buttons.interactive
+        keys?.install(on: root)
         root.children.append(content)
-        let (bar, brand) = Self.titleBar(title, subtitle: subtitle)
+        name.text = title
+        let (bar, brand) = Self.titleBar(name, subtitle: subtitle)
         self.brand = brand
-        brand.width = Self.brandWidth(sidebar.width)
         root.children.append(bar)
-        window.content = root
+        self.buttons = buttons
+        place.namesHost = subtitle != nil
+        place.sidebarWidth = sidebar.width
+        placeButtons()
+        root.children.append(buttons.view)
+        let scaled = ScaledWindowRoot(root: root) { [weak self] in self?.follow(zoom: $0) }
+        self.scaled = scaled
+        window.content = scaled.view
         try? window.setTitleBar(bar)
         pointerSource = try? InputNonClientPointerSource.getForWindowId(window.appWindow.id)
+        window.closed.addHandler { [weak self] _, _ in self?.isClosed = true }
         root.layoutUpdated.addHandler { [weak self] _, _ in self?.placeRegions() }
         root.loaded.addHandler { [weak self] sender, _ in
-            (sender as? UIElement)?.xamlRoot?.changed.addHandler { [weak self] _, _ in self?.placeRegions() }
+            guard let host = (sender as? UIElement)?.xamlRoot else { return }
+            host.changed.addHandler { [weak self] _, _ in self?.placeRegions() }
         }
-        WindowsTheme.follow(root)
+        WindowsTheme.follow(scaled.view)
+        followTheme(of: root)
         QAEventLog.shared.write("window chrome: mica, title bar \(title)")
     }
 
-    func follow(sidebarWidth: Double, isShown: Bool) {
-        brand?.width = Self.brandWidth(isShown ? sidebarWidth : DesktopSidebarWidth.standard)
-        leading = isShown ? 0 : DesktopSidebarWidth.standard - Self.brandTrailing
-        band.padding = Thickness(left: leading, top: 0, right: max(shownInset, 0), bottom: 0)
+    func rename(_ title: String) {
+        guard !isClosed, let window, window.title != title else { return }
+        window.title = title
+        name.text = title
     }
 
-    private static func brandWidth(_ sidebarWidth: Double) -> Double {
-        max(0, (sidebarWidth.isFinite && sidebarWidth > 0 ? sidebarWidth : DesktopSidebarWidth.standard)
-            - brandLeading - brandTrailing)
+    func returnTitleBar() {
+        guard !isClosed, let window, let appWindow = window.appWindow else { return }
+        isClosed = true
+        try? appWindow.hide()
+        try? window.setTitleBar(nil)
+        window.extendsContentIntoTitleBar = false
+        try? appWindow.titleBar.resetToDefault()
+    }
+
+    private func follow(zoom: Double) {
+        self.zoom = zoom
+        guard !isClosed else { return }
+        window?.appWindow.titleBar.preferredHeightOption = zoom < 0.92 ? .standard : .tall
+        placeRegions()
+    }
+
+    private func followTheme(of root: Grid) {
+        drawButtons(dark: root.actualTheme == .dark)
+        root.actualThemeChanged.addHandler { [weak self] sender, _ in
+            guard let sender, sender.isLoaded else { return }
+            self?.drawButtons(dark: sender.actualTheme == .dark)
+        }
+        root.loaded.addHandler { [weak self] sender, _ in
+            guard let root = sender as? FrameworkElement else { return }
+            self?.drawButtons(dark: root.actualTheme == .dark)
+        }
+    }
+
+    private func drawButtons(dark: Bool) {
+        guard !isClosed, let window else { return }
+        window.appWindow.titleBar.preferredTheme = dark ? .dark : .light
+    }
+
+    func follow(sidebarWidth: Double, isShown: Bool, isOffered: Bool = true) {
+        place.sidebarWidth = sidebarWidth
+        place.isShown = isShown
+        place.isOffered = isOffered
+        placeButtons()
+        layout.take(leading: isShown && isOffered ? 0 : place.width)
+        applyLayout()
+    }
+
+    func offer(newTask: Bool) {
+        guard place.offersNewTask != newTask else { return }
+        place.offersNewTask = newTask
+        placeButtons()
+    }
+
+    private func placeButtons() {
+        buttons?.show(place)
+        brand?.margin = Thickness(left: place.brandLeading, top: 0, right: 0, bottom: 0)
+        brand?.width = place.brandWidth
+    }
+
+    private func applyLayout() {
+        guard !isClosed else { return }
+        padding.apply(layout)
+        placeLayer()
     }
 
     static func styleContent(_ content: Border) {
-        content.background = layerFill.brush
+        content.background = SidebarStyle.clear
         content.borderBrush = layerStroke.brush
         content.borderThickness = Thickness(left: 1, top: 0, right: 0, bottom: 0)
         content.cornerRadius = CornerRadius(topLeft: 0, topRight: 0, bottomRight: 0, bottomLeft: 0)
     }
 
     private func placeRegions() {
-        guard let window, let xamlRoot = band.xamlRoot else { return }
-        let scale = Double(xamlRoot.rasterizationScale)
-        let inset = Double(window.appWindow.titleBar.rightInset) / max(scale, 1)
-        if inset != shownInset {
-            shownInset = inset
-            band.padding = Thickness(left: leading, top: 0, right: inset, bottom: 0)
+        guard !isPlacing, !isClosed, let window, let xamlRoot = band.xamlRoot else { return }
+        isPlacing = true
+        defer { isPlacing = false }
+        let rawScale = Double(xamlRoot.rasterizationScale)
+        let rightInset = window.appWindow.titleBar.rightInset
+        if layout.take(rightInset: rightInset, scale: rawScale, zoom: zoom) {
+            ignoredInset = nil
+        } else if rightInset != ignoredInset {
+            ignoredInset = rightInset
+            QAEventLog.shared.write("title bar: kept \(layout.trailing) for right inset \(rightInset) at scale \(rawScale)")
         }
-        let rects = passthrough().compactMap { Self.bounds(of: $0, scale: scale) }
+        applyLayout()
+        guard let scale = DisplayScale.usable(rawScale) else { return }
+        let rects = (passthrough() + (buttons?.interactive ?? [])).compactMap { Self.bounds(of: $0, scale: scale) }
         let edges = rects.map { [$0.x, $0.y, $0.width, $0.height] }
         guard edges != shownPassthrough, let pointerSource else { return }
         shownPassthrough = edges
@@ -103,24 +267,23 @@ final class WindowChrome {
               let rect = try? transform.transformBounds(Rect(x: 0, y: 0, width: Float(element.actualWidth),
                                                               height: Float(element.actualHeight)))
         else { return nil }
-        let left = Int32((Double(rect.x) * scale).rounded(.down))
-        let top = Int32((Double(rect.y) * scale).rounded(.down))
-        let right = Int32(((Double(rect.x) + Double(rect.width)) * scale).rounded(.up))
-        let bottom = Int32(((Double(rect.y) + Double(rect.height)) * scale).rounded(.up))
-        return RectInt32(x: left, y: top, width: right - left, height: bottom - top)
+        let leftEdge = (Double(rect.x) * scale).rounded(.down), topEdge = (Double(rect.y) * scale).rounded(.down)
+        let rightEdge = ((Double(rect.x) + Double(rect.width)) * scale).rounded(.up)
+        let bottomEdge = ((Double(rect.y) + Double(rect.height)) * scale).rounded(.up)
+        guard let left = DisplayScale.pixel(leftEdge), let top = DisplayScale.pixel(topEdge),
+              let width = DisplayScale.pixel(rightEdge - leftEdge), let height = DisplayScale.pixel(bottomEdge - topEdge)
+        else { return nil }
+        return RectInt32(x: left, y: top, width: width, height: height)
     }
 
-    private static let layerStroke = ThemeColor(light: .ink(0.06), dark: .ink(0.10))
-    private static let layerFill = ThemeColor(light: .paper(0.5), dark: UWP.Color(a: 0x4C, r: 0x3A, g: 0x3A, b: 0x3A))
-
-    private static func titleBar(_ title: String, subtitle: TextBlock?) -> (bar: Grid, brand: Grid) {
+    static let layerStroke = ThemeColor(light: .ink(0.06), dark: .ink(0.10))
+    private static func titleBar(_ text: TextBlock, subtitle: TextBlock?) -> (bar: Grid, brand: Grid) {
         let bar = Grid()
         bar.height = titleBarHeight
         bar.verticalAlignment = .top
         let row = Grid()
         SidebarStyle.columns(row, [SidebarStyle.auto, SidebarStyle.star])
-        row.columnSpacing = 12
-        row.margin = Thickness(left: brandLeading, top: 0, right: 0, bottom: 0)
+        row.columnSpacing = 8
         row.horizontalAlignment = .left
         row.verticalAlignment = .center
         if let mark = PackagedImage.bitmap(named: "yardlet", subdirectory: "AppMark") {
@@ -131,8 +294,6 @@ final class WindowChrome {
             icon.verticalAlignment = .center
             row.children.append(icon)
         }
-        let text = TextBlock()
-        text.text = title
         text.fontSize = 12
         text.foreground = WindowsTheme.text.brush
         text.textWrapping = .noWrap

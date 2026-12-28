@@ -15,6 +15,10 @@ final class TaskResourceMonitor {
 
         var taskID: UUID? { id.taskID }
         var cpuSortValue: Double { cpuPercent ?? -1 }
+        var cpuText: String { cpuPercent.map { $0.formatted(.number.precision(.fractionLength(1))) } ?? "–" }
+        var memoryText: String {
+            ByteCountFormatter.string(fromByteCount: Int64(clamping: memoryBytes), countStyle: .memory)
+        }
 
         static func heavierFirst(_ lhs: Row, _ rhs: Row) -> Bool {
             if lhs.cpuSortValue != rhs.cpuSortValue { return lhs.cpuSortValue > rhs.cpuSortValue }
@@ -30,6 +34,8 @@ final class TaskResourceMonitor {
 
     @ObservationIgnored var activeInterval: Duration = .seconds(3)
     @ObservationIgnored var backgroundInterval: Duration = .seconds(10)
+    @ObservationIgnored var restingInterval: Duration = .seconds(60)
+    @ObservationIgnored var mayRest: @MainActor () -> Bool = { false }
     @ObservationIgnored var request: @MainActor () -> TaskResourceRequest = { TaskResourceRequest() }
     @ObservationIgnored var describe: @MainActor (TaskResourceOwner) -> (harness: HarnessKind, title: String)? = { _ in nil }
 
@@ -53,10 +59,19 @@ final class TaskResourceMonitor {
             while !Task.isCancelled {
                 guard let self else { return }
                 await self.refresh()
-                let interval = self.isApplicationActive ? self.activeInterval : self.backgroundInterval
-                try? await Task.sleep(for: interval)
+                await self.pause()
             }
         }
+    }
+
+    private func pause() async {
+        var waited = Duration.zero
+        repeat {
+            let interval = isApplicationActive ? activeInterval : backgroundInterval
+            try? await Task.sleep(for: interval)
+            guard !Task.isCancelled else { return }
+            waited += interval
+        } while waited < restingInterval && mayRest()
     }
 
     func stop() {
@@ -64,13 +79,16 @@ final class TaskResourceMonitor {
         loop = nil
     }
 
+    func lookNow() {
+        guard loop != nil else { return }
+        stop()
+        start()
+    }
+
     func setApplicationActive(_ active: Bool) {
         guard active != isApplicationActive else { return }
         isApplicationActive = active
-        if active, loop != nil {
-            stop()
-            start()
-        }
+        if active { lookNow() }
     }
 
     func refresh() async {
@@ -160,13 +178,13 @@ extension AppModel {
                 request.antigravityConversations[conversation] = run.hostTaskID
             }
         }
-        let environment = ProcessInfo.processInfo.environment
+        let environment = ProcessInfo.processInfo.environment, home = FileManager.default.homeDirectoryForCurrentUser
         for session in store.sessions where session.harness == .claudeCode {
             guard let id = session.providerSessionID, !id.isEmpty else { continue }
             request.claudeConversations.append(ClaudeConversationReference(
                 taskID: session.id, providerSessionID: id,
                 configDirectory: ClaudeSubagentTranscriptReader.configDirectory(
-                    connection: session.connection, environment: environment, workspaceURL: session.workspaceURL
+                    connection: session.connection, environment: environment, homeURL: home, workspaceURL: session.workspaceURL
                 )
             ))
         }

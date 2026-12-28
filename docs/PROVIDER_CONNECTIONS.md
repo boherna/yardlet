@@ -30,7 +30,8 @@ The screen flow is in [ACCOUNT_SELECTION_UX.md](ACCOUNT_SELECTION_UX.md).
 - In a Claude Code task, **Settings › Account** in the session rail lists the current account and the accounts it can
   switch to, with their last reported limits. When there are no alternatives, **Manage accounts** opens Settings ›
   Harness Accounts. **Choose account** in the task menu opens the account sheet. Both switch only to an account
-  whose `projects` folder resolves to the same conversation history folder. The session ID and history location stay
+  whose `projects` folder resolves to the same conversation history folder, including the default login
+  (`TaskAccountSwitch.defaultClaudeCode`) when its `projects` folder matches. The session ID and history location stay
   the same and no file is moved or copied. Session Switch account folders have this structure (`projects` and the like link to `~/.claude`, and only the sign-in is kept
   per account). If the CLI of the target account does not confirm the sign-in in `auth status`, the switch does not
   happen. After the switch it reconnects with the same session ID.
@@ -170,6 +171,15 @@ runtime it last started with, as a record only: it is not run and does not becom
 (docs/NATIVE_SESSION_STORAGE.md, "Runtime paths"). Choosing a runtime with Choose…
 under Runtime and connection details checks the accounts again with `restart`.
 
+Claude Code's Bypass permissions still has a safety check: the CLI holds a shell command that removes a top-level
+folder, or one it cannot read well enough to rule that out (such as zsh's `${(f)NAME}`). For the Claude app, which it
+knows by `CLAUDE_CODE_ENTRYPOINT=claude-desktop`, it refuses such a command at once and tells Claude how to go on. Any
+other client gets a `can_use_tool` request, which would leave a task that asks nothing waiting for the person. In the
+bypass, Yardlet refuses it the same way (`ClaudeProtocol.bypassRefusal`): a request with `classifier_approvable` false,
+the reason type `safetyCheck` or `subcommandResults`, and no `matched_ask_rule`. It never allows one, and keeps its own
+entrypoint. A command that one of the person's own `ask` rules names still shows its card, as do all requests in the
+other modes.
+
 Switching accounts rechecks the binding and task state, closes that handle and resumes with the same provider session
 ID. Other tasks' handles and drafts stay. A closed ACP transport is not reused.
 
@@ -221,6 +231,32 @@ Sources: the Codex README, Claude Code's setup page, Muse Code's docs on dev.met
 CLI getting-started page, Kimi Code's getting-started guide, Grok Build's overview, the Hermes Agent README, Kiro's CLI
 docs and pi.dev. Homebrew formulas that exist for other harnesses but that their vendors do not document are left out.
 When a vendor changes its command, change the catalog and this table together.
+
+### Installing on Windows
+
+The Windows app offers each vendor's PowerShell installer, and WinGet as a second way where the vendor documents a
+package there:
+
+| Harness | Official installer | WinGet |
+|---|---|---|
+| Codex | `irm https://chatgpt.com/codex/install.ps1 \| iex` | |
+| Claude Code | `irm https://claude.ai/install.ps1 \| iex` | `Anthropic.ClaudeCode` |
+| Muse Code | `irm https://dev.meta.ai/install.ps1 \| iex` | |
+| Antigravity CLI | `irm https://antigravity.google/cli/install.ps1 \| iex` | |
+| Kimi Code | `irm https://code.kimi.ai/kimi-code/install.ps1 \| iex` | |
+| Grok Build | `irm https://x.ai/cli/unified/install.ps1 \| iex` | |
+| Hermes Agent | `irm https://hermes-agent.nousresearch.com/install.ps1 \| iex` | |
+| Kiro CLI | `irm https://cli.kiro.dev/install.ps1 \| iex` | |
+| Pi | `irm https://pi.dev/install.ps1 \| iex` | |
+
+OpenCode publishes no installer script for Windows, so its dialog only opens the guide. The official installer comes
+first, since what WinGet installs waits for `winget upgrade` by default. WinGet's program is an app execution alias,
+which Foundation reports as missing; the listing of `%LOCALAPPDATA%\Microsoft\WindowsApps` says whether it is there.
+
+The command runs in a terminal window of its own (`Platform/Windows/WindowsInstallConsole.swift`), where the installer's
+questions are answered; closing the window stops it. The window closes by itself when the command succeeds and waits for
+Enter when it fails, so that the error can be read. Once it has closed, Yardlet looks for runtimes again and counts the
+install only when it finds the harness's program, as on the Mac.
 
 ## Which CLIs can keep a second account
 
@@ -343,13 +379,14 @@ schedule lists, the scratch folders' path, and the bundled CLI it can run.
   stored refresh token is dead, clears the login from the store every program on that login shares. So a CLI read for its
   limits is never stopped first: the end of its input ends it, also at the time limit, and only one still running 20
   seconds later is stopped (`ClaudeUsageProbe`). Title requests also allow 20 seconds to exit after timeout or cancellation. `auth status` contacts no server, so its time limit cuts nothing off.
-- **What is recorded.** `~/.yardlet/logs/account-checks.log` (one JSON object a line, 0600, the newest half kept past
-  512 KiB) records changes, failed checks and refused turns immediately. Each account gets at most one unchanged
+- **What is recorded.** `~/.yardlet/logs/account-checks.log`, on Windows
+  `%LOCALAPPDATA%\Yardlet\logs\account-checks.log` (one JSON object a line, 0600, the newest half kept past 512 KiB) records changes, failed checks and refused turns immediately. Each account gets at most one unchanged
   healthy status entry per hour while Yardlet runs. A status entry includes the login expiry when known, whether the
   usage probe failed, and the following diagnostics: the program, the config folder, state, exit code, how
   long it took, the CLI's `authMethod` and `apiProvider`, and for a login that was not found, whether its Keychain item
-  exists (identity only, never its value) and the shell variables above by name. It holds no credential, address or CLI
-  output, and nothing sends it.
+  exists (identity only, never its value) and the shell variables above by name. A failed check or refused turn also
+  keeps the message Yardlet showed. The home folder, the user's name, mail addresses and long keys are left out of every
+  entry (`ProblemReport.Redaction`), and nothing sends the file.
 
 ## Claude plan limit lookup
 
@@ -672,6 +709,16 @@ the account.
   conversations it stays, and the sheet only describes how to merge them (quit Claude Code everywhere, move the folders
   inside into the default folder's `projects`, then share again).
 
+#### Links and deletion on Windows
+
+Windows needs a permission for symbolic links that an ordinary account has only while Developer Mode is on, so
+`FileLinks` (`Platform/Windows/WindowsFileLinks.swift`) links folders with junctions, which need none. A single file,
+such as `settings.json` or `CLAUDE.md`, has no junction: it becomes a symbolic link where Windows allows one, and is
+otherwise left out of the links (`ClaudeAccountHome.Plan.unlinkable`). The account then has its own file, the add dialog
+and the sharing dialog say so, and in a folder Yardlet made a missing file is linked by the next account check once
+Developer Mode is on. Signing out and deleting removes the links first, then moves the folder to the Recycle Bin
+(`Platform/Windows/WindowsTrash.swift`).
+
 ### Finding sign-ins that are not saved
 
 When Settings › Harness Accounts or either import sheet opens, Yardlet looks only in the places below
@@ -732,8 +779,10 @@ account's folder.
   scope. The confirmation is short: "The login and its folder stay. The N tasks on this account go on in that folder as
   before." N counts archived tasks too, since they keep the binding as well. This is the only removal for a Session
   Switch folder.
-- **Moving the tasks first:** When another saved, signed-in Claude account shares the source's `projects` directory,
-  **Remove from List** offers to move all tasks there or leave them in the current folder. For a saved Codex account
+- **Moving the tasks first:** For a saved Claude account, when the signed-in default login
+  (`TaskAccountSwitch.defaultClaudeCode`, shown by its address) or another saved, signed-in Claude account shares the
+  source's `projects` directory, **Remove from List** offers to move all tasks there or leave them in the current
+  folder. For a saved Codex account
   the destinations are the signed-in default login (`TaskAccountSwitch.defaultCodex`, shown by its address) and other
   saved, signed-in Codex accounts with a different home; each task's conversation is copied there
   ([NATIVE_SESSION_STORAGE.md](NATIVE_SESSION_STORAGE.md), "Codex account switch"). Folders signed in to the
@@ -759,9 +808,9 @@ account's folder.
   (`ProviderConnectionStore.startConnection`). Only when every task has moved does the account leave the list. A task
   that cannot move stays on the account, and the account then stays on the list with the reason on its row and takes
   new tasks again; choosing Remove from List again moves the rest. A confirmed move is kept in Yardlet's preferences
-  (`Yardlet.accountTaskMoves`, account → target, `native:codex` for the Codex default login) until it ends, so after
+  (`Yardlet.accountTaskMoves`, account → target, `native:<harness>` for a default login) until it ends, so after
   a quit the next launch goes on with it (`AppModel.continueAccountTaskMoves`) and asks the target's CLI again. A move
-  to the Codex default login stores a null binding on each task, points the schedules at `native:codex` and sets the
+  to a default login stores a null binding on each task, points the schedules at `native:<harness>` and sets the
   new-task account back to the default. For Claude Code nothing in either folder is copied, moved or deleted; for Codex
   only each task's rollout is copied, and the source home keeps its copy.
 - **Sign Out and Delete…:** offered only for a Claude, Codex or Grok Build folder Yardlet made
@@ -891,7 +940,8 @@ off with its own command, the row has a switch, and Yardlet changes nothing else
 
 **Where the sheet opens.** With a task open, for any harness:
 
-- **⌘K:** "Harness settings…" among the task's commands, at the sheet's first section.
+- **⌘K:** "Harness settings…" among the task's commands, at the sheet's first section. On Windows it is in the task's
+  title menu.
 - **Codex's Skills list in the composer:** "Manage skills…" under a divider at its bottom, at Skills.
 - **Claude Code's `/plugin` (or `/plugins`) in the composer,** chosen from the typed `/` list or sent: the draft is
   cleared and the sheet opens at Plugins, where the account's plugins are listed and switched. Claude Code manages

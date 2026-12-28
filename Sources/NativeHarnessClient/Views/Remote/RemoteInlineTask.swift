@@ -105,6 +105,7 @@ private struct RemoteInlineTaskContent: View {
             if let conversation = model.conversations[taskID] {
                 RemoteTaskView(model: model, conversation: conversation, draft: drafts.draft(for: taskID),
                                editing: Binding(get: { drafts.edits[taskID] }, set: { drafts.edits[taskID] = $0 }),
+                               queuedEdit: Binding(get: { drafts.queuedEdits[taskID] }, set: { drafts.queuedEdits[taskID] = $0 }),
                                titleBar: context, find: drafts.find(for: taskID),
                                readingPosition: drafts.readingPosition(for: taskID),
                                renderState: drafts.renderState(for: taskID),
@@ -122,7 +123,7 @@ private struct RemoteInlineTaskContent: View {
                                     isMissing: model.hasSnapshot && model.isConnected && model.task(taskID) == nil)
             }
         }
-        .modifier(RemotePresence(model: model))
+        .modifier(RemotePresence(model: model, viewer: viewer, followsSelection: false))
         .task(id: ref) { model.showTask(taskID, in: viewer) }
         .onChange(of: model.hasSnapshot) { _, has in
             if has, model.conversations[taskID] == nil { model.openConversation(taskID) }
@@ -216,7 +217,7 @@ struct RemoteInlineNewTask: View {
                 }
             }
         }
-        .modifier(RemotePresence(model: model))
+        .modifier(RemotePresence(model: model, followsSelection: false))
         .background(RemoteDraftAutosave(draft: drafts.newTask, drafts: drafts))
         .onDisappear { drafts.save() }
     }
@@ -230,23 +231,25 @@ struct RemoteInlineNewTask: View {
 @MainActor
 @Observable
 final class RemoteTabTitles {
-    private(set) var sessions: [RemoteTaskRef: SessionRecord] = [:]
+    private(set) var tasks: [RemoteTaskRef: RemoteTabTask] = [:]
 
-    func update(_ next: [RemoteTaskRef: SessionRecord]) {
-        if next.mapValues(Shown.init) != sessions.mapValues(Shown.init) { sessions = next }
+    func update(_ next: [RemoteTaskRef: RemoteTabTask]) {
+        if next.mapValues(Shown.init) != tasks.mapValues(Shown.init) { tasks = next }
     }
 
     private struct Shown: Equatable {
         let title: String
         let kind: HarnessKind
         let status: SessionStatus
+        let indicator: SidebarTaskStatus?
         let unread: Bool
 
-        init(_ session: SessionRecord) {
-            title = session.title
-            kind = session.harness
-            status = session.status
-            unread = session.hasUnreadUpdate
+        init(_ task: RemoteTabTask) {
+            title = task.session.title
+            kind = task.session.harness
+            status = task.session.status
+            indicator = task.status
+            unread = task.session.hasUnreadUpdate
         }
     }
 }
@@ -261,17 +264,17 @@ struct RemoteTabTitleFollower: View {
             .onChange(of: listed, initial: true) { _, next in titles.update(next) }
     }
 
-    private var listed: [RemoteTaskRef: SessionRecord] {
+    private var listed: [RemoteTaskRef: RemoteTabTask] {
         guard !refs.isEmpty else { return [:] }
-        var sessions: [RemoteTaskRef: SessionRecord] = [:]
+        var tasks: [RemoteTaskRef: RemoteTabTask] = [:]
         for hostID in Set(refs.map(\.hostID)) {
-            guard let listed = directory.sidebarHost(hostID)?.sidebar.sessions else { continue }
-            for session in listed {
+            guard let sidebar = directory.sidebarHost(hostID)?.sidebar else { continue }
+            for session in sidebar.sessions {
                 let ref = RemoteTaskRef(hostID: hostID, taskID: session.id)
-                if refs.contains(ref) { sessions[ref] = session }
+                if refs.contains(ref) { tasks[ref] = RemoteTabTask(session, detail: sidebar.details[session.id]) }
             }
         }
-        return sessions
+        return tasks
     }
 }
 

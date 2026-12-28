@@ -27,6 +27,7 @@ struct TaskWorkspaceSizes: Codable, Equatable {
     static let defaultTerminalHeight: Double = 280
     static let earlierDefaultTerminalHeight: Double = 240
     static let minimumTerminalHeight: Double = 160
+    static let terminalClosingHeight: Double = 80
     static let minimumConversationWidth: Double = 560
 
     var panelWidth: Double = defaultPanelWidth
@@ -38,6 +39,13 @@ struct TaskWorkspaceSizes: Codable, Equatable {
              terminalHeight: terminalHeight.isFinite
                 ? min(max(Self.minimumTerminalHeight, terminalHeight), 1000) : Self.defaultTerminalHeight,
              panelWidthRatio: panelWidthRatio.flatMap { $0.isFinite ? min(max(0, $0), 1) : nil })
+    }
+
+    static func terminalHeight(_ preferred: Double, available: Double, isBesidePanel: Bool, interfaceScale: Double = 1) -> Double {
+        let room = max(0, available - 6)
+        let readingHeight = (isBesidePanel ? 320 : 280) * interfaceScale
+        let upperMinimum = min(readingHeight, max(0, room - minimumTerminalHeight))
+        return min(max(minimumTerminalHeight, preferred), room - upperMinimum)
     }
 
     init(carriedBy layout: TaskWorkspacePreferences) {
@@ -193,12 +201,14 @@ final class TaskWorkspaceState {
             isExpanded = newValue.isExpanded
         }
     }
+    var isPanelExpanded: Bool { isExpanded }
     var review: DiffReviewPreferences { didSet { if review != oldValue { onChange?() } } }
     var sideChatSessionID: UUID?
     var railFolds: SessionRailFolds { didSet { if railFolds != oldValue { onChange?() } } }
     var showsSessionRail: Bool? { didSet { if showsSessionRail != oldValue { onChange?() } } }
     var simulators: [UUID: SimulatorDeviceIdentity] { didSet { if simulators != oldValue { onChange?() } } }
     private(set) var panelDetail: TaskPanelDetail?
+    private(set) var panelSubtask: TaskPanelSubtask?
     var hasRepository: Bool?
     @ObservationIgnored private var panelDetailReturnID: String?
     let transcript = TranscriptReadingPosition()
@@ -485,6 +495,13 @@ final class TaskWorkspaceState {
         terminalStartRequested = true
     }
 
+    #if os(Windows)
+    func isWaitingToRun(_ handoff: TerminalCommandRequest) -> Bool {
+        guard let latest = terminalHandoff else { return false }
+        return latest.id == handoff.id || latest.command != handoff.command
+    }
+    #endif
+
     func finishTerminalHandoff(_ id: TerminalCommandRequest.ID) {
         if terminalHandoff?.id == id { terminalHandoff = nil }
     }
@@ -494,10 +511,25 @@ final class TaskWorkspaceState {
         if terminalHandoff != nil { terminalHandoff = nil }
     }
 
+    func showsBeside(_ taskID: UUID) -> Bool {
+        guard let shown = panels.trailingSurfaceID else { return false }
+        return shown == "sideChat" ? sideChatSessionID == taskID
+            : TaskSurfaceNavigationProjection.taskID(inTab: shown) == taskID
+    }
+
     func showPanelDetail(_ detail: TaskPanelDetail) {
+        coverPanel(with: detail, subtask: nil)
+    }
+
+    func showPanelSubtask(_ subtask: TaskPanelSubtask) {
+        coverPanel(with: nil, subtask: subtask)
+    }
+
+    private func coverPanel(with detail: TaskPanelDetail?, subtask: TaskPanelSubtask?) {
         let shown = panels.trailingSurfaceID
         if shown != TaskPanelDetail.surfaceID, shown != "subtask" { panelDetailReturnID = shown }
         panelDetail = detail
+        panelSubtask = subtask
         var next = panels
         next.trailingSurfaceID = TaskPanelDetail.surfaceID
         setPanels(next)
@@ -509,6 +541,7 @@ final class TaskWorkspaceState {
         }
         panelDetailReturnID = nil
         panelDetail = nil
+        panelSubtask = nil
         guard panels.trailingSurfaceID == TaskPanelDetail.surfaceID else { return }
         var next = panels
         next.trailingSurfaceID = returnID
@@ -608,10 +641,12 @@ final class TaskWorkspaceStore {
         states[id]
     }
 
+    var poppedOutBrowserIDs: Set<UUID> { Set(states.filter { $0.value.isBrowserPoppedOut }.keys) }
+
     func hasFolderBoundState(for id: UUID) -> Bool {
         let files: WorkspaceFilePreferences?
         if let state = states[id] {
-            if !state.terminals.isEmpty || state.sideChatSessionID != nil || state.files.isSaving { return true }
+            if !state.terminals.isEmpty || state.sideChatSessionID != nil || state.files.hasSaves { return true }
             files = state.files.preferences
         } else {
             files = repository.load(for: id)?.files
@@ -620,7 +655,7 @@ final class TaskWorkspaceStore {
     }
 
     func hasUnsavedFiles(for id: UUID) -> Bool {
-        if let state = states[id] { return state.files.isSaving || state.files.preferences.drafts?.isEmpty == false }
+        if let state = states[id] { return state.files.hasSaves || state.files.preferences.drafts?.isEmpty == false }
         return repository.load(for: id)?.files?.drafts?.isEmpty == false
     }
 
@@ -680,6 +715,12 @@ final class TaskWorkspaceStore {
         }
     }
 
+    func setAside(_ id: UUID) {
+        let kept = hasUnsavedFiles(for: id) ? states[id]?.snapshot ?? repository.load(for: id) : nil
+        remove(for: id)
+        if let kept { repository.save(kept, for: id) }
+    }
+
     func remove(for id: UUID) {
         if let state = states.removeValue(forKey: id) {
             state.onChange = nil
@@ -724,6 +765,11 @@ final class TaskWorkspaceStore {
             self?.persistNow()
         }
     }
+}
+
+struct TaskPanelSubtask: Equatable, Sendable {
+    var activityID: String
+    var title: String
 }
 
 enum TaskPanelDetail: Equatable, Sendable {

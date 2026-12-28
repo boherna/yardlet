@@ -1,4 +1,5 @@
 import Foundation
+import YardletRemote
 
 enum ShellSection: String, CaseIterable, Identifiable {
     case tasks, mail, calendar
@@ -296,6 +297,9 @@ struct PersonalAgentMessage: Identifiable, Equatable, Sendable, Codable {
     var replyPreview: PersonalAgentReplyPreview? = nil
     var updatedAt: Date? = nil
 
+    static let unfinishedPrefix = "inflight-"
+    var isUnfinished: Bool { id.hasPrefix(Self.unfinishedPrefix) }
+
     func supersedes(_ other: PersonalAgentMessage, epoch: Int, otherEpoch: Int) -> Bool {
         if isDeleted != other.isDeleted { return isDeleted }
         if let mine = updatedAt, let theirs = other.updatedAt, mine != theirs { return mine > theirs }
@@ -318,7 +322,7 @@ struct PersonalAgentReplyTarget: Codable, Hashable, Sendable {
 
 struct PersonalAgentAttachment: Equatable, Sendable, Codable {
     let fileID: String?
-    let name: String
+    @OutsideName var name: String
     let type: String
     var isLoading = false
     var url: URL? = nil
@@ -459,8 +463,7 @@ enum PersonalAgentFileRules {
     static func accepts(size: Int) -> Bool { size >= 1 && size <= maximumBytes }
 
     static func displayName(_ raw: String) -> String {
-        let cleaned = String(String.UnicodeScalarView(raw.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }))
-        let last = cleaned.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? ""
+        let last = RemoteFileDownload.visible(raw).split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? ""
         let name = last.trimmingCharacters(in: .whitespacesAndNewlines)
         return name.isEmpty || name == "." || name == ".." ? "Attachment" : name
     }
@@ -522,9 +525,9 @@ enum PersonalAgentFailure: Error, Equatable, Sendable {
         case .signInRequired: L10n.string("Sign in with ChatGPT in Accounts to use your dots.")
         case .accountChanged: L10n.string("The ChatGPT account changed. Reconnect to load its dots.")
         case .accessDenied: L10n.string("Dots are not available for this ChatGPT account.")
-        case .unavailable: L10n.string("Dots could not be reached. Try again.")
-        case .invalidResponse: L10n.string("This Dots response cannot be displayed yet.")
-        case .network: L10n.string("Could not connect to Dots. Check your connection and try again.")
+        case .unavailable: L10n.string("The agent could not be reached. Try again.")
+        case .invalidResponse: L10n.string("This response from the agent cannot be displayed yet.")
+        case .network: L10n.string("Could not connect to the agent. Check your connection and try again.")
         case .stopped: L10n.string("Disconnected")
         case .deliveryUnknown: L10n.string("Delivery could not be confirmed. Refresh the conversation or retry the same message.")
         case .sendRejected: L10n.string("The message was not accepted. Your draft is still here.")
@@ -542,10 +545,10 @@ enum PersonalAgentFailure: Error, Equatable, Sendable {
         case .computerUnavailable: L10n.string("The computer this file is on is not available.")
         case .verificationUnsupported: L10n.string("ChatGPT asked to verify this app before reading the file, which Yardlet cannot do. Open the dot on the web to see it.")
         case .fileTooLarge: L10n.string("This file is too large to open here.")
-        case .remoteAddress: L10n.string("This address is on the dot's computer, so it cannot be opened on this Mac.")
+        case .remoteAddress: HostWords.personalAgentAddress
         case .tooLarge: L10n.string("This part of the task is too large to show here.")
         case .repliesNotAllowed: L10n.string("Replies cannot be sent in this conversation. Your draft is still here.")
-        case .gatewayUnavailable: L10n.string("Hermes is not running on this Mac. Try again to start it.")
+        case .gatewayUnavailable: HostWords.hermesNotRunning
         case .memoryChanged: L10n.string("The agent changed this file while you were editing. Revert to read the new version.")
         case .memoryRefused: L10n.string("This file is not a plain file in the agent's folder, so Yardlet does not open it.")
         case .memoryUnreadable: L10n.string("This file is not UTF-8 text, so Yardlet does not open it.")
@@ -567,6 +570,7 @@ enum PersonalAgentRoomUpdate: Equatable, Sendable {
 protocol PersonalAgentClient: Actor {
     func agents() async throws -> [PersonalAgent]
     func messages(for agent: PersonalAgent, before: String?) async throws -> PersonalAgentPage
+    func rereadMessages(for agent: PersonalAgent) async throws
     func replies(to rootID: String, for agent: PersonalAgent, before: String?) async throws -> PersonalAgentPage
     func updates(for agent: PersonalAgent) async -> AsyncStream<PersonalAgentUpdate>
     func roomUpdates(for agents: [PersonalAgent]) async -> AsyncStream<PersonalAgentRoomUpdate>
@@ -604,6 +608,8 @@ protocol PersonalAgentClient: Actor {
 }
 
 extension PersonalAgentClient {
+    func rereadMessages(for agent: PersonalAgent) async throws {}
+
     func image(_ attachment: PersonalAgentAttachment, for agent: PersonalAgent) async throws -> Data {
         throw PersonalAgentFailure.attachmentUnavailable
     }

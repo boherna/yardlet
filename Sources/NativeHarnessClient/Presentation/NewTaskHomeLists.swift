@@ -137,6 +137,13 @@ enum NewTaskFolderRow: Equatable, Identifiable, Sendable {
         }
     }
 
+    var isOfferedOnHome: Bool {
+        switch self {
+        case .waiting, .resume: false
+        case .runningHere, .failingChecks, .continueBranch: true
+        }
+    }
+
     var task: SessionRecord? {
         switch self {
         case let .waiting(task, _), let .runningHere(task), let .failingChecks(task, _), let .resume(task): task
@@ -381,7 +388,8 @@ enum NewTaskHomeListsProjection {
                 } else if task.parentTaskID.map(taskIDs.contains) != true {
                     result.tasks.append(.recent(task, answerLine: answerLine(task.id)))
                 }
-                if task.status == .completed, calendar.isDate(task.updatedAt, inSameDayAs: now) {
+                if TaskAttentionProjection.endedWithResult(task, detail: details[task.id]),
+                   calendar.isDate(task.updatedAt, inSameDayAs: now) {
                     result.finishedToday += 1
                 }
             }

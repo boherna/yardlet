@@ -72,8 +72,7 @@ final class RuntimeSelectionStore {
             if loadsPersistedSelections,
                let path = defaults.string(forKey: Self.key(for: harness)) {
                 let url = URL(filePath: path).standardizedFileURL
-                if ExecutableLookup.current.isProgram(url),
-                   Self.isCompatibleRuntime(url, for: harness) {
+                if Self.canStart(url), Self.isCompatibleRuntime(url, for: harness) {
                     selections[harness] = url
                     chosen.insert(harness)
                     continue
@@ -130,9 +129,13 @@ final class RuntimeSelectionStore {
 
     nonisolated private static func runtime(selecting url: URL, for harness: HarnessKind) -> URL? {
         guard isCompatibleRuntime(url, for: harness) else { return nil }
-        if ExecutableLookup.current.isProgram(url) { return url }
+        if canStart(url) { return url }
         guard let moved = RuntimeRelocation.successor(of: url, for: harness), isCompatibleRuntime(moved, for: harness) else { return nil }
         return moved
+    }
+
+    nonisolated private static func canStart(_ url: URL) -> Bool {
+        ExecutableLookup.current.isProgram(url) && !NPMCommandShim.hasLostItsProgram(url)
     }
 
     private func note(_ runtime: URL?, selecting url: URL, for harness: HarnessKind, lookedAt start: ContinuousClock.Instant) {
@@ -368,7 +371,8 @@ final class RuntimeSelectionStore {
         } else if harness == .claudeCode {
             return claudeDesktopCandidates(home: home) + installedPrograms(named: "claude", home: home)
         } else if harness == .museCode {
-            return [home.appending(path: ".local/bin/muse")]
+            return [home.appending(path: ".local/bin/muse")] + museInstallerFolders().map { $0.appending(path: "muse") }
+                + (ExecutableLookup.current.isWindows ? installedPrograms(named: "muse", home: home) : [])
         } else if let descriptor = HarnessCatalog.descriptor(for: harness) {
             return descriptor.relativeExecutablePaths.map {
                 append(relativePath: $0, to: home)
@@ -377,11 +381,18 @@ final class RuntimeSelectionStore {
         return []
     }
 
+    nonisolated static func museInstallerFolders(
+        environment: [String: String] = ProcessInfo.processInfo.environment, lookup: ExecutableLookup = .current
+    ) -> [URL] {
+        guard lookup.isWindows, let local = lookup.value(of: "LOCALAPPDATA", in: environment), !local.isEmpty else { return [] }
+        return [URL(filePath: local).appending(path: "Programs/muse")]
+    }
+
     nonisolated static func installs(_ urls: [URL], for harness: HarnessKind) -> [URL] {
         var files: Set<String> = []
         return urls.map(\.standardizedFileURL).compactMap { url in
-            guard let program = ExecutableLookup.current.program(at: url),
-                  isCompatibleRuntime(program, for: harness) else { return nil }
+            guard let program = ExecutableLookup.current.program(at: url), isCompatibleRuntime(program, for: harness),
+                  !NPMCommandShim.hasLostItsProgram(program) else { return nil }
             return files.insert(program.resolvingSymlinksInPath().path(percentEncoded: false)).inserted ? program : nil
         }
     }
@@ -429,11 +440,7 @@ final class RuntimeSelectionStore {
         home: URL,
         fileManager: FileManager = .default
     ) -> [URL] {
-        let versionsRoot = home
-            .appending(path: "Library", directoryHint: .isDirectory)
-            .appending(path: "Application Support", directoryHint: .isDirectory)
-            .appending(path: "Claude", directoryHint: .isDirectory)
-            .appending(path: "claude-code", directoryHint: .isDirectory)
+        let versionsRoot = OtherAppFolders.claude(home: home).appending(path: "claude-code", directoryHint: .isDirectory)
         return RuntimeRelocation.claudeDesktopLayouts(inVersionsRoot: versionsRoot, fileManager: fileManager)
     }
 

@@ -28,9 +28,7 @@ enum MuseProtocol {
             method: "session/start",
             params: .object([
                 "commandId": .string(commandID),
-                "workspaceRoot": .string(
-                    workspaceURL.standardizedFileURL.path(percentEncoded: false)
-                )
+                "workspaceRoot": .string(workspaceURL.standardizedFileURL.programPath)
             ])
         )
     }
@@ -414,11 +412,7 @@ struct MuseEventProjector: Sendable {
     }
 
     private func unsigned(_ value: JSONValue?) -> UInt64? {
-        guard let number = value?.doubleValue,
-              number.isFinite,
-              number >= 0,
-              number <= Double(UInt64.max) else { return nil }
-        return UInt64(number)
+        value?.unsignedCount
     }
 
     func activity(from item: JSONValue, fallback: HarnessActivity? = nil) -> HarnessActivity? {

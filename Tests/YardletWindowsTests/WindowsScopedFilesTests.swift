@@ -1,6 +1,7 @@
 import Foundation
 import WinSDK
 import XCTest
+import YardletRemote
 @testable import NativeHarnessClient
 
 final class WindowsScopedFilesTests: XCTestCase {
@@ -71,6 +72,46 @@ final class WindowsScopedFilesTests: XCTestCase {
         try makeLink(linkedRoot, to: root, "/J")
         XCTAssertEqual(ScopedFiles(root: linkedRoot).openRegularFile(["C--work-app", "session.jsonl"])?.identity,
                        file.identity)
+    }
+
+    func testAFileToRestoreIsFoundThroughTheFolderAsItWasChosen() throws {
+        let place = folder.appending(path: "place", directoryHint: .isDirectory)
+        let chosen = folder.appending(path: "chosen", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: place, withIntermediateDirectories: true)
+        try Data("a".utf8).write(to: place.appending(path: "App.swift"))
+        try Data("secret".utf8).write(to: folder.appending(path: "outside.swift"))
+        try makeLink(chosen, to: place, "/J")
+        let session = SessionRecord(harness: .claudeCode, workspaceURL: chosen,
+                                    runtimeExecutableURL: URL(filePath: #"C:\claude.exe"#), title: "")
+        let paths = [chosen, place.resolvingSymlinksInPath()].map { $0.appending(path: "App.swift").nativePath } + ["App.swift"]
+        let found = try ClaudeSubagentTranscriptReader.fileFingerprints(paths + ["gone.swift"], in: session)
+        XCTAssertEqual(paths.map { found[$0] }, Array(repeating: WorkspaceFileReplacement.digest(Data("a".utf8)), count: 3))
+        XCTAssertEqual(found["gone.swift"], "missing")
+        for path in ["../outside.swift", chosen.nativePath + #"\..\outside.swift"#, folder.nativePath + #"\outside.swift"#] {
+            XCTAssertThrowsError(try ClaudeSubagentTranscriptReader.fileFingerprints([path], in: session), path)
+        }
+    }
+
+    func testOnlyAFileThatIsNotThereIsMissing() throws {
+        let place = folder.appending(path: "place", directoryHint: .isDirectory)
+        for name in ["Folder", "many"] {
+            try FileManager.default.createDirectory(at: place.appending(path: name), withIntermediateDirectories: true)
+        }
+        try Data("a".utf8).write(to: place.appending(path: "App.swift"))
+        try makeLink(place.appending(path: "Linked"), to: place.appending(path: "Folder"), "/J")
+        let session = SessionRecord(harness: .claudeCode, workspaceURL: place,
+                                    runtimeExecutableURL: URL(filePath: #"C:\claude.exe"#), title: "")
+        let gone = ["gone.swift", "folder/gone.swift", "gone/deeper/gone.swift"]
+        XCTAssertEqual(try ClaudeSubagentTranscriptReader.fileFingerprints(gone, in: session),
+                       Dictionary(uniqueKeysWithValues: gone.map { ($0, "missing") }))
+        for path in ["Folder", "FOLDER", "linked", "LINKED/gone.swift", "app.swift/gone.swift"] {
+            XCTAssertThrowsError(try ClaudeSubagentTranscriptReader.fileFingerprints([path], in: session), path)
+        }
+        for index in 0..<4_200 {
+            try Data().write(to: place.appending(path: "many/\(index).txt"))
+        }
+        XCTAssertEqual(try ClaudeSubagentTranscriptReader.fileFingerprints(["many/gone.txt"], in: session),
+                       ["many/gone.txt": "missing"])
     }
 
     func testAnOpenFileLetsClaudeAppendAndRemove() throws {
@@ -173,6 +214,13 @@ final class WindowsScopedFilesTests: XCTestCase {
         XCTAssertEqual(try accessList(file), ownList)
         XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: sources.path(percentEncoded: false))),
                        ["App.swift", "Link.swift"])
+    }
+
+    func testOnlyAReparsePointThatLeadsElsewhereIsALink() {
+        let reparse = DWORD(FILE_ATTRIBUTE_REPARSE_POINT) | DWORD(FILE_ATTRIBUTE_ARCHIVE)
+        for tag: DWORD in [0xA000_0003, 0xA000_000C, 0xA000_001D] { XCTAssertTrue(WindowsScopedFolder.isLink(reparse, tag: tag)) }
+        for tag: DWORD in [0x9000_001A, 0x9000_601A, 0x8000_0013] { XCTAssertFalse(WindowsScopedFolder.isLink(reparse, tag: tag)) }
+        XCTAssertFalse(WindowsScopedFolder.isLink(DWORD(FILE_ATTRIBUTE_ARCHIVE), tag: 0xA000_0003))
     }
 
     func testASaveWhileAnotherProgramHasTheFileOpen() throws {

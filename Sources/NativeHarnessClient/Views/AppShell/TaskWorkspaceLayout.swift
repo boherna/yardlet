@@ -15,8 +15,6 @@ struct TaskWorkspaceMetrics: Equatable {
 
     var showsRail: Bool { railWidth > 0 }
 
-    static let terminalClosingHeight: CGFloat = 80
-
     enum DragOutcome: Equatable {
         case close
         case size(CGFloat)
@@ -31,123 +29,41 @@ struct TaskWorkspaceMetrics: Equatable {
     static func terminalDrag(from start: CGFloat, by translation: CGFloat, availableHeight: CGFloat,
                              trailing: Bool, interfaceScale: CGFloat = 1) -> DragOutcome {
         let proposed = start - translation
-        if proposed < terminalClosingHeight { return .close }
+        if proposed < TaskWorkspaceSizes.terminalClosingHeight { return .close }
         return .size(constrainedTerminalHeight(proposed, availableHeight: availableHeight, trailing: trailing,
                                                interfaceScale: interfaceScale))
     }
 
     static func resolve(size: CGSize, trailing: Bool, terminal: Bool, preferredWidth: CGFloat, preferredHeight: CGFloat,
                         expanded: Bool = false, interfaceScale: CGFloat = 1, rail: Bool = false) -> Self {
-        let placement = trailing ? SidePanelPlacement(areaWidth: size.width, expanded: expanded) : nil
-        let inset = placement?.floats == true ? SidePanelWidth.floatingInset : 0
-        let panelWidth: CGFloat = switch placement {
-        case nil: 0
-        case .beside: SidePanelWidth.clamped(preferredWidth, areaWidth: size.width)
-        case .over: SidePanelWidth.minimum
-        case .sheet: max(0, size.width - SidePanelWidth.sheetPeek - inset)
-        case .inPlace: size.width
-        }
-        let panelFootprint = panelWidth + inset
+        let room = trailing ? SidePanelRoom(areaWidth: size.width, preferredWidth: preferredWidth, expanded: expanded) : nil
+        let placement = room?.placement
         let terminalHeight = terminal ? constrainedTerminalHeight(
             preferredHeight, availableHeight: size.height, trailing: trailing, interfaceScale: interfaceScale
         ) : 0
-        let sessionWidth: CGFloat = switch placement {
-        case nil, .sheet: size.width
-        case .beside: size.width - panelWidth - SidePanelWidth.divider
-        case .over: max(size.width - panelFootprint, SidePanelWidth.conversationShare)
-        case .inPlace: 0
-        }
+        let sessionWidth = room?.conversationWidth ?? size.width
         let railFits = (placement == nil || placement == .beside)
             && SessionRailPlacement.fits(sessionWidth: sessionWidth, panelOpen: trailing)
         let railWidth = rail && railFits ? SessionRailPlacement.width : 0
         return Self(
             chatWidth: sessionWidth - railWidth,
-            trailingWidth: panelWidth,
+            trailingWidth: room?.panelWidth ?? 0,
             upperHeight: max(0, size.height - terminalHeight - (terminal ? 6 : 0)),
             terminalHeight: terminalHeight,
             showsChat: placement != .inPlace,
             railWidth: railWidth,
             railFits: railFits,
             panelPlacement: placement,
-            conversationCover: placement == .over ? max(0, sessionWidth - (size.width - panelFootprint)) : 0,
-            panelInset: inset
+            conversationCover: room?.conversationCover ?? 0,
+            panelInset: room?.inset ?? 0
         )
     }
 
     static func constrainedTerminalHeight(
         _ preferred: CGFloat, availableHeight: CGFloat, trailing: Bool, interfaceScale: CGFloat = 1
     ) -> CGFloat {
-        let available = max(0, availableHeight - 6)
-        let readingHeight = (trailing ? 320.0 : 280.0) * interfaceScale
-        let minimum = TaskWorkspaceSizes.minimumTerminalHeight
-        let upperMinimum = min(readingHeight, max(0, available - minimum))
-        return min(max(minimum, preferred), available - upperMinimum)
-    }
-}
-
-enum SidePanelPlacement: Equatable {
-    case beside
-    case over
-    case sheet
-    case inPlace
-
-    init(areaWidth: CGFloat, expanded: Bool) {
-        if expanded {
-            self = .inPlace
-        } else if areaWidth < SidePanelWidth.conversationInView {
-            self = .sheet
-        } else {
-            self = areaWidth >= SidePanelWidth.besideConversation ? .beside : .over
-        }
-    }
-
-    var floats: Bool { self == .over || self == .sheet }
-}
-
-enum SidePanelWidth {
-    static let minimum: CGFloat = 320
-    static let conversationShare: CGFloat = TaskWorkspaceSizes.minimumConversationWidth
-    static let divider: CGFloat = 6
-    static let closingWidth: CGFloat = 160
-    static let besideConversation: CGFloat = minimum + divider + conversationShare
-    static let conversationInView: CGFloat = minimum + 352 + divider
-    static let floatingInset: CGFloat = ParitySpace.s8
-    static let sheetPeek: CGFloat = ParitySpace.s48
-
-    static func maximum(areaWidth: CGFloat) -> CGFloat {
-        max(minimum, areaWidth - divider - conversationShare)
-    }
-
-    static func clamped(_ width: CGFloat, areaWidth: CGFloat) -> CGFloat {
-        min(max(minimum, width), maximum(areaWidth: areaWidth))
-    }
-
-    static func standard(areaWidth: CGFloat, windowHeight: CGFloat, keepsRail: Bool) -> CGFloat {
-        var width = max(minimum, min(windowHeight * 1.6, areaWidth - 500), min(640, areaWidth - 352))
-        if keepsRail {
-            let besideRail = areaWidth - divider - SessionRailPlacement.minimumBesidePanelWidth
-            if besideRail >= minimum { width = min(width, besideRail) }
-        }
-        return clamped(width, areaWidth: areaWidth)
-    }
-
-    static func width(ratio: Double, areaWidth: CGFloat) -> CGFloat {
-        minimum + CGFloat(min(max(0, ratio), 1)) * (maximum(areaWidth: areaWidth) - minimum)
-    }
-
-    static func ratio(width: CGFloat, areaWidth: CGFloat) -> Double {
-        let room = maximum(areaWidth: areaWidth) - minimum
-        guard room > 0 else { return 0 }
-        return Double((clamped(width, areaWidth: areaWidth) - minimum) / room)
-    }
-
-    static func resolve(_ preferences: TaskWorkspacePreferences, areaWidth: CGFloat, windowHeight: CGFloat,
-                        keepsRail: Bool) -> CGFloat {
-        if let ratio = preferences.panelWidthRatio { return width(ratio: ratio, areaWidth: areaWidth) }
-        if preferences.panelWidth != TaskWorkspaceSizes.defaultPanelWidth {
-            return clamped(preferences.panelWidth, areaWidth: areaWidth)
-        }
-        return standard(areaWidth: areaWidth, windowHeight: windowHeight, keepsRail: keepsRail)
+        TaskWorkspaceSizes.terminalHeight(preferred, available: availableHeight, isBesidePanel: trailing,
+                                          interfaceScale: interfaceScale)
     }
 }
 

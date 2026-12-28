@@ -34,7 +34,7 @@ enum ClaudeDesktopSessionCatalog {
     }
 
     static func defaultRoot(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
-        home.appending(path: "Library/Application Support/Claude/claude-code-sessions", directoryHint: .isDirectory)
+        OtherAppFolders.claude(home: home).appending(path: "claude-code-sessions", directoryHint: .isDirectory)
     }
 
     static func session(from data: Data) -> Session? {
@@ -50,19 +50,12 @@ enum ClaudeDesktopSessionCatalog {
             let folder = ProjectSidebarPresentation.normalizedPath(for: workspace)
             return PathRules.current.isStrictlyInside(folder, folder: base) ? origin : nil
         }
-        func time(of value: Any?) -> Date? {
-            (value as? NSNumber).flatMap { number -> Date? in
-                guard !number.isJSONBoolean, number.doubleValue > 0 else { return nil }
-                return Date(timeIntervalSince1970: number.doubleValue / 1_000)
-            }
-        }
-        func time(_ key: String) -> Date? { time(of: value[key]) }
-        let activity = time("lastActivityAt")
+        func time(_ key: String) -> Date? { Self.time(of: value[key]) }
         let leftAt = value["priorCliSessionLeftAt"] as? [String: Any] ?? [:]
         let earlier = ((value["priorCliSessionIds"] as? [Any]) ?? []).prefix(64).compactMap { item -> EarlierConversation? in
             guard let prior = text(item), UUID(uuidString: prior) != nil, prior.lowercased() != id.lowercased()
             else { return nil }
-            return EarlierConversation(cliSessionID: prior.lowercased(), leftAt: time(of: leftAt[prior]))
+            return EarlierConversation(cliSessionID: prior.lowercased(), leftAt: Self.time(of: leftAt[prior]))
         }
         return Session(
             cliSessionID: id.lowercased(), title: SessionTitleProjection.normalizedProviderTitle(text(value["title"])),
@@ -70,7 +63,7 @@ enum ClaudeDesktopSessionCatalog {
             worktreeName: origin == nil ? nil : (text(value["worktreeName"]) ?? workspace.lastPathComponent),
             branch: origin == nil ? nil : text(value["branch"]),
             model: text(value["model"]), effort: text(value["effort"]), permissionMode: text(value["permissionMode"]),
-            isArchived: (value["isArchived"] as? Bool) == true, lastActivityAt: activity,
+            isArchived: (value["isArchived"] as? Bool) == true, lastActivityAt: time("lastActivityAt"),
             desktopSessionID: text(value["sessionId"]),
             startedFromDesktopSessionID: (value["lineageDetached"] as? Bool) == true ? nil
                 : text((value["spawnedFrom"] as? [String: Any])?["sessionId"]) ?? text(value["forkedFromSessionId"]),
@@ -105,6 +98,11 @@ enum ClaudeDesktopSessionCatalog {
         guard text((value["turnWrapUp"] as? [String: Any])?["needsUser"]) == nil else { return nil }
         if let standing = value["standingAsk"] as? [String: Any] { return text(standing["id"]) }
         return text(value["lastAssistantUuid"])
+    }
+
+    private static func time(of value: Any?) -> Date? {
+        guard let number = value as? NSNumber, !number.isJSONBoolean, number.doubleValue > 0 else { return nil }
+        return Date(timeIntervalSince1970: number.doubleValue / 1_000)
     }
 
     private static func additionalDirectories(_ value: Any?, besides workspace: URL) -> [URL] {

@@ -4,10 +4,20 @@ import WinUI
 
 @MainActor
 enum SidebarHostStyle {
+    static let markWidth: Double = 16
+    static let markLeading = SidebarStyle.labelLeading - SidebarStyle.rowInset - 2
+    static let titleLeading = markLeading + markWidth + 6
+    static let subtitledHeight: Double = 36
+    static let gap: Double = 12
+    private static let connected = ThemeColor(light: UWP.Color(a: 255, r: 0x28, g: 0xCD, b: 0x41),
+                                              dark: UWP.Color(a: 255, r: 0x32, g: 0xD7, b: 0x4B))
+    private static let reconnecting = ThemeColor(light: UWP.Color(a: 255, r: 0xFF, g: 0x95, b: 0x00),
+                                                 dark: UWP.Color(a: 255, r: 0xFF, g: 0x9F, b: 0x0A))
+
     static func color(_ connection: DesktopHostConnectionState) -> ThemeColor {
         switch connection {
-        case .connected: SidebarStyle.green
-        case .reconnecting: SidebarStyle.orange
+        case .connected: connected
+        case .reconnecting: reconnecting
         case .offline: WindowsTheme.tertiaryText
         }
     }
@@ -51,6 +61,8 @@ struct SidebarHostEvents {
     var newTask: @MainActor (DesktopHostID) -> Void = { _ in }
     var newTaskInProject: @MainActor (String, URL) -> Void = { _, _ in }
     var openWindow: @MainActor (String) -> Void = { _ in }
+    var openSettings: @MainActor (String) -> Void = { _ in }
+    var openArchived: @MainActor (String) -> Void = { _ in }
     var remove: @MainActor (String) -> Void = { _ in }
     var settings: @MainActor () -> Void = {}
     var connectAnother: @MainActor () -> Void = {}
@@ -83,11 +95,15 @@ final class SidebarHostHeader {
     var onNewTask: () -> Void = {}
     var onReconnect: () -> Void = {}
     var fillMenu: (MenuFlyout, State) -> Void = { _, _ in }
+    var isFirst = false {
+        didSet { if isFirst != oldValue { spaceAbove() } }
+    }
     private(set) var drawn: State?
+    private var isHovering = false
     private let row = Grid()
     private let header = Button()
     private let mark = Border()
-    private let name = SidebarStyle.label("", size: SidebarStyle.titleFontSize, color: WindowsTheme.text, semibold: true)
+    private let name = SidebarStyle.label("", semibold: true)
     private let dot = Border()
     private let subtitle = SidebarStyle.label("", size: 11, color: WindowsTheme.tertiaryText)
     private let caret = SidebarStyle.glyph("\u{E76C}", size: 8, color: WindowsTheme.secondaryText)
@@ -100,39 +116,43 @@ final class SidebarHostHeader {
 
     init() {
         let words = Grid()
-        SidebarStyle.columns(words, [SidebarStyle.pixels(SidebarStyle.gutterWidth), SidebarStyle.auto, SidebarStyle.auto,
-                                     SidebarStyle.star, SidebarStyle.auto])
+        SidebarStyle.columns(words, [SidebarStyle.pixels(SidebarHostStyle.titleLeading), SidebarStyle.star, SidebarStyle.auto])
+        mark.width = SidebarHostStyle.markWidth
+        mark.horizontalAlignment = .left
         mark.verticalAlignment = .center
+        mark.margin = Thickness(left: SidebarHostStyle.markLeading, top: 0, right: 0, bottom: 0)
         words.children.append(mark)
         let lines = StackPanel()
         lines.verticalAlignment = .center
-        let top = StackPanel()
-        top.orientation = .horizontal
-        top.spacing = 6
+        let top = Grid()
+        top.horizontalAlignment = .left
+        SidebarStyle.columns(top, [SidebarStyle.star, SidebarStyle.auto, SidebarStyle.auto])
         top.children.append(name)
         dot.verticalAlignment = .center
+        dot.margin = Thickness(left: 5, top: 0, right: 0, bottom: 0)
+        try? Grid.setColumn(dot, 1)
         top.children.append(dot)
+        caret.margin = Thickness(left: 5, top: 1, right: 0, bottom: 0)
+        caret.verticalAlignment = .center
+        try? Grid.setColumn(caret, 2)
+        top.children.append(caret)
         lines.children.append(top)
         subtitle.visibility = .collapsed
         lines.children.append(subtitle)
         try? Grid.setColumn(lines, 1)
         words.children.append(lines)
-        caret.margin = Thickness(left: 4, top: 1, right: 0, bottom: 0)
-        caret.verticalAlignment = .center
-        try? Grid.setColumn(caret, 2)
-        words.children.append(caret)
         counts.fontSize = 11
         counts.verticalAlignment = .center
         counts.margin = Thickness(left: 4, top: 0, right: 2, bottom: 0)
-        try? Grid.setColumn(counts, 4)
+        try? Grid.setColumn(counts, 2)
         words.children.append(counts)
 
         SidebarStyle.stylePlain(header)
         header.padding = Thickness(left: 0, top: 0, right: SidebarStyle.rowTrailingPadding, bottom: 0)
-        header.minHeight = SidebarStyle.rowHeight
         header.content = words
+        try? AutomationProperties.setHeadingLevel(header, .level2)
         header.click.addHandler { [weak self] _, _ in self?.onToggle() }
-        row.margin = Thickness(left: SidebarStyle.rowInset, top: 10, right: SidebarStyle.rowInset, bottom: 0)
+        spaceAbove()
         row.children.append(header)
 
         hoverButtons.orientation = .horizontal
@@ -159,6 +179,7 @@ final class SidebarHostHeader {
             self.fillMenu(self.menu, state)
         }
         options.flyout = menu
+        header.contextFlyout = menu
         row.children.append(hoverButtons)
         row.pointerEntered.addHandler { [weak self] _, _ in self?.showHoverButtons(true) }
         row.pointerExited.addHandler { [weak self] _, _ in self?.showHoverButtons(false) }
@@ -167,27 +188,39 @@ final class SidebarHostHeader {
         SidebarStyle.stylePlain(offline)
         offline.margin = Thickness(left: SidebarStyle.rowInset, top: 0, right: SidebarStyle.rowInset, bottom: 0)
         offline.padding = Thickness(left: SidebarStyle.gutterWidth, top: 0, right: 8, bottom: 0)
-        offline.height = 24
+        SidebarStyle.least(SidebarStyle.secondaryLineHeight, of: offline)
         let line = TextBlock()
-        line.fontSize = SidebarStyle.labelFontSize
+        line.fontSize = SidebarStyle.titleFontSize
         line.verticalAlignment = .center
-        let state = Run()
-        state.text = L10n.string("Offline") + " · "
-        state.foreground = WindowsTheme.tertiaryText.brush
-        line.inlines.append(state)
-        let action = Run()
-        action.text = L10n.string("Reconnect")
-        action.foreground = WindowsTheme.secondaryText.brush
-        line.inlines.append(action)
+        for (words, color) in [(L10n.string("Offline"), WindowsTheme.secondaryText), (" · ", WindowsTheme.tertiaryText),
+                               (L10n.string("Reconnect"), WindowsTheme.accentText)] {
+            let run = Run()
+            run.text = words
+            run.foreground = color.brush
+            line.inlines.append(run)
+        }
         offline.content = line
         offline.click.addHandler { [weak self] _, _ in self?.onReconnect() }
         offline.visibility = .collapsed
         view.children.append(offline)
     }
 
+    private func spaceAbove() {
+        row.margin = Thickness(left: SidebarStyle.rowInset, top: isFirst ? SidebarStyle.sectionGap : SidebarHostStyle.gap,
+                               right: SidebarStyle.rowInset, bottom: 0)
+    }
+
     private func showHoverButtons(_ shown: Bool) {
+        isHovering = shown
         hoverButtons.opacity = shown ? 1 : 0
-        counts.opacity = shown ? 0 : 1
+        counts.visibility = shown ? .collapsed : .visible
+        header.padding.right = shown ? SidebarStyle.hoverButtonsRoom : SidebarStyle.rowTrailingPadding
+        name.foreground = (shown ? WindowsTheme.text : WindowsTheme.secondaryText).brush
+        drawCaret()
+    }
+
+    private func drawCaret() {
+        SidebarStyle.showCaret(caret, isCollapsed: drawn?.isCollapsed == true, isHovering: isHovering)
     }
 
     func show(_ state: State) {
@@ -195,7 +228,7 @@ final class SidebarHostHeader {
         let before = drawn
         drawn = state
         if before?.os != state.os || before?.host != state.host {
-            let glyph = SidebarStyle.glyph(SidebarHostStyle.glyph(state.host, os: state.os), size: 14,
+            let glyph = SidebarStyle.glyph(SidebarHostStyle.glyph(state.host, os: state.os), size: 11,
                                            color: WindowsTheme.secondaryText)
             glyph.horizontalAlignment = .center
             glyph.verticalAlignment = .center
@@ -206,16 +239,21 @@ final class SidebarHostHeader {
         subtitle.visibility = state.subtitle == nil ? .collapsed : .visible
         dot.child = state.connection.map { SidebarHostStyle.dot($0) }
         dot.visibility = state.connection == nil ? .collapsed : .visible
-        caret.visibility = state.isCollapsed ? .visible : .collapsed
-        counts.inlines.clear()
-        if state.attention > 0 { appendCount(state.attention, color: SidebarStyle.orange, gap: false) }
-        if state.unread > 0 { appendCount(state.unread, color: WindowsTheme.accent, gap: state.attention > 0) }
-        counts.visibility = state.attention > 0 || state.unread > 0 ? .visible : .collapsed
+        SidebarStyle.least(state.subtitle == nil ? SidebarStyle.headerHeight : SidebarHostStyle.subtitledHeight, of: header)
+        drawCaret()
+        let needsAttention = state.attention > 0
+        let count = state.connection == .connected ? (needsAttention ? state.attention : state.unread) : 0
+        counts.text = count > 0 ? "\(count)" : ""
+        counts.fontWeight = UWP.FontWeight(weight: needsAttention ? 600 : 400)
+        counts.foreground = (needsAttention ? SidebarStyle.orange : WindowsTheme.secondaryText).brush
         newTask.visibility = state.offersNewTask ? .visible : .collapsed
-        offline.visibility = state.connection == .offline ? .visible : .collapsed
+        options.visibility = state.host == .local ? .collapsed : .visible
+        offline.visibility = state.connection == .offline && !state.isCollapsed ? .visible : .collapsed
 
         var spoken = [state.title] + (state.subtitle.map { [$0] } ?? [])
-        if let connection = state.connection { spoken.append(SidebarHostStyle.connectionName(connection)) }
+        if state.subtitle == nil, let connection = state.connection {
+            spoken.append(SidebarHostStyle.connectionName(connection))
+        }
         if state.attention > 0 { spoken.append(L10n.format("%lld need attention", state.attention)) }
         if state.unread > 0 { spoken.append(L10n.format("%lld unread", state.unread)) }
         let label = spoken.joined(separator: ", ")
@@ -231,23 +269,6 @@ final class SidebarHostHeader {
         let reconnectName = L10n.format("Reconnect to %@", state.title)
         try? AutomationProperties.setName(offline, reconnectName)
     }
-
-    private func appendCount(_ count: Int, color: ThemeColor, gap: Bool) {
-        if gap {
-            let gap = Run()
-            gap.text = "  "
-            counts.inlines.append(gap)
-        }
-        let mark = Run()
-        mark.text = "\u{25CF} "
-        mark.fontSize = 7
-        mark.foreground = color.brush
-        counts.inlines.append(mark)
-        let number = Run()
-        number.text = "\(count)"
-        number.foreground = WindowsTheme.secondaryText.brush
-        counts.inlines.append(number)
-    }
 }
 
 @MainActor
@@ -257,20 +278,30 @@ final class SidebarHostSection {
     let header = SidebarHostHeader()
     let body: SidebarTaskBody
     let hasActions: Bool
+    private let empty = SidebarStyle.label("", size: SidebarStyle.titleFontSize)
 
     init(id: String, actions: TaskActions?, disclosure: SidebarDisclosureStore) {
         self.id = id
         hasActions = actions != nil
-        body = SidebarTaskBody(actions: actions, disclosure: disclosure, managesProjects: false)
+        body = SidebarTaskBody(actions: actions, disclosure: disclosure, managesProjects: false,
+                               isUnderHost: true)
         view.children.append(header.view)
         view.children.append(body.view)
+        empty.margin = Thickness(left: SidebarStyle.rowInset + SidebarStyle.gutterWidth, top: 6, right: 8, bottom: 6)
+        view.children.append(empty)
     }
 
-    func show(_ state: SidebarHostHeader.State, body drawing: SidebarTaskBody.Drawing) {
+    var visibleLists: [SidebarList] { body.view.visibility == .visible ? body.visibleLists : [] }
+
+    func show(_ state: SidebarHostHeader.State, body drawing: SidebarTaskBody.Drawing, isSearching: Bool) {
         header.show(state)
-        body.view.visibility = state.isCollapsed ? .collapsed : .visible
+        body.view.visibility = state.isCollapsed && !isSearching ? .collapsed : .visible
         body.view.opacity = state.connection == .offline ? 0.55 : 1
+        let hasRows = drawing.layout.chats != nil || !drawing.layout.sections.isEmpty || !drawing.layout.states.isEmpty
+        empty.text = L10n.string(isSearching ? "No matching tasks." : "No tasks yet")
+        empty.visibility = state.isCollapsed || hasRows ? .collapsed : .visible
+        empty.opacity = body.view.opacity
         body.offersNewTask = state.offersNewTask
-        body.draw(drawing)
+        body.draw(drawing, filtering: isSearching)
     }
 }

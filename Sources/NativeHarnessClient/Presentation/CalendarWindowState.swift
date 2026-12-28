@@ -14,14 +14,17 @@ final class CalendarWindowState {
     private(set) var today: Date
     @ObservationIgnored let daysViewer = UUID()
     @ObservationIgnored let upcomingViewer = UUID()
-    @ObservationIgnored let calendar: Calendar
+    @ObservationIgnored private let setCalendar: Calendar?
     @ObservationIgnored private let now: () -> Date
 
     static let upcomingDays = 7
 
-    init(calendar: Calendar = .autoupdatingCurrent, now: @escaping () -> Date = { Date() }) {
-        self.calendar = calendar
+    var calendar: Calendar { setCalendar ?? .autoupdatingCurrent }
+
+    init(calendar setCalendar: Calendar? = nil, now: @escaping () -> Date = { Date() }) {
+        self.setCalendar = setCalendar
         self.now = now
+        let calendar = setCalendar ?? .autoupdatingCurrent
         anchor = calendar.startOfDay(for: now())
         today = calendar.startOfDay(for: now())
     }
@@ -58,7 +61,7 @@ final class CalendarWindowState {
         return [DateInterval(start: min(shown.start, upcoming.start), end: max(shown.end, upcoming.end))]
     }
 
-    var showsToday: Bool { range.contains(today) }
+    var showsToday: Bool { shows(today) }
 
     func move(_ steps: Int) {
         anchor = calendar.date(byAdding: span == .day ? .day : .weekOfYear, value: steps, to: anchor) ?? anchor
@@ -74,12 +77,19 @@ final class CalendarWindowState {
         self.span = span
     }
 
+    func reveal(_ event: CalendarEvent) {
+        if !event.overlaps(range) { show(event.start, as: span) }
+        selection = event.id
+    }
+
     func noteDayChanged() {
         let start = calendar.startOfDay(for: now())
         guard start != today else { return }
-        if range.contains(today) && !range.contains(start) { anchor = start }
+        if shows(today) && !shows(start) { anchor = start }
         today = start
     }
+
+    private func shows(_ day: Date) -> Bool { range.start <= day && day < range.end }
 
     func reset() {
         today = calendar.startOfDay(for: now())

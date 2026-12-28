@@ -2,6 +2,7 @@ import Foundation
 import Observation
 import UWP
 import WinUI
+import YardletRemote
 
 @MainActor
 final class RemoteConnectionBanner {
@@ -66,7 +67,7 @@ final class RemoteConnectionBanner {
         generation += 1
         let current = generation
         let (connection, reason) = withObservationTracking {
-            (model.connection, model.closingReason)
+            (model.connection, model.closingReason ?? model.connectionFailure)
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self, self.generation == current else { return }
@@ -83,7 +84,7 @@ final class RemoteConnectionBanner {
         mark.glyph = removes ? ConversationStyle.Glyph.error : ConversationStyle.Glyph.warning
         action.content = removes ? L10n.string("Remove") : L10n.string("Try Again")
         try? AutomationProperties.setName(action, removes ? L10n.format("Remove %@", model.name) : L10n.string("Try Again"))
-        log.write("remote banner: \(text)")
+        log.write("remote banner: \(QAEventLog.masked(text))")
     }
 
     private static func text(_ connection: RemoteHostModel.Connection, reason: String?, host: String) -> String? {
@@ -92,6 +93,7 @@ final class RemoteConnectionBanner {
             switch reason {
             case "disabled": return L10n.format("%@ turned off remote connections.", host)
             case "quitting": return L10n.format("Yardlet on %@ quit.", host)
+            case RemoteRelayClient.proxyWantsSignIn: return RemoteHostDirectory.PairingFailure.proxyWantsSignIn(host).message
             default: return L10n.format("Can't reach %@. It may be off or asleep.", host)
             }
         case .removed:
@@ -104,7 +106,7 @@ final class RemoteConnectionBanner {
 
     private func act() {
         if removes {
-            log.write("remote forget: \(model.name)")
+            log.write("remote forget: \(QAEventLog.masked(model.name))")
             let directory = directory, id = model.id
             onRemove()
             Task { await directory.forget(id) }

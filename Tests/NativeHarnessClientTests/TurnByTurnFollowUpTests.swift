@@ -69,6 +69,25 @@ import XCTest
         XCTAssertEqual(userLines(model, task), ["Build the site", "Then deploy it", "And post the link"])
     }
 
+    func testTwoAnswersToOneApprovalReachTheRuntimeOnceWithoutAnError() async throws {
+        let (adapter, _, model, task) = try await makeFixture("Answers")
+        await model.send(HarnessUserInput(text: "Build the site"), to: task)
+        await adapter.emit(.permissionRequested(
+            PermissionRequest(id: "ask", title: "Run", detail: nil, command: "make site")))
+        try await waitUntil { model.transcriptBySessionID[task.id]?.permissionState(of: "ask") == .pending }
+
+        async let here = model.respond(to: "ask", decision: .allow, in: task)
+        async let elsewhere = model.respond(to: "ask", decision: .deny, in: task)
+        let first = await [here, elsewhere]
+        XCTAssertEqual(first.filter { $0 }.count, 1)
+        let late = await model.respond(to: "ask", decision: .deny, in: task)
+        XCTAssertFalse(late)
+        let answers = await adapter.answers
+        XCTAssertEqual(answers.count, 1)
+        XCTAssertNil(model.errorBySessionID[task.id])
+        XCTAssertNotEqual(model.transcriptBySessionID[task.id]?.permissionState(of: "ask"), .pending)
+    }
+
     func testStopAndSendInterruptsTurnMovesChosenItemFirstAndStartsItWhenReady() async throws {
         let (adapter, _, model, task) = try await makeFixture("StopAndSend")
 
@@ -156,6 +175,141 @@ import XCTest
         XCTAssertEqual(sent, ["Initial", "First queued"])
     }
 
+    func testAMessageArrivingWhileATurnStartsWaitsForItInEitherOrder() async throws {
+        for reportFirst in [false, true] {
+            let (adapter, _, model, task) = try await makeFixture("StartTogether\(reportFirst)")
+            let report = TaskMessage(senderID: UUID().uuidString, senderName: "Child", body: "Report")
+            let sendReport = { @MainActor in _ = await model.deliverTaskMessage(report, to: task) }
+            let sendPersons = { @MainActor in await model.sendPersonsMessage(HarnessUserInput(text: "Question"), to: task) }
+
+            await adapter.holdSends()
+            let first = Task { if reportFirst { await sendReport() } else { await sendPersons() } }
+            try await waitUntil { await adapter.starts == 1 }
+            if reportFirst { await sendPersons() } else { await sendReport() }
+            XCTAssertEqual(model.followUps.queue(for: task.id).count, 1)
+            await adapter.releaseSends()
+            await first.value
+
+            let sent = await adapter.sent
+            XCTAssertEqual(sent.count, 1)
+            XCTAssertEqual(sent.first?.contains(reportFirst ? "Report" : "Question"), true)
+            XCTAssertNil(model.errorBySessionID[task.id])
+            XCTAssertFalse(model.followUps.isTurnStarting(task.id))
+
+            await adapter.emit(.turnCompleted)
+            await adapter.emit(.sessionStatusChanged(.ready))
+            try await waitUntil { await adapter.sent.count == 2 }
+            let last = await adapter.sent.last
+            XCTAssertEqual(last?.contains(reportFirst ? "Question" : "Report"), true)
+            try await waitUntil { model.followUps.queue(for: task.id).isEmpty }
+        }
+    }
+
+    func testAMessageHeldByAStartThatFailsIsSentByItself() async throws {
+        let (adapter, _, model, task) = try await makeFixture("StartFails")
+        await adapter.holdSends()
+        let first = Task { await model.sendPersonsMessage(HarnessUserInput(text: "First"), to: task) }
+        try await waitUntil { await adapter.starts == 1 }
+        await model.sendPersonsMessage(HarnessUserInput(text: "Second"), to: task, fromRemote: true)
+        await adapter.failNextSend()
+        await adapter.releaseSends()
+        await first.value
+        try await waitUntil { await adapter.sent == ["Second"] }
+        try await waitUntil { model.followUps.queue(for: task.id).isEmpty && !model.followUps.isTurnStarting(task.id) }
+    }
+
+    func testAPersonsMessageThatDidNotStartStandsInTheBoxAgain() async throws {
+        let (adapter, _, model, task) = try await makeFixture("GivenBack")
+        let draft = model.composerDrafts.tasks.draft(for: task.id)
+        await adapter.failNextSend()
+        await model.sendPersonsMessage(HarnessUserInput(text: "First"), to: task)
+        XCTAssertEqual(draft.text, "First")
+        XCTAssertEqual(userLines(model, task), [], "The message stands in the box and not in the conversation too")
+        XCTAssertNotNil(draft.notice)
+        XCTAssertNil(model.errorBySessionID[task.id], "The message box says it, and nothing else does")
+        XCTAssertTrue(model.followUps.queue(for: task.id).isEmpty)
+        let failed = try XCTUnwrap(model.store.sessions.first)
+        await model.retryTurn("", in: failed)
+        let retried = await adapter.starts
+        XCTAssertEqual(retried, 1)
+
+        draft.clear()
+        await model.sendPersonsMessage(HarnessUserInput(text: "First"), to: failed)
+        let sent = await adapter.sent
+        XCTAssertEqual(sent, ["First"])
+        XCTAssertEqual(userLines(model, task), ["First"])
+        XCTAssertFalse((model.transcriptBySessionID[task.id] ?? []).contains { $0.isUnsent == true })
+        XCTAssertEqual(draft.text, "")
+    }
+
+    func testAMessageThatCameBackLeavesTheTurnBeforeAsItEnded() async throws {
+        let (adapter, _, model, task) = try await makeFixture("GivenBackAfter")
+        let draft = model.composerDrafts.tasks.draft(for: task.id)
+        await model.sendPersonsMessage(HarnessUserInput(text: "First"), to: task)
+        await adapter.emit(.turnCompleted)
+        await adapter.emit(.sessionStatusChanged(.ready))
+        try await waitUntil {
+            model.store.sessions.first?.status == .ready && model.store.sessions.first?.completionState == .completed
+        }
+        let entries = model.transcriptBySessionID[task.id] ?? []
+        await adapter.failNextSend()
+        await model.sendPersonsMessage(HarnessUserInput(text: "Second"), to: try XCTUnwrap(model.store.sessions.first))
+        XCTAssertEqual(draft.text, "Second")
+        XCTAssertNotNil(draft.notice)
+        XCTAssertNil(model.errorBySessionID[task.id])
+        XCTAssertEqual((model.transcriptBySessionID[task.id] ?? []).map(\.id), entries.map(\.id))
+        XCTAssertEqual(model.store.sessions.first?.status, .ready)
+        XCTAssertEqual(model.store.sessions.first?.completionState, .completed)
+    }
+
+    func testAMessageThatDidNotStartWaitsInTheQueueWhenTheBoxIsInUse() async throws {
+        let (adapter, _, model, task) = try await makeFixture("GivenBackBeside")
+        let draft = model.composerDrafts.tasks.draft(for: task.id)
+        await adapter.holdSends()
+        let first = Task { await model.sendPersonsMessage(HarnessUserInput(text: "First"), to: task) }
+        try await waitUntil { await adapter.starts == 1 }
+        draft.text = "Typed meanwhile"
+        await adapter.failNextSend()
+        await adapter.releaseSends()
+        await first.value
+        XCTAssertEqual(draft.text, "Typed meanwhile")
+        XCTAssertEqual(userLines(model, task), [])
+        XCTAssertEqual(model.followUps.queue(for: task.id).map(\.draft.text), ["First"])
+        XCTAssertEqual(model.followUps.queue(for: task.id).map(\.state), [.failed])
+    }
+
+    func testRetrySendsTheWordsOfAMessageThatNeverLeft() async throws {
+        let (adapter, _, model, task) = try await makeFixture("RetryUnsent")
+        await adapter.failNextSend()
+        await model.send(HarnessUserInput(text: "Fix the check"), to: task)
+        XCTAssertEqual(userLines(model, task), ["Fix the check"])
+        XCTAssertEqual(model.composerDrafts.tasks.draft(for: task.id).text, "")
+        await model.retryTurn("", in: try XCTUnwrap(model.store.sessions.first))
+        let sent = await adapter.sent
+        XCTAssertEqual(sent, ["Fix the check"])
+        XCTAssertEqual(userLines(model, task), ["Fix the check"])
+    }
+
+    func testAReplyCountsAsSentWhenItsMessageIsTaken() async throws {
+        let (adapter, _, model, task) = try await makeFixture("Taken")
+        let draft = model.composerDrafts.tasks.draft(for: task.id)
+        var taken = 0
+        draft.text = "Look at this"
+        draft.attachments = [.localImage(URL(filePath: "/tmp/missing-\(UUID().uuidString).png"))]
+        await model.sendDraft(of: task, taken: { taken += 1 })?.value
+        XCTAssertEqual(taken, 0, "A file that can't be read keeps the message in the box")
+        XCTAssertEqual(draft.text, "Look at this")
+        XCTAssertNotNil(draft.notice)
+
+        draft.attachments = []
+        let sending = model.sendDraft(of: task, taken: { taken += 1 })
+        XCTAssertEqual(taken, 1)
+        await sending?.value
+        XCTAssertEqual(taken, 1)
+        let sent = await adapter.sent
+        XCTAssertEqual(sent, ["Look at this"])
+    }
+
     private func userLines(_ model: AppModel, _ task: SessionRecord) -> [String] {
         (model.transcriptBySessionID[task.id] ?? []).compactMap { entry in
             if case let .user(text, _) = entry.content { return text }
@@ -169,6 +323,11 @@ private actor TurnRecordingAdapter: HarnessAdapter {
     private let emitReadyOnInterrupt: Bool
     private let suspendInterrupt: Bool
     private var interruptGate: CheckedContinuation<Void, Never>?
+    private var sendGate: CheckedContinuation<Void, Never>?
+    private var holdsSends = false
+    private var failsNextSend = false
+    private(set) var starts = 0
+    private(set) var answers: [PermissionDecision] = []
     private(set) var sent: [String] = []
     private(set) var interrupts = 0
     private var session: HarnessSessionHandle?
@@ -183,6 +342,16 @@ private actor TurnRecordingAdapter: HarnessAdapter {
     func resumeInterrupt() {
         interruptGate?.resume()
         interruptGate = nil
+    }
+
+    func holdSends() { holdsSends = true }
+
+    func failNextSend() { failsNextSend = true }
+
+    func releaseSends() {
+        holdsSends = false
+        sendGate?.resume()
+        sendGate = nil
     }
 
     func probeRuntime() async throws -> HarnessRuntimeDescriptor {
@@ -204,7 +373,16 @@ private actor TurnRecordingAdapter: HarnessAdapter {
                                                             initialPrompt: nil))
     }
 
-    func send(_ prompt: String, to session: HarnessSessionHandle) async throws { sent.append(prompt) }
+    func send(_ prompt: String, to session: HarnessSessionHandle) async throws {
+        starts += 1
+        if holdsSends { await withCheckedContinuation { sendGate = $0 } }
+        if failsNextSend {
+            failsNextSend = false
+            throw HarnessAdapterError.capabilityUnavailable("The turn did not start")
+        }
+        sent.append(prompt)
+    }
+
     func interrupt(_ session: HarnessSessionHandle) async throws {
         interrupts += 1
         if suspendInterrupt {
@@ -216,7 +394,10 @@ private actor TurnRecordingAdapter: HarnessAdapter {
         }
     }
     func respond(to permissionRequestID: String, decision: PermissionDecision,
-                 in session: HarnessSessionHandle) async throws {}
+                 in session: HarnessSessionHandle) async throws {
+        answers.append(decision)
+        await Task.yield()
+    }
 
     func events(for session: HarnessSessionHandle) async -> AsyncStream<HarnessEventEnvelope> {
         let stream = AsyncStream<HarnessEventEnvelope>.makeStream()

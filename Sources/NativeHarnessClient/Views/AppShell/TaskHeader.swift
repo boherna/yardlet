@@ -199,7 +199,7 @@ struct TaskOtherPullRequests: View {
                     Button(TaskPullRequestBadge(pullRequest).menuTitle) { onOpen(pullRequest.url) }
                 }
             } label: {
-                TaskHeaderMoreLabel(count: rest.count, isShort: isShort)
+                TaskHeaderMoreLabel(text: isShort ? "+\(rest.count)" : L10n.format("and %lld more", rest.count))
             }
             .menuStyle(.button)
             .buttonStyle(.plain)
@@ -213,14 +213,13 @@ struct TaskOtherPullRequests: View {
 }
 
 struct TaskHeaderMoreLabel: View {
-    let count: Int
+    let text: String
     var compact = false
-    var isShort = false
     @Environment(\.yardletInterfaceScale) private var interfaceScale
 
     var body: some View {
         HStack(spacing: ParitySpace.s4) {
-            Text(isShort ? "+\(count)" : L10n.format("and %lld more", count))
+            Text(text)
                 .font(.parity(.caption, scale: interfaceScale))
             Image(systemName: "chevron.down")
                 .font(.system(size: (compact ? 8 : 8.5) * interfaceScale, weight: .semibold))
@@ -253,22 +252,22 @@ struct TaskServersLink: View {
                 .buttonStyle(.plain)
                 .onHover { isHovered = $0 }
                 .parityPointer()
-                .help(help)
-                .accessibilityLabel(L10n.format("Open %@ in this task's browser", first.address))
+                .help(TaskServerWords.help(servers))
+                .accessibilityLabel(TaskServerWords.opening(first))
                 .accessibilityAddTraits(.isLink)
-            if listsOthers, servers.count > 1 {
+            if listsOthers, let others = TaskServerWords.others(than: servers) {
                 Menu {
                     ForEach(servers, id: \.port) { server in
-                        Button(Self.line(server)) { onOpen(server) }
+                        Button(TaskServerWords.line(server)) { onOpen(server) }
                     }
                 } label: {
-                    TaskHeaderMoreLabel(count: servers.count - 1, compact: compact)
+                    TaskHeaderMoreLabel(text: others, compact: compact)
                 }
                 .menuStyle(.button)
                 .buttonStyle(.plain)
                 .menuIndicator(.hidden)
                 .parityPointer()
-                .help(help)
+                .help(TaskServerWords.help(servers))
                 .accessibilityLabel(L10n.string("This task's servers"))
             }
         }
@@ -286,15 +285,6 @@ struct TaskServersLink: View {
         }
         .foregroundStyle(isHovered ? .primary : .secondary)
         .contentShape(Rectangle())
-    }
-
-    private var help: String {
-        let lines = servers.map { "\(Self.line($0)) (PID \($0.processID))" }
-        return (lines + [L10n.string("Opens in this task's browser")]).joined(separator: "\n")
-    }
-
-    static func line(_ server: TaskServerPort) -> String {
-        server.processName.isEmpty ? server.address : "\(server.address) · \(server.processName)"
     }
 }
 

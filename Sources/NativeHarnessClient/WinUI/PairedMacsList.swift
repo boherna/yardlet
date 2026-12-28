@@ -10,8 +10,10 @@ final class PairedMacsList {
     var onOpen: ((String) -> Void)?
     var onRemove: ((String) -> Void)?
 
+    private static let symbolWidth: Double = 28
     private let directory: RemoteHostDirectory
     private let log: QAEventLog
+    private var shown: [RemoteSavedHost] = []
 
     init(directory: RemoteHostDirectory, log: QAEventLog) {
         self.directory = directory
@@ -19,9 +21,13 @@ final class PairedMacsList {
     }
 
     func show(_ hosts: [RemoteSavedHost]) {
+        guard hosts != shown else { return }
+        shown = hosts
+        let held = KeptKeyboard(in: view)
+        defer { held?.restore(in: view) }
         view.children.clear()
         guard !hosts.isEmpty else { return }
-        view.children.append(SettingsGroup.groupTitle(L10n.string("Paired Macs")))
+        view.children.append(SettingsGroup.groupTitle(L10n.string("Paired computers")))
         let group = SettingsGroup()
         let now = Date()
         for host in hosts {
@@ -32,12 +38,15 @@ final class PairedMacsList {
             buttons.spacing = 8
             let remove = SettingsGroup.button(L10n.string("Remove…")) { [weak self] in self?.confirmRemoval(of: host) }
             try? AutomationProperties.setName(remove, L10n.format("Remove %@", host.name))
+            KeptKeyboard.name(remove, "remove \(host.id)")
             buttons.children.append(remove)
             let open = SettingsGroup.button(L10n.string("Open")) { [weak self] in self?.onOpen?(host.id) }
             try? AutomationProperties.setName(open, L10n.format("Open %@", host.name))
+            KeptKeyboard.name(open, "open \(host.id)")
             buttons.children.append(open)
             let (row, _) = SettingsGroup.row(title: host.name, description: seen, control: buttons)
-            group.append(row)
+            let marked = RemoteDeviceMark.beside(row, RemoteDeviceMark.computer, size: 14, width: Self.symbolWidth)
+            group.append(marked, padding: 8, separatorInset: Self.symbolWidth + RemoteDeviceMark.spacing)
         }
         view.children.append(group.view)
     }
@@ -48,10 +57,10 @@ final class PairedMacsList {
         dialog.content = L10n.string("Its window closes and this computer forgets it. When it can be reached now, it forgets this computer too; otherwise remove this computer in its Settings › Remote.")
         dialog.primaryButtonText = L10n.string("Remove")
         dialog.closeButtonText = L10n.string("Cancel")
-        dialog.xamlRoot = view.xamlRoot
+        dialog.place(over: view.xamlRoot)
         Task {
             guard let result = try? await dialog.showAsync()?.get(), result == .primary else { return }
-            log.write("remote host removed: \(host.name)")
+            log.write("remote host removed: \(QAEventLog.masked(host.name))")
             onRemove?(host.id)
             await directory.forget(host.id)
         }

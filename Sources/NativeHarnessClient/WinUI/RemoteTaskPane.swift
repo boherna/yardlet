@@ -8,30 +8,77 @@ import YardletRemote
 @MainActor
 final class RemoteTaskPane {
     let view = Grid()
+    var openTask: @MainActor (String) -> Void = { _ in }
+    var openDetail: @MainActor (TaskSideDetail) -> Void = { _ in }
+    var openLink = OpenLink()
+    private let agentControls = TaskAgentControls()
     private let model: RemoteHostModel
     private let drafts: RemoteComposerDrafts
     private let log: QAEventLog
-    private let timeline = ConversationTimeline()
+    private let timeline = ConversationTimeline(fadesTop: true)
     private let composer: RemoteComposer
     private let notices = StackPanel()
+    private var accountMove: AccountMoveLine?
+    private var missingFolder: FolderMissingLine?
+    private var providerLines: ProviderNoticeLines?
     private let refusal = TextBlock()
+    private let reading = ConversationStyle.text("", size: 12, tone: .secondary)
     private var taskID: String?
     private var generation = 0
+    private let pace = RedrawPace()
     private var shownNotices: RemoteTaskNotices??
     private var offersRetry: Bool?
     private var offersEdit: Bool?
+    private var offersRestore = false
+    private var offersSuggestions: SuggestionPlace?
+    private var offersAgents: AgentPlace?
     private var offersAnswerWhileWorking: Bool?
+    private var offersLinks: LinkPlace?
     private var loggedAnswer: String?
+    private var isPaused = false
+    private var missedDrawing = false
+    private lazy var covered = CoveredColumn(in: view, under: [timeline.view])
+
+    struct OpenLink {
+        var task: @MainActor (TaskLink, TaskLinkPlace?) -> Void = { _, _ in }
+        var file: @MainActor (URL) -> Void = { _ in }
+        var web: @MainActor (URL) -> Void = { _ in }
+        var changes: @MainActor (String) -> Void = { _ in }
+        var page: @MainActor (URL) -> Void = { _ in }
+        var hostPage: @MainActor (URL) -> Void = { _ in }
+    }
+
+    private struct LinkPlace: Equatable {
+        let files: Bool
+        let changes: Bool
+        let pages: Bool
+    }
+
+    private struct SuggestionPlace: Equatable {
+        let taskID: String
+        let options: Bool
+    }
+
+    private struct AgentPlace: Equatable {
+        let taskID: String
+        let subtasks: Bool
+    }
 
     private struct Shown {
         let conversation: RemoteConversationModel
         let presentation: ConversationPresentation
         let task: RemoteTask?
         let error: String?
+        let reading: String?
         let retries: Bool
         let edits: Bool
+        let restores: Bool
         let answersWhileWorking: Bool
+        let suggestionOptions: Bool
+        let subtasks: Bool
         let limit: TaskProviderNotices?
+        let links: LinkPlace
+        let handedOver: String?
     }
 
     init(model: RemoteHostModel, drafts: RemoteComposerDrafts, log: QAEventLog) {
@@ -40,11 +87,17 @@ final class RemoteTaskPane {
         self.log = log
         composer = RemoteComposer(model: model, drafts: drafts, log: log)
         make()
+        findDoor.open = { [weak self] in _ = self?.openFind() }
     }
 
     var windowHandle: () -> UInt64 {
         get { composer.windowHandle }
         set { composer.windowHandle = newValue }
+    }
+
+    func setCover(_ width: Double) {
+        covered.width = width
+        timeline.cover = width
     }
 
     private func make() {
@@ -68,13 +121,27 @@ final class RemoteTaskPane {
         WindowsTheme.conversationColumn(refusal, top: 8)
         refusal.visibility = .collapsed
         above.children.append(refusal)
+        WindowsTheme.conversationColumn(reading, top: 8)
+        reading.visibility = .collapsed
+        above.children.append(reading)
         try? Grid.setRow(above, 1)
         view.children.append(above)
         try? Grid.setRow(composer.view, 2)
         view.children.append(composer.view)
 
+        timeline.docksPlan = true
+        timeline.speaks = true
         timeline.respond = { [weak self] request, response in self?.answer(request, response) }
+        timeline.stillAsks = { [model] id, byRequest in
+            guard let task = model.task(id) else { return false }
+            return !byRequest || task.attention == .waiting
+                || task.indicator == .awaitingApproval || task.indicator == .needsInput
+        }
         timeline.confirmAnswer = { [weak self] _, response in await self?.confirm(response) ?? false }
+        timeline.loadLineDetail = { [weak self] itemID in
+            guard let self, let taskID = self.taskID else { return }
+            self.model.loadDetail(taskID, itemID: itemID)
+        }
         timeline.loadEarlier = { [weak self] in
             guard let self, let taskID = self.taskID else { return }
             self.model.loadOlder(taskID)
@@ -89,7 +156,44 @@ final class RemoteTaskPane {
         follow()
     }
 
+    func setPaused(_ paused: Bool) {
+        guard paused != isPaused else { return }
+        isPaused = paused
+        if !paused, missedDrawing { follow() }
+        timeline.isPaused = paused
+        composer.isPaused = paused
+    }
+
+    func rest() {
+        timeline.rememberPlace()
+        composer.leaveTask()
+        setPaused(true)
+    }
+
+    func focus() { composer.focus() }
+
+    func emphasize(_ emphasis: ComposerCard.Emphasis) { composer.emphasize(emphasis) }
+
+    var suggestions: TaskSuggestionActions? { timeline.suggestions }
+    var taskLinks: ConversationLinks { timeline.links }
+
+    var findDoor: ConversationFindDoor { timeline.findDoor }
+
+    func openFind() -> Bool {
+        timeline.openFind { [weak self] in self?.composer.focus() }
+    }
+
+    func findNext(backward: Bool) -> Bool {
+        timeline.findNext(backward: backward)
+    }
+
     private func follow() {
+        missedDrawing = isPaused && taskID != nil
+        guard !missedDrawing else { return }
+        pace.draw { draw() }
+    }
+
+    private func draw() {
         generation += 1
         let current = generation
         guard let taskID else {
@@ -97,25 +201,30 @@ final class RemoteTaskPane {
             return
         }
         let shown = withObservationTracking {
-            model.conversations[taskID].map { conversation in
+            _ = CodexQuestionSkips.shared.itemIDs
+            return model.conversations[taskID].map { conversation in
                 Shown(conversation: conversation, presentation: conversation.presentation, task: model.task(taskID),
                       error: model.commandError,
+                      reading: model.files.reading.map { L10n.format("Reading %@ from %@…", $0, model.name) },
                       retries: model.offersRetry(in: conversation, isEditing: drafts.edits[taskID] != nil),
-                      edits: model.taskControls,
+                      edits: model.taskControls, restores: model.offersFileRewind,
                       answersWhileWorking: model.nextSteps && model.isConnected,
-                      limit: model.limitNotices(for: conversation))
+                      suggestionOptions: model.offersSuggestionOptions, subtasks: model.offersSubtasks,
+                      limit: model.limitNotices(for: conversation), links: linkPlace,
+                      handedOver: model.browser.taskID == taskID ? model.browser.watchedTab?.requestId : nil)
             }
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self, self.generation == current else { return }
-                self.follow()
+                self.pace.drawSoon { [weak self] in self?.follow() }
             }
         }
         guard let shown else {
             timeline.show(nil, conversationID: taskID)
             return
         }
-        let conversation = shown.conversation, presentation = shown.presentation, task = shown.task
+        let conversation = shown.conversation, task = shown.task
+        let presentation = shown.handedOver.map { shown.presentation.withoutRequest($0) } ?? shown.presentation
         let error = shown.error
         if shown.retries != offersRetry {
             offersRetry = shown.retries
@@ -124,9 +233,11 @@ final class RemoteTaskPane {
                 timeline.answerQuestion = { [weak self] turnID, answer in
                     self?.answerQuestion(turnID, answer, whileWorking: false)
                 }
+                timeline.implementPlan = { [weak self] turnID, _ in self?.implementPlan(turnID) }
             } else {
                 timeline.retry = nil
                 timeline.answerQuestion = nil
+                timeline.implementPlan = nil
             }
         }
         if shown.answersWhileWorking != offersAnswerWhileWorking {
@@ -139,31 +250,111 @@ final class RemoteTaskPane {
                 timeline.answerQuestionWhileWorking = nil
             }
         }
+        let suggestions = SuggestionPlace(taskID: conversation.taskID, options: shown.suggestionOptions)
+        if suggestions != offersSuggestions {
+            offersSuggestions = suggestions
+            timeline.suggestions = model.suggestionActions(in: conversation) { [weak self] id in
+                self?.openTask(id.uuidString)
+            }
+        }
+        let agents = AgentPlace(taskID: conversation.taskID, subtasks: shown.subtasks)
+        if agents != offersAgents {
+            offersAgents = agents
+            timeline.agents = agentActions(agents)
+        }
+        if shown.links != offersLinks {
+            offersLinks = shown.links
+            timeline.links = links(shown.links)
+        }
         if shown.edits != offersEdit {
             offersEdit = shown.edits
             if shown.edits {
                 timeline.editMessage = { [weak self] turn in self?.beginEdit(turn) }
+                timeline.fork = { [weak self] turn in
+                    guard let self, let taskID = self.taskID else { return }
+                    self.model.fork(taskID, turnID: turn.id)
+                }
             } else {
                 timeline.editMessage = nil
+                timeline.fork = nil
+            }
+        }
+        if shown.restores != offersRestore {
+            offersRestore = shown.restores
+            if shown.restores {
+                timeline.restoreFiles = { [weak self] in self?.restoreFiles() }
+            } else {
+                timeline.restoreFiles = nil
             }
         }
         timeline.notices = shown.limit
-        timeline.show(presentation.withoutShowTab(), conversationID: taskID,
-                      placeholder: conversation.isLoaded ? nil : L10n.string("Loading…"))
+        timeline.problem = task?.notices?.error ?? error
+        timeline.show(presentation, conversationID: taskID,
+                      isLoading: !conversation.isLoaded)
         showNotices(task?.notices, harness: conversation.harness)
         refusal.text = error ?? ""
         refusal.visibility = (error ?? "").isEmpty ? .collapsed : .visible
+        reading.text = shown.reading ?? ""
+        reading.visibility = shown.reading == nil ? .collapsed : .visible
         logAnswer(presentation, title: task?.title)
+    }
+
+    private var linkPlace: LinkPlace {
+        let host = DesktopHostCapabilities.remote(model)
+        return LinkPlace(files: model.offersTaskFiles && host.offersFilesPanel, changes: host.offersReviewPanel,
+                         pages: model.offersPages)
+    }
+
+    private func links(_ place: LinkPlace) -> ConversationLinks {
+        var links = ConversationLinks()
+        links.filesAreOnHost = true
+        links.openTask = { [weak self] in self?.openLink.task($0, $1) }
+        links.openWeb = { [weak self] in self?.openLink.web($0) }
+        if place.files { links.openFile = { [weak self] in self?.openLink.file($0) } }
+        if place.pages { links.openInPanel = { [weak self] in self?.openLink.page($0) } }
+        if place.files, place.pages { links.openHostPage = { [weak self] in self?.openLink.hostPage($0) } }
+        if place.changes { links.openChanges = { [weak self] in self?.openLink.changes($0) } }
+        return links
+    }
+
+    private func agentActions(_ place: AgentPlace) -> ConversationAgentActions {
+        var actions = ConversationAgentActions()
+        actions.openThread = { [weak self] in self?.openTask($0) }
+        guard place.subtasks else { return actions }
+        let controls = agentControls
+        actions.openSubtask = { [weak self] in self?.openDetail(.subtask(activityID: $0.id, title: $0.title)) }
+        actions.stopSubtask = { [weak self] activity in
+            Task { await self?.confirmStop(of: activity, in: place.taskID) }
+        }
+        actions.controlsSubtasks = { true }
+        actions.state = { controls.state(in: place.taskID) }
+        return actions
+    }
+
+    private func confirmStop(of activity: HarnessActivity, in taskID: String) async {
+        let dialog = ContentDialog()
+        dialog.title = L10n.string("Stop task")
+        dialog.content = ConversationStyle.text(activity.title, size: ConversationStyle.bodySize)
+        dialog.primaryButtonText = L10n.string("Stop task")
+        dialog.closeButtonText = L10n.string("Cancel")
+        dialog.defaultButton = .close
+        dialog.place(over: view.xamlRoot)
+        guard let result = try? await dialog.showAsync()?.get(), result == .primary else { return }
+        agentControls.stop(activity.id, in: taskID) { [model] in
+            let response = await model.response(to: .subtask(taskID: taskID, activityID: activity.id, stop: true))
+            guard !response.ok else { return }
+            throw HarnessAdapterError.capabilityUnavailable(RemoteHostModel.message(for: response.error, host: model.name))
+        }
     }
 
     private func logAnswer(_ presentation: ConversationPresentation, title: String?) {
         let answer = presentation.turns.last?.answers.last.flatMap { item -> String? in
             guard case let .answer(text, isStreaming) = item.kind else { return nil }
-            return "remote answer\(isStreaming ? " streaming" : ""): \(text.prefix(80))"
+            return "remote answer\(isStreaming ? " streaming" : ""): \(QAEventLog.masked(String(text.prefix(80))))"
         }
         let line = "\(title ?? "")\n\(answer ?? "")"
         guard line != loggedAnswer else { return }
-        if loggedAnswer?.hasPrefix("\(title ?? "")\n") != true, let title { log.write("remote showing: \(title)") }
+        if loggedAnswer?.hasPrefix("\(title ?? "")\n") != true, let title { log.write("remote showing: \(QAEventLog.masked(title))") }
         loggedAnswer = line
         if let answer { log.write(answer) }
     }
@@ -175,13 +366,25 @@ final class RemoteTaskPane {
         if let error = shown?.error, !error.isEmpty {
             notices.children.append(ConversationMessages.errorCard(
                 ConversationTurnError(title: nil, message: error, isRecoverable: true), harness: harness, retry: nil,
-                signIn: nil))
+                signIn: nil, surface: .remoteTask))
         }
         if let path = shown?.missingFolder {
-            let words = ConversationStyle.text(TaskFolderMissing(path: path, worktreeBranch: shown?.worktreeBranch)
-                .localizedDescription, size: ConversationStyle.captionSize, tone: .secondary)
-            words.margin = Thickness(left: 15, top: 0, right: 15, bottom: 0)
-            notices.children.append(words)
+            let line = FolderMissingLine(TaskFolderMissingNotice(
+                missing: TaskFolderMissing(path: path, worktreeBranch: shown?.worktreeBranch),
+                isRecreating: true, recreateWorktree: {}))
+            missingFolder = line
+            notices.children.append(line.view)
+        }
+        let lines = ProviderNoticeLines()
+        lines.show(shown?.providerNotices)
+        if lines.view.visibility == .visible { notices.children.append(lines.view) }
+        providerLines = lines
+        if let taskID, let move = shown?.accountMoveNotice(cancel: { [model] in
+            model.send(.cancelAccountMove(taskID: taskID))
+        }) {
+            let line = AccountMoveLine(move)
+            accountMove = line
+            notices.children.append(line.view)
         }
         notices.visibility = notices.children.size == 0 ? .collapsed : .visible
         WindowsTheme.conversationColumn(notices, top: notices.children.size == 0 ? 0 : 8)
@@ -189,14 +392,15 @@ final class RemoteTaskPane {
 
     private func answer(_ request: ConversationRequest, _ response: ConversationRequestResponse) {
         guard let taskID else { return }
-        log.write("remote answered: \(response.title)")
+        log.write("remote answered: \(QAEventLog.masked(response.title))")
+        if timeline.requestHasKeyboard { composer.focus() }
         model.respond(taskID: taskID, requestID: request.id, route: response.route)
     }
 
     private func confirm(_ response: ConversationRequestResponse) async -> Bool {
         guard case let .providerAction(action) = response.route, action.kind == RemoteTurnProjection.Route.standing
         else { return true }
-        log.write("remote asks: \(action.label)")
+        log.write("remote asks: \(QAEventLog.masked(action.label))")
         let words = StackPanel()
         words.spacing = 8
         words.children.append(ConversationStyle.text(action.label, size: ConversationStyle.bodySize, semibold: true))
@@ -208,7 +412,7 @@ final class RemoteTaskPane {
         dialog.primaryButtonText = action.decision == .deny ? L10n.string("Deny") : L10n.string("Allow")
         dialog.closeButtonText = L10n.string("Cancel")
         dialog.defaultButton = .close
-        dialog.xamlRoot = view.xamlRoot
+        dialog.place(over: view.xamlRoot)
         let result = try? await dialog.showAsync()?.get()
         return result == .primary
     }
@@ -219,6 +423,12 @@ final class RemoteTaskPane {
         model.send(.nextStep(taskID: taskID, turnID: turnID, action: .retry))
     }
 
+    private func implementPlan(_ turnID: String) {
+        guard let taskID else { return }
+        log.write("remote implementing codex plan: \(turnID)")
+        model.send(.nextStep(taskID: taskID, turnID: turnID, action: .implementPlan))
+    }
+
     private func answerQuestion(_ turnID: String, _ answer: String, whileWorking: Bool) {
         guard let taskID else { return }
         log.write("remote answered codex question: \(turnID)")
@@ -226,15 +436,19 @@ final class RemoteTaskPane {
                              action: whileWorking ? .answerWhileWorking : .answer, text: answer))
     }
 
+    private func restoreFiles() {
+        guard let taskID else { return }
+        let id = RemoteSidebarMirror.sessionID(for: taskID)
+        guard let session = model.sidebar.sessions.first(where: { $0.id == id }) else { return }
+        FileRestoreDialog(.onHost(model, taskID: taskID, session: session), log: log).show(in: view)
+    }
+
     private func beginEdit(_ turn: ConversationTurn) {
         guard let taskID, let text = turn.actions.editLatest?.text else { return }
         log.write("remote edit message: \(turn.id)")
         let draft = drafts.draft(for: taskID)
-        let previous = drafts.edits[taskID].map { ($0.previousText, $0.previousAttachments) } ?? (draft.text, draft.attachments)
-        drafts.edits[taskID] = RemoteMessageEdit(turnID: turn.id, previousText: previous.0, previousAttachments: previous.1)
-        draft.text = text
-        draft.attachments = []
-        draft.notice = nil
+        drafts.queuedEdits.removeValue(forKey: taskID)?.keepWords(in: draft)
+        drafts.edits[taskID] = .begin(turnID: turn.id, text: text, after: drafts.edits[taskID], in: draft)
         composer.focus()
     }
 }

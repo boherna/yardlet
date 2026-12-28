@@ -368,6 +368,31 @@ final class CodexApprovalParityTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testAMessageThatComesBackAnswersNothing() async throws {
+        let fixture = try CommandFixture(routed: false)
+        defer { fixture.cleanup() }
+        let model = fixture.model, transport = fixture.transport, id = fixture.session.id
+        await model.submitCodex(CodexComposerDraft(inputs: [.text("Clean the build")]), action: .automatic,
+                                to: fixture.session)
+        await transport.emit(method: "turn/started", params: .object(["threadId": .string("original"),
+            "turn": .object(["id": .string("turn-1"), "status": .string("inProgress"), "items": .array([])])]))
+        try await waitUntil { model.codexPresentationBySessionID[id]?.activeTurnID == "turn-1" }
+        await transport.emitServerRequest(id: .integer(9), method: "item/commandExecution/requestApproval", params: .object([
+            "threadId": .string("original"), "turnId": .string("turn-1"), "itemId": .string("cmd-1"),
+            "command": .string("rm -rf build")
+        ]))
+        try await waitUntil { model.store.sessions.first.map { model.pendingApprovals(in: $0).count } == 1 }
+
+        await model.sendPersonsCodexDraft(CodexComposerDraft(inputs: [.text("What does it delete?")]), action: .automatic,
+                                          to: try XCTUnwrap(model.store.sessions.first))
+        let answered = await transport.sentResponses
+        XCTAssertTrue(answered.isEmpty, "the agent never read the message, so its request still waits")
+        XCTAssertEqual(model.pendingApprovals(in: try XCTUnwrap(model.store.sessions.first)).count, 1)
+        XCTAssertEqual(model.composerDrafts.tasks.draft(for: id).text, "What does it delete?")
+        await model.shutdown()
+    }
+
     func testStoppingWithOnlyARequestLeftAnswersItInsteadOfFailing() async throws {
         let transport = FakeCodexTransport(responses: [
             "initialize": [.object(["platformOs": .string("macos")])],
@@ -389,7 +414,10 @@ final class CodexApprovalParityTests: XCTestCase {
         XCTAssertFalse(methods.contains("turn/interrupt"))
 
         try await adapter.interrupt(handle)
-        try await adapter.respond(to: "i:3", response: .mcpElicitation(action: .accept), in: handle)
+        do {
+            try await adapter.respond(to: "i:3", response: .mcpElicitation(action: .accept), in: handle)
+            XCTFail("An answered request was answered again")
+        } catch is HarnessRequestAlreadyAnswered {}
         let sentAfter = await transport.sentResponses.count
         XCTAssertEqual(sentAfter, 1)
         let state = try await adapter.presentationState(for: handle)
@@ -427,7 +455,10 @@ final class CodexApprovalParityTests: XCTestCase {
         try await waitUntil { await adapter.activeTurnID(for: handle) == nil }
 
         try await adapter.interrupt(handle)
-        try await adapter.respond(to: "i:4", response: .command(.cancel), in: handle)
+        do {
+            try await adapter.respond(to: "i:4", response: .command(.cancel), in: handle)
+            XCTFail("The answer was taken a second time")
+        } catch is HarnessRequestAlreadyAnswered {}
         let interrupts = await transport.requestMethods.filter { $0 == "turn/interrupt" }
         XCTAssertTrue(interrupts.isEmpty)
         let answers = await transport.sentResponses.count

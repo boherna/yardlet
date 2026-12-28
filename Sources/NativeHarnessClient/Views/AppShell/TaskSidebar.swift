@@ -367,10 +367,7 @@ struct TaskSidebar: View {
                     let target = ids.contains(navigationSelection) ? navigationSelection : ids.first
                     if let target { proxy.scrollTo(target) }
                 }
-                .onChange(of: layout, initial: true) { _, layout in
-                    nesting.layout = layout
-                    nesting.nest = onNest ?? { _, _ in }
-                }
+                .background(SidebarNestingFeed(nesting: nesting, layout: layout, nest: onNest ?? { _, _ in }))
             }
 
             Rectangle().fill(ParityTheme.separator).frame(height: 1)
@@ -577,7 +574,7 @@ struct TaskSidebar: View {
 
     @ViewBuilder
     private func rowEntry(_ row: SidebarRow, under group: WorkspaceGroup?, title: String? = nil) -> some View {
-        let listed = listedProject(of: row)
+        let listed = SidebarProjection.listedPlace(of: row, in: allGroups)
         Group {
             switch row.content {
             case let .session(session):
@@ -628,26 +625,6 @@ struct TaskSidebar: View {
         .accessibilitySortPriority(ParityAccessibility.sidebarPrimary - 2)
     }
 
-    private struct ListedProject {
-        let title: String
-        let subtitle: String
-        let projectName: String?
-    }
-
-    private func listedProject(of row: SidebarRow) -> ListedProject? {
-        switch row.project {
-        case nil:
-            return nil
-        case .chats:
-            return ListedProject(title: SidebarProjection.chatRowTitle(for: row), subtitle: L10n.string("Chats"),
-                                 projectName: nil)
-        case let .project(key):
-            guard let group = allGroups.first(where: { $0.workspaceURL.standardizedFileURL == key }) else { return nil }
-            return ListedProject(title: SidebarProjection.rowTitle(for: row, under: group), subtitle: group.displayName,
-                                 projectName: group.project?.name)
-        }
-    }
-
     private func projectName(of session: SessionRecord) -> String? {
         allGroups.first { $0.sessions.contains { $0.id == session.id } }?.project?.name
     }
@@ -682,7 +659,7 @@ struct TaskSidebar: View {
             let subtitle = activity.subtitle(session)
             SidebarTaskEntry(
                 session: session,
-                title: activityTitle(for: session),
+                title: SidebarProjection.taskTitle(of: session, in: allGroups),
                 subtitle: subtitle.isEmpty ? nil : subtitle,
                 projectName: projectName(of: session),
                 isSelected: section == .tasks && activity.selectedSessionID == session.id,
@@ -707,13 +684,6 @@ struct TaskSidebar: View {
             .id(WindowItem.session(session.id))
             .accessibilitySortPriority(ParityAccessibility.sidebarPrimary - 2)
         }
-    }
-
-    private func activityTitle(for session: SessionRecord) -> String {
-        if let group = allGroups.first(where: { $0.sessions.contains { $0.id == session.id } }) {
-            return SidebarProjection.rowTitle(for: session, under: group)
-        }
-        return SidebarProjection.chatRowTitle(for: SidebarRow(content: .session(session)))
     }
 }
 
@@ -760,7 +730,7 @@ private struct SidebarGroupingMenu: View {
             Section(L10n.string("Group by")) {
                 Picker(L10n.string("Group by"), selection: $grouping) {
                     ForEach(SidebarGrouping.allCases, id: \.self) { grouping in
-                        Text(Self.title(grouping)).tag(grouping)
+                        Text(grouping.title).tag(grouping)
                     }
                 }
                 .pickerStyle(.inline)
@@ -782,14 +752,7 @@ private struct SidebarGroupingMenu: View {
         .onHover { isHovering = $0 }
         .help(L10n.string(isEnabled ? "Group by" : "Turn off the activity view to group tasks"))
         .accessibilityLabel(L10n.string("Group by"))
-        .accessibilityValue(Self.title(grouping))
-    }
-
-    static func title(_ grouping: SidebarGrouping) -> String {
-        switch grouping {
-        case .project: L10n.string("Project")
-        case .state: L10n.string("State")
-        }
+        .accessibilityValue(grouping.title)
     }
 }
 
@@ -865,14 +828,14 @@ private struct ProjectTaskHeader: View {
     private var helpText: String {
         var lines = [summary]
         if let collapsedStatus { lines.append(collapsedStatus.help) }
-        if let collapsedCPUPercent { lines.append(SidebarCPUIndicatorView.help(collapsedCPUPercent)) }
+        if let collapsedCPUPercent { lines.append(SidebarCPUWords.help(collapsedCPUPercent)) }
         return lines.joined(separator: "\n")
     }
 
     private var accessibilityStatus: String {
         var parts = [L10n.string(isCollapsed ? "Collapsed" : "Expanded"), taskSummary]
         if let collapsedStatus { parts.append(collapsedStatus.accessibilityName) }
-        if let collapsedCPUPercent { parts.append(L10n.format("CPU %lld%%", collapsedCPUPercent)) }
+        if let collapsedCPUPercent { parts.append(SidebarCPUWords.spoken(collapsedCPUPercent)) }
         return parts.joined(separator: ", ")
     }
 
@@ -884,14 +847,8 @@ private struct ProjectTaskHeader: View {
         projects.togglePinned(id)
     }
 
-    private var activeTaskCount: Int {
-        completeGroup.sessions.count {
-            $0.status == .running || $0.status == .waitingForApproval || shellBusyTaskIDs.contains($0.id)
-        }
-    }
-
     private var taskSummary: String {
-        L10n.format("%lld tasks · %lld active", completeGroup.sessions.count, activeTaskCount)
+        ProjectSidebarPresentation.taskSummary(of: completeGroup.sessions, shellBusy: shellBusyTaskIDs)
     }
 
     private var summary: String {
@@ -1055,11 +1012,7 @@ struct SidebarCPUIndicatorView: View {
         .fixedSize()
         .padding(.horizontal, 2)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(L10n.format("CPU %lld%%", percent))
-    }
-
-    static func help(_ percent: Int) -> String {
-        L10n.format("Processes are using %lld%% CPU (10-second average)", percent)
+        .accessibilityLabel(SidebarCPUWords.spoken(percent))
     }
 }
 
@@ -1706,13 +1659,13 @@ private struct SidebarSplitEntry: View {
             ([member.title, member.harness.displayName] + [memberStatus(member)?.accessibilityName].compactMap { $0 })
                 .joined(separator: " · ")
         }
-        if let cpuPercent { lines.append(SidebarCPUIndicatorView.help(cpuPercent)) }
+        if let cpuPercent { lines.append(SidebarCPUWords.help(cpuPercent)) }
         return lines.joined(separator: "\n")
     }
 
     private var accessibilityStatus: String {
         var parts = members.map { memberStatus($0)?.accessibilityName ?? $0.status.displayName }
-        if let cpuPercent { parts.append(L10n.format("CPU %lld%%", cpuPercent)) }
+        if let cpuPercent { parts.append(SidebarCPUWords.spoken(cpuPercent)) }
         return parts.joined(separator: ", ")
     }
 
@@ -1792,10 +1745,7 @@ private struct SidebarSplitEntry: View {
         } isTargeted: { isDropTargeted = $0 }
     }
 
-    private var splitSymbol: String {
-        if case let .branch(axis, _, _) = split.root, axis == .vertical { return "rectangle.split.1x2" }
-        return "rectangle.split.2x1"
-    }
+    private var splitSymbol: String { split.isVertical ? "rectangle.split.1x2" : "rectangle.split.2x1" }
 }
 
 private struct TaskRow<Options: View>: View {
@@ -1823,7 +1773,6 @@ private struct TaskRow<Options: View>: View {
     @Environment(\.sidebarHoverCard) private var hoverCard
     @Environment(\.sidebarListOrigin) private var listOrigin
     @Environment(\.scrollHoverRest) private var listScroll
-    @State private var place = SidebarRowPlace()
 
     private static var ignoresHover: Bool {
 #if DEBUG
@@ -1886,7 +1835,7 @@ private struct TaskRow<Options: View>: View {
         if familyPlace != nil { parts.append(L10n.string("Nested session")) }
         if let worktreeDetail { parts.append(L10n.format("Worktree %@", worktreeDetail)) }
         if let pullRequestMark { parts.append(pullRequestMark.accessibilityName) }
-        if let cpuPercent { parts.append(L10n.format("CPU %lld%%", cpuPercent)) }
+        if let cpuPercent { parts.append(SidebarCPUWords.spoken(cpuPercent)) }
         return parts.joined(separator: ", ")
     }
 
@@ -1980,25 +1929,14 @@ private struct TaskRow<Options: View>: View {
                     .allowsHitTesting(false)
             }
         }
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(SidebarListOrigin.contentSpace)) } action: { frame in
-#if DEBUG
-            ViewBodyCensus.note(.sidebarRowPlaced)
-#endif
-            place.frame = frame
-            if isHovering { hoverCard?.rowMoved(session.id, to: frameInWindow) }
-        }
-        .onContinuousHover(coordinateSpace: .local) { phase in
-            guard let hoverCard, !Self.ignoresHover else { return }
-            switch phase {
-            case let .active(location):
-                guard listScroll?.isScrolling != true else { return }
-                let frame = frameInWindow
-                hoverCard.rowHovered(hoverContent, frame: frame,
-                                     atEnd: location.x >= frame.width - SidebarHoverCardMetrics.immediateWidth)
-            case .ended:
-                hoverCard.rowLeft(session.id)
-            }
-        }
+        .modifier(SidebarPointedRow(
+            takesPointer: { hoverCard != nil && !Self.ignoresHover && listScroll?.isScrolling != true },
+            onPoint: { location, frame in
+                hoverCard?.rowHovered(hoverContent, frame: inWindow(frame),
+                                      atEnd: location.x >= frame.width - SidebarHoverCardMetrics.immediateWidth)
+            },
+            onMove: { hoverCard?.rowMoved(session.id, to: inWindow($0)) },
+            onLeave: { hoverCard?.rowLeft(session.id) }))
         .onChange(of: hoverContent) { _, content in hoverCard?.rowChanged(content) }
         .onDisappear { hoverCard?.rowLeft(session.id) }
         .onRestingHover { hovering in
@@ -2038,13 +1976,72 @@ private struct TaskRow<Options: View>: View {
         .accessibilityHidden(true)
     }
 
-    private var frameInWindow: CGRect {
-        listOrigin?.inWindow(place.frame) ?? place.frame
+    private func inWindow(_ frame: CGRect) -> CGRect {
+        listOrigin?.inWindow(frame) ?? frame
     }
 }
 
-private final class SidebarRowPlace {
-    var frame: CGRect = .zero
+struct SidebarPointedRow: ViewModifier {
+    let takesPointer: () -> Bool
+    let onPoint: (_ location: CGPoint, _ frame: CGRect) -> Void
+    let onMove: (CGRect) -> Void
+    let onLeave: () -> Void
+    @State private var isPointed = false
+    @State private var place = Place()
+
+    private final class Place {
+        var frame: CGRect?
+        var unplacedPointer: CGPoint?
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .onGeometryChange(for: CGRect?.self) { [isPointed] geometry in
+                isPointed ? geometry.frame(in: .named(SidebarListOrigin.contentSpace)) : nil
+            } action: { frame in
+                placed(at: frame)
+            }
+            .onContinuousHover(coordinateSpace: .local) { phase in
+                switch phase {
+                case let .active(location): point(at: location)
+                case .ended: leave()
+                }
+            }
+            .onDisappear {
+                place.unplacedPointer = nil
+                if isPointed { isPointed = false }
+            }
+    }
+
+    private func placed(at frame: CGRect?) {
+#if DEBUG
+        ViewBodyCensus.note(.sidebarRowPlaced)
+#endif
+        place.frame = frame
+        guard let frame else { return }
+        if let location = place.unplacedPointer {
+            place.unplacedPointer = nil
+            onPoint(location, frame)
+        } else {
+            onMove(frame)
+        }
+    }
+
+    private func point(at location: CGPoint) {
+        guard takesPointer() else { return }
+        if !isPointed { isPointed = true }
+        if let frame = place.frame {
+            onPoint(location, frame)
+        } else {
+            place.unplacedPointer = location
+        }
+    }
+
+    private func leave() {
+        place.unplacedPointer = nil
+        if isPointed { isPointed = false }
+        onLeave()
+    }
 }
 
 @MainActor

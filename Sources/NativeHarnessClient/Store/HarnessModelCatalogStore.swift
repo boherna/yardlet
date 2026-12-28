@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import Synchronization
+import YardletRemote
 
 struct HarnessModelSettingsLocations: Equatable, Sendable {
     var claudeConfigDirectory: URL
@@ -55,6 +56,8 @@ final class HarnessModelCatalogStore {
 
     @ObservationIgnored private var modelRefreshes: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var refreshedAt: [String: Date] = [:]
+    @ObservationIgnored private var readsStarted: [String: Date] = [:]
+    @ObservationIgnored private var emptyReads: [String: Date] = [:]
     @ObservationIgnored private var importedAt: [String: Date] = [:]
     private final class FileStamp: Sendable {
         let date = Mutex<Date?>(nil)
@@ -124,7 +127,7 @@ final class HarnessModelCatalogStore {
 
     func isStale(for harness: HarnessKind, connection: ProviderConnection?, now: Date = Date()) -> Bool {
         let key = Self.catalogKey(harness, Self.scope(for: connection))
-        return refreshedAt[key].map { now.timeIntervalSince($0) >= 900 } ?? true
+        return refreshedAt[key].map { !(0..<900).contains(now.timeIntervalSince($0)) } ?? true
     }
 
     func refreshIfStale(for harness: HarnessKind, connection: ProviderConnection?,
@@ -133,12 +136,25 @@ final class HarnessModelCatalogStore {
         guard isStale(for: harness, connection: connection) else { return }
         let key = Self.catalogKey(harness, Self.scope(for: connection))
         if let refresh = modelRefreshes[key] { return await refresh.value }
+        readsStarted[key] = Date()
         let refresh = Task {
             await read()
             modelRefreshes[key] = nil
+            let wasAsked = readsStarted.removeValue(forKey: key) != nil
+            emptyReads[key] = wasAsked && isStale(for: harness, connection: connection) ? Date() : nil
         }
         modelRefreshes[key] = refresh
         await refresh.value
+    }
+
+    func gaveNoAnswer(for harness: HarnessKind, connection: ProviderConnection?, now: Date = Date()) -> Bool {
+        let key = Self.catalogKey(harness, Self.scope(for: connection))
+        if let started = readsStarted[key] { return !(0..<8).contains(now.timeIntervalSince(started)) }
+        return emptyReads[key].map { (0..<900).contains(now.timeIntervalSince($0)) } ?? false
+    }
+
+    func noteNotAsked(for harness: HarnessKind, connection: ProviderConnection?) {
+        readsStarted[Self.catalogKey(harness, Self.scope(for: connection))] = nil
     }
 
     func recordClaudeContextWindow(_ tokens: UInt64, model: String) {
@@ -185,10 +201,48 @@ final class HarnessModelCatalogStore {
         guard let wanted = model.map(Self.comparableModel), !wanted.isEmpty else { return nil }
         let scope = Self.scope(for: connection)
         return switch harness {
-        case .claudeCode: Self.offers(wanted, in: claude, scope: scope) { [$0.value, $0.resolvedModel] }
+        case .claudeCode: offersClaude(wanted, scope: scope)
         case .codex: Self.offers(wanted, in: codex, scope: scope) { [$0.model, $0.id] }
         default: nil
         }
+    }
+
+    func surelyLacks(_ model: String?, harness: HarnessKind, connection: ProviderConnection?) -> Bool {
+        offers(model, harness: harness, connection: connection) == false && !isStale(for: harness, connection: connection)
+    }
+
+    func mayLack(_ model: String, harness: HarnessKind, connection: ProviderConnection?) -> Bool {
+        let scope = Self.scope(for: connection)
+        let isUnread = switch harness {
+        case .claudeCode: claude[scope] == nil && Self.comparableModel(model) != ClaudeComposerModelProjection.defaultModel
+        case .codex: codex[scope] == nil
+        default: false
+        }
+        return isUnread || offers(model, harness: harness, connection: connection) == false
+    }
+
+    static func modelName(_ model: String, harness: HarnessKind) -> String {
+        harness == .claudeCode ? ClaudeComposerModelProjection.displayName(model) : model
+    }
+
+    private func offersClaude(_ wanted: String, scope: String) -> Bool? {
+        guard wanted != ClaudeComposerModelProjection.defaultModel else { return nil }
+        let listed = Self.offers(wanted, in: claude, scope: scope) { [$0.value, $0.resolvedModel] }
+        guard listed != true, let own = claude[scope], let family = Self.claudeFamily(wanted) else { return listed }
+        func isOfFamily(_ option: HarnessModelOption) -> Bool {
+            [option.value, option.resolvedModel].contains { $0.map(Self.comparableModel).flatMap(Self.claudeFamily) == family }
+        }
+        let sameFamily = own.filter(isOfFamily)
+        guard wanted.contains("-") else {
+            if !sameFamily.isEmpty { return true }
+            return listed == false || claude.values.contains { $0.contains(where: isOfFamily) } ? false : nil
+        }
+        guard listed == false else { return nil }
+        return sameFamily.contains { $0.resolvedModel == nil && !$0.value.contains("-") } ? nil : false
+    }
+
+    private static func claudeFamily(_ model: String) -> String? {
+        model.split(separator: "-").first { $0 != "claude" && !$0.allSatisfy(\.isNumber) }.map(String.init)
     }
 
     private static func offers<Option>(_ wanted: String, in lists: [String: [Option]], scope: String,
@@ -202,8 +256,11 @@ final class HarnessModelCatalogStore {
     }
 
     private static func comparableModel(_ name: String) -> String {
-        let model = name.trimmingCharacters(in: .whitespaces).lowercased()
-        return model.hasSuffix("[1m]") ? String(model.dropLast(4)) : model
+        var model = name.trimmingCharacters(in: .whitespaces).lowercased()
+        if model.hasSuffix("[1m]") { model = String(model.dropLast(4)) }
+        let parts = model.split(separator: "-")
+        guard parts.count > 1, let date = parts.last, date.count == 8, date.allSatisfy(\.isNumber) else { return model }
+        return parts.dropLast().joined(separator: "-")
     }
 
     func recordClaude(_ models: [HarnessModelOption], for connection: ProviderConnection?) {
@@ -282,7 +339,7 @@ final class HarnessModelCatalogStore {
                 withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             let data = try JSONEncoder().encode(snapshot)
             try modificationStamp.date.withLock { stamp in
-                try data.write(to: fileURL, options: .atomic)
+                try KeptFile.replace(fileURL, with: data)
                 stamp = Self.modificationDate(fileURL)
             }
         }

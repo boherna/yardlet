@@ -46,6 +46,7 @@ protocol ConnectorRepository {
     func loadSettings() -> ConnectorSavedSettings
     var onKept: (@MainActor (Bool) -> Void)? { get set }
     func finishSaving()
+    func waitUntilReadable() async
 }
 
 extension ConnectorRepository {
@@ -56,6 +57,7 @@ extension ConnectorRepository {
     }
 
     func finishSaving() {}
+    func waitUntilReadable() async {}
 }
 
 @MainActor
@@ -97,9 +99,9 @@ struct FileConnectorRepository: ConnectorRepository {
     let fileURL: URL
     private let writer: Writer
 
-    nonisolated init(fileURL: URL) {
+    nonisolated init(fileURL: URL, retryDelay: TimeInterval? = StateFileWriter.usualRetryDelay) {
         self.fileURL = fileURL
-        writer = Writer(fileURL: fileURL)
+        writer = Writer(fileURL: fileURL, retryDelay: retryDelay)
     }
 
     static func live(homeURL: URL = FileManager.default.homeDirectoryForCurrentUser) -> FileConnectorRepository {
@@ -113,11 +115,7 @@ struct FileConnectorRepository: ConnectorRepository {
     }
 
     nonisolated private static func contents(of fileURL: URL) throws -> Data? {
-        do {
-            return try Data(contentsOf: fileURL)
-        } catch CocoaError.fileReadNoSuchFile {
-            return nil
-        }
+        try StateFile.data(fileURL)
     }
 
     func canRead() -> Bool {
@@ -192,13 +190,19 @@ struct FileConnectorRepository: ConnectorRepository {
         writer.finish()
     }
 
+    func waitUntilReadable() async { await StateFile.waitUntilReadable(fileURL) }
+
     private final class Writer: @unchecked Sendable {
         typealias Change = @Sendable (inout Snapshot) -> Void
 
         private let fileURL: URL
         private let queue = DispatchQueue(label: "yardlet.connectors.file", qos: .utility)
         private let lock = NSLock()
+        private let retryDelay: TimeInterval?
         private var changes: [Change] = []
+        private var willWrite = false
+        private var failures = 0
+        private var willRetry = false
         private var hook: (@MainActor (Bool) -> Void)?
         private var known: (data: Data, snapshot: Snapshot)?
         private let encoder: JSONEncoder = {
@@ -208,8 +212,9 @@ struct FileConnectorRepository: ConnectorRepository {
             return encoder
         }()
 
-        init(fileURL: URL) {
+        init(fileURL: URL, retryDelay: TimeInterval?) {
             self.fileURL = fileURL
+            self.retryDelay = retryDelay
         }
 
         var onKept: (@MainActor (Bool) -> Void)? {
@@ -220,29 +225,51 @@ struct FileConnectorRepository: ConnectorRepository {
         func update(_ change: @escaping Change) {
             let starts = lock.withLock {
                 changes.append(change)
-                return changes.count == 1
+                defer { willWrite = true }
+                return !willWrite
             }
             if starts { queue.async { self.write() } }
         }
 
         func finish() {
-            queue.sync {}
+            queue.sync { write() }
         }
+
+        private enum Outcome { case written, unwritten, unread, damaged }
 
         private func write() {
-            let (changes, report) = lock.withLock {
-                defer { changes = [] }
+            let (waiting, report) = lock.withLock {
+                willWrite = false
                 return (changes, hook)
             }
-            let saved = write(changes)
-            if let report { Task { @MainActor in report(saved) } }
+            guard !waiting.isEmpty else { return }
+            let outcome = write(waiting)
+            if outcome == .written || outcome == .damaged {
+                lock.withLock { changes.removeFirst(waiting.count) }
+                failures = 0
+            } else {
+                writeLater()
+            }
+            let isRead = outcome == .written || outcome == .unwritten
+            if let report { Task { @MainActor in report(isRead) } }
         }
 
-        private func write(_ changes: [Change]) -> Bool {
+        private func writeLater() {
+            guard let retryDelay, !willRetry else { return }
+            willRetry = true
+            let delay = min(retryDelay * pow(2, Double(failures)), StateFileWriter.longestRetryDelay)
+            failures += 1
+            queue.asyncAfter(deadline: .now() + delay) {
+                self.willRetry = false
+                self.write()
+            }
+        }
+
+        private func write(_ changes: [Change]) -> Outcome {
             let data: Data?
             var next: Snapshot
+            do { data = try FileConnectorRepository.contents(of: fileURL) } catch { return .unread }
             do {
-                data = try FileConnectorRepository.contents(of: fileURL)
                 next = if let data, let known, known.data == data {
                     known.snapshot
                 } else if let data {
@@ -251,15 +278,15 @@ struct FileConnectorRepository: ConnectorRepository {
                     Snapshot(connectors: [])
                 }
             } catch {
-                return false
+                return .damaged
             }
             for change in changes { change(&next) }
-            guard let encoded = try? encoder.encode(next) else { return true }
+            guard let encoded = try? encoder.encode(next) else { return .written }
             var saved = true
             if encoded != data { saved = (try? StateFile.write(encoded, to: fileURL, isPrivate: true)) != nil }
             StateFile.report(fileURL, saved: saved)
-            if saved { known = (encoded, next) } else if let data { known = (data, next) }
-            return true
+            if saved { known = (encoded, next) }
+            return saved ? .written : .unwritten
         }
     }
 }
@@ -336,24 +363,26 @@ final class ConnectorCenter: ConnectorToolProviding {
 
     private(set) var connectors: [ConnectorRecord] {
         didSet {
-            environment.repository.save(connectors)
+            keep { $0.save(connectors) }
             ConnectorToolLabels.shared.update(connectors)
             onToolsChanged?()
         }
     }
     private(set) var cannotReadSavedSettings = false
+    @ObservationIgnored private var isUnread = false
+    @ObservationIgnored private var takingSaved: Task<Void, Never>?
     private(set) var activity: [UUID: Activity] = [:]
     private(set) var failures: [UUID: String] = [:]
     private(set) var offInTasks: ConnectorTaskChoices {
         didSet {
-            environment.repository.saveTaskChoices(offInTasks)
+            keep { $0.saveTaskChoices(offInTasks) }
             onToolsChanged?()
         }
     }
     @ObservationIgnored var onToolsChanged: (@MainActor () -> Void)?
     private(set) var nativeInventory: [NativeMCPInventoryEntry] = []
     private(set) var googleAppClientID: String? {
-        didSet { environment.repository.saveGoogleAppClientID(googleAppClientID) }
+        didSet { keep { $0.saveGoogleAppClientID(googleAppClientID) } }
     }
 
     var googleBuiltInApp: GoogleOAuth.BuiltInApp? { environment.googleBuiltInApp }
@@ -363,7 +392,7 @@ final class ConnectorCenter: ConnectorToolProviding {
     var canSignInWithGoogle: Bool { googleAppClientID != nil }
 
     private(set) var microsoftApp: MicrosoftOAuth.App? {
-        didSet { environment.repository.saveMicrosoftApp(microsoftApp) }
+        didSet { keep { $0.saveMicrosoftApp(microsoftApp) } }
     }
 
     var microsoftBuiltInApp: MicrosoftOAuth.BuiltInApp? { environment.microsoftBuiltInApp }
@@ -388,6 +417,9 @@ final class ConnectorCenter: ConnectorToolProviding {
     private(set) var deviceCodes: [UUID: String] = [:]
     var remoteXcodeDescription: String?
     @ObservationIgnored var onRemoteSetConnectorEnabled: ((UUID, Bool) -> Void)?
+    @ObservationIgnored var onRemoteConnectorAction: ((UUID, RemoteConnectorAction) -> Void)?
+    private(set) var remoteConnectorActions: [UUID: Set<RemoteConnectorAction>] = [:]
+    private var remoteRemovalsKeepingSignIn: Set<UUID> = []
 
     var canSignInToGitHub: Bool { environment.gitHubClientID != nil }
 
@@ -407,6 +439,7 @@ final class ConnectorCenter: ConnectorToolProviding {
     @ObservationIgnored private var imapSessions: [UUID: IMAPMailSession] = [:]
     @ObservationIgnored private var stdioClients: [UUID: MCPStdioClient] = [:]
     @ObservationIgnored private var connectTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var calendarSignIns: [UUID: Task<Void, Error>] = [:]
     @ObservationIgnored private var toolRefreshes: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var pendingCredentialChange: Task<Void, Never>?
     @ObservationIgnored let appCalls = ConnectorAppCalls()
@@ -428,6 +461,50 @@ final class ConnectorCenter: ConnectorToolProviding {
         MailDraftReader.shared.set { [weak self] tool, arguments in
             await self?.mailDraftPreview(tool: tool, arguments: arguments)
         }
+        if saved.canRead {
+            settle(saved)
+        } else {
+            isUnread = true
+            takeSavedLater()
+        }
+    }
+
+    private func keep(_ save: (any ConnectorRepository) -> Void) {
+        if isUnread { takeSavedLater() } else { save(environment.repository) }
+    }
+
+    private func takeSavedLater() {
+        guard takingSaved == nil else { return }
+        let repository = environment.repository
+        takingSaved = Task { [weak self] in
+            await repository.waitUntilReadable()
+            self?.takingSaved = nil
+            self?.takeSaved()
+        }
+    }
+
+    private func takeSaved() {
+        guard isUnread else { return }
+        let saved = environment.repository.loadSettings()
+        guard saved.canRead else { return }
+        isUnread = false
+        cannotReadSavedSettings = false
+        var all = saved.connectors
+        for var record in connectors {
+            if let service = record.localService, service == .xcode || service.isMac,
+               all.contains(where: { $0.localService == service }) { continue }
+            let taken = Set(all.map(\.slug))
+            if taken.contains(record.slug) { record.slug = ConnectorToolNaming.slug(for: record.slug, taken: taken) }
+            all.append(record)
+        }
+        connectors = all
+        offInTasks = saved.taskChoices.merging(offInTasks) { $0.union($1) }
+        googleAppClientID = googleAppClientID ?? saved.googleAppClientID
+        microsoftApp = microsoftApp ?? saved.microsoftApp
+        settle(saved)
+    }
+
+    private func settle(_ saved: ConnectorSavedSettings) {
         if let builtIn = environment.googleBuiltInApp, googleAppClientID == builtIn.clientID {
             googleAppClientID = nil
             environment.repository.saveGoogleAppClientID(nil)
@@ -506,6 +583,7 @@ final class ConnectorCenter: ConnectorToolProviding {
         serverURL: URL,
         token: String? = nil,
         tokenHeader: String? = nil,
+        tokenPrefix: String? = nil,
         client: (id: String, secret: String?)? = nil,
         preset: ConnectorPreset? = nil
     ) async throws -> ConnectorRecord {
@@ -525,11 +603,12 @@ final class ConnectorCenter: ConnectorToolProviding {
             tokenQueryParameter: matchingPreset?.tokenQueryParameter,
             tokenHeader: tokenHeader.flatMap(Self.trimmed)
         )
+        record.tokenPrefix = tokenPrefix
         if matchingPreset?.signIn == ConnectorPreset.SignIn.none { record.authorization = .none }
         let id = record.id
         let destination = record.credentialDestination
         if let token = token?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
-            try await saveCredential(.token(token), for: id, at: destination)
+            try await saveCredential(.token(Self.prefixed(token, for: record)), for: id, at: destination)
             record.authorization = .token
         } else if let client, let clientID = Self.trimmed(client.id) {
             let secret = Self.trimmed(client.secret)
@@ -541,10 +620,15 @@ final class ConnectorCenter: ConnectorToolProviding {
         return record
     }
 
+    private static func prefixed(_ token: String, for record: ConnectorRecord) -> String {
+        guard let prefix = record.tokenPrefix, !token.lowercased().hasPrefix(prefix.lowercased()) else { return token }
+        return prefix + token
+    }
+
     func useToken(_ token: String, for id: UUID) async throws {
         let value = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty, let record = record(id) else { return }
-        try await replaceCredential(.token(value), for: id, at: record.credentialDestination)
+        try await keepTyped(.token(Self.prefixed(value, for: record)), for: id, at: record.credentialDestination)
         update(id) {
             $0.authorization = .token
             $0.oauthClientID = nil
@@ -554,13 +638,23 @@ final class ConnectorCenter: ConnectorToolProviding {
 
     func useRegisteredClient(id clientID: String, secret: String?, for id: UUID) async throws {
         guard let clientID = Self.trimmed(clientID), let record = record(id) else { return }
-        try await replaceCredential(.client(id: clientID, secret: Self.trimmed(secret)), for: id,
-                                    at: record.credentialDestination)
+        try await keepTyped(.client(id: clientID, secret: Self.trimmed(secret)), for: id, at: record.credentialDestination)
         update(id) {
             $0.authorization = .oauth
             $0.oauthClientID = clientID
         }
         connect(id)
+    }
+
+    private func keepTyped(_ credential: ConnectorCredential, for id: UUID, at destination: String) async throws {
+        do {
+            try await replaceCredential(credential, for: id, at: destination)
+        } catch {
+            if !Self.isCancellation(error), record(id) != nil {
+                failures[id] = L10n.format("This couldn't be saved, so nothing was changed: %@", error.localizedDescription)
+            }
+            throw error
+        }
     }
 
     func saveGoogleApp(clientID: String, secret: String?) async throws {
@@ -803,7 +897,8 @@ final class ConnectorCenter: ConnectorToolProviding {
             throw CancellationError()
         }
         if let token = Self.trimmed(token) {
-            try await saveCredential(.token(token), for: id, at: record.credentialDestination)
+            let value = tokenHeader == nil ? Self.prefixed(token, for: record) : token
+            try await saveCredential(.token(value), for: id, at: record.credentialDestination)
             guard self.record(id) != nil else {
                 try await store { try $0.delete(id) }
                 throw CancellationError()
@@ -811,7 +906,10 @@ final class ConnectorCenter: ConnectorToolProviding {
             update(id) {
                 $0.authorization = .token
                 $0.oauthClientID = nil
-                if let tokenHeader { $0.tokenHeader = Self.trimmed(tokenHeader) }
+                if let tokenHeader {
+                    $0.tokenHeader = Self.trimmed(tokenHeader)
+                    $0.tokenPrefix = nil
+                }
             }
         } else if let clientID = Self.trimmed(clientID) {
             try await saveCredential(.client(id: clientID, secret: Self.trimmed(clientSecret)), for: id,
@@ -824,6 +922,7 @@ final class ConnectorCenter: ConnectorToolProviding {
                 $0.authorization = .oauth
                 $0.oauthClientID = clientID
                 $0.tokenHeader = nil
+                $0.tokenPrefix = nil
             }
         }
         sessions[id] = nil
@@ -872,9 +971,14 @@ final class ConnectorCenter: ConnectorToolProviding {
 
     func cancelConnect(_ id: UUID) {
         connectTasks[taskKey(id)]?.cancel()
+        calendarSignIns[taskKey(id)]?.cancel()
     }
 
     func disconnect(_ id: UUID) {
+        if let onRemoteConnectorAction {
+            onRemoteConnectorAction(id, .disconnect)
+            return
+        }
         let key = taskKey(id)
         cancelConnect(id)
         forgetCredential(key, keepingClient: true)
@@ -891,17 +995,24 @@ final class ConnectorCenter: ConnectorToolProviding {
                 $0.tools = []
                 $0.workspaceToolEndpoints = nil
                 $0.toolsUpdatedAt = nil
+                $0.googleUISignInEnded = nil
+                $0.googleMailboxSignInEnded = nil
             }
         }
     }
 
     func removalKeepsSignIn(_ id: UUID) -> Bool {
+        if onRemoteConnectorAction != nil { return remoteRemovalsKeepingSignIn.contains(id) }
         let key = taskKey(id)
         return record(id)?.signsInPerAccount == true
             && connectors.contains { $0.id != id && $0.signsInPerAccount && $0.credentialID == key }
     }
 
     func remove(_ id: UUID) {
+        if let onRemoteConnectorAction {
+            onRemoteConnectorAction(id, .remove)
+            return
+        }
         let key = taskKey(id)
         if !removalKeepsSignIn(id) {
             cancelConnect(id)
@@ -913,7 +1024,7 @@ final class ConnectorCenter: ConnectorToolProviding {
         closeLocalServer(id)
         if record(id)?.program != nil {
             let folder = programFolder(id)
-            Task.detached { try? FileManager.default.removeItem(at: folder) }
+            Task.detached { await ConnectorPrograms.removeFolder(folder) }
         }
         toolRefreshes.removeValue(forKey: id)?.cancel()
         sessions[id] = nil
@@ -1159,19 +1270,17 @@ final class ConnectorCenter: ConnectorToolProviding {
             try Task.checkCancellation()
             let target = try await settleAccount(accountID, provider: provider, address: identity, credential: credential)
             ConnectorSignInContext.onAccountSettled?(target)
-        } catch let error where Self.isCancellation(error) {
+        } catch let error where Task.isCancelled || Self.isCancellation(error) {
             ConnectorSignInContext.onCancel?()
             if address == nil {
                 for record in accountRecords(accountID) where record.account == nil { remove(record.id) }
             }
             return
         } catch OAuthAPISession.Failure.signInRequired {
-            if Task.isCancelled { return }
             for record in accountRecords(accountID) where record.googleAgentDisabled != true {
                 update(record.id) { $0.status = .signInRequired }
             }
         } catch {
-            if Task.isCancelled { return }
             let text = message(for: error, connector: first)
             for record in accountRecords(accountID) { failures[record.id] = text }
         }
@@ -1724,7 +1833,7 @@ final class ConnectorCenter: ConnectorToolProviding {
                 $0.toolsUpdatedAt = environment.now()
             }
         } catch let error where Self.isCancellation(error) {
-            return
+            if self.record(id)?.status != .connected { closeLocalServer(id) }
         } catch {
             if Task.isCancelled { return }
             closeLocalServer(id)
@@ -1779,7 +1888,9 @@ final class ConnectorCenter: ConnectorToolProviding {
         case ProgramFailure.missingRuntime(let advice): advice
         case ProgramFailure.missingSpec: L10n.string("Yardlet no longer has what this program starts with. Remove it and add it again.")
         case ConnectorOAuthError.timedOut: L10n.string("The program didn't answer within 3 minutes.")
-        case let failure as MCPStdioError: L10n.format("The program stopped: %@", failure.localizedDescription)
+        case let MCPStdioError.rpc(_, message): L10n.format("The program answered with an error: %@", message)
+        case let MCPStdioError.exited(reason) where !reason.isEmpty: L10n.format("The program stopped: %@", reason)
+        case let failure as MCPStdioError: failure.localizedDescription
         default: message(for: error, connector: record)
         }
     }
@@ -1818,6 +1929,8 @@ final class ConnectorCenter: ConnectorToolProviding {
         var nextActivity: [UUID: Activity] = [:]
         var nextFailures: [UUID: String] = [:]
         var disabled: Set<UUID> = []
+        var nextActions: [UUID: Set<RemoteConnectorAction>] = [:]
+        var keepingSignIn: Set<UUID> = []
 
         for info in remoteConnectors {
             guard let id = UUID(uuidString: info.id) else { continue }
@@ -1851,6 +1964,8 @@ final class ConnectorCenter: ConnectorToolProviding {
             else if info.activity == "waitingForBrowser" { nextActivity[id] = .waitingForBrowser }
             if let failure = info.failure, !failure.isEmpty { nextFailures[id] = failure }
             if info.enabled == false { disabled.insert(id) }
+            nextActions[id] = Set((info.actions ?? []).compactMap(RemoteConnectorAction.init(rawValue:)))
+            if info.removalKeepsSignIn == true { keepingSignIn.insert(id) }
         }
 
         connectors = records
@@ -1859,6 +1974,8 @@ final class ConnectorCenter: ConnectorToolProviding {
         failures = nextFailures
         offInTasks = disabled.isEmpty ? [:] : [Self.hostScopeID: disabled]
         remoteXcodeDescription = xcodeDescription
+        remoteConnectorActions = nextActions
+        remoteRemovalsKeepingSignIn = keepingSignIn
     }
 
     func setConnector(_ connectorID: UUID, on: Bool, inTask taskID: UUID) {
@@ -2170,6 +2287,12 @@ final class ConnectorCenter: ConnectorToolProviding {
         }
         guard let answer else {
             let seconds = Int(limit.components.seconds)
+            if let client = stdioClients[record.id], await !client.initialized {
+                let program = record.program.map { " (\($0.program))" } ?? ""
+                return .failure("\(name) was not run: Yardlet waited \(seconds) seconds for \(record.name)'s program\(program) to "
+                    + "start and answer its first message. A first start can take longer while the program is being downloaded. "
+                    + "The call did not go out, so calling it again is safe.", .timedOut, retry: .later)
+            }
             guard readOnly else {
                 return .failure("\(record.name) did not answer within \(seconds) seconds, so Yardlet stopped waiting and "
                     + "cancelled the request. Whether \(name) took effect is unknown: check before calling it again.",
@@ -2289,9 +2412,11 @@ final class ConnectorCenter: ConnectorToolProviding {
 
     func mailAccounts() -> [(MailAccount, any MailAccountTransport)] {
         connectors.compactMap { record in
-            guard let address = record.account, let service = record.localService,
-                  service == .gmail ? record.googleMailboxSignIn == true : record.status == .connected else { return nil }
+            guard let address = record.account, let service = record.localService else { return nil }
             let tools = ConnectorToolNaming.accountToolPrefix(for: service, among: connectors)
+            guard service == .gmail ? record.googleMailboxSignIn == true : record.status == .connected else {
+                return signedOutMailAccount(record, service: service, address: address, tools: tools)
+            }
             switch service {
             case .gmail:
                 let account = MailAccount(id: record.credentialID, address: address, provider: .gmail, connectorSlug: tools)
@@ -2312,7 +2437,39 @@ final class ConnectorCenter: ConnectorToolProviding {
         }
     }
 
+    private func signedOutMailAccount(_ record: ConnectorRecord, service: LocalConnectorService, address: String,
+                                      tools: String?) -> (MailAccount, any MailAccountTransport)? {
+        switch service {
+        case .gmail:
+            let hasOther = connectors.contains {
+                $0.localService == .imapMail && $0.account?.caseInsensitiveCompare(address) == .orderedSame
+            }
+            guard record.googleMailboxSignInEnded == true, !hasOther else { return nil }
+            return (MailAccount(id: record.credentialID, address: address, provider: .gmail, connectorSlug: tools, needsSignIn: true),
+                    SignedOutMailTransport())
+        case .outlookMail where record.needsItsSignInAgain:
+            return (MailAccount(id: record.credentialID, address: address, provider: .outlook, connectorSlug: tools, needsSignIn: true),
+                    SignedOutMailTransport())
+        case .imapMail where record.needsItsSignInAgain:
+            return (MailAccount(id: record.id, address: address, provider: .imap, connectorSlug: tools, service: record.name,
+                                needsSignIn: true),
+                    SignedOutMailTransport(message: L10n.string("The mail server refused the app password.")))
+        default:
+            return nil
+        }
+    }
+
     func signInGoogleCalendarUI(account requestedID: UUID? = nil) async throws {
+        let key = requestedID ?? UUID()
+        let signIn = Task { try await performGoogleCalendarSignIn(account: requestedID) }
+        calendarSignIns[key] = signIn
+        defer { if calendarSignIns[key] == signIn { calendarSignIns[key] = nil } }
+        try await withTaskCancellationHandler {
+            try await signIn.value
+        } onCancel: { signIn.cancel() }
+    }
+
+    private func performGoogleCalendarSignIn(account requestedID: UUID?) async throws {
         guard googleBuiltInApp != nil else { throw GoogleSignInError.noApp }
         let id = requestedID ?? UUID()
         let original = requestedID.flatMap { account($0) }
@@ -2390,29 +2547,44 @@ final class ConnectorCenter: ConnectorToolProviding {
         }) else { return }
         for record in accountRecords(id) {
             update(record.id) {
-                if !calendar, previousCalendar === calendarUISessions[id] { $0.hasGoogleUISignIn = false }
-                if !mailbox, previousMailbox === mailboxUISessions[id] { $0.googleMailboxSignIn = false }
+                if !calendar, previousCalendar === calendarUISessions[id], $0.hasGoogleUISignIn {
+                    $0.hasGoogleUISignIn = false
+                    $0.googleUISignInEnded = true
+                }
+                if !mailbox, previousMailbox === mailboxUISessions[id], $0.googleMailboxSignIn == true {
+                    $0.googleMailboxSignIn = false
+                    $0.googleMailboxSignInEnded = true
+                }
             }
         }
     }
 
     func calendarAccounts() -> [(CalendarAccount, any CalendarAccountTransport)] {
         connectors.compactMap { record in
-            guard let service = record.localService,
-                  service == .googleCalendar ? record.hasGoogleUISignIn : record.status == .connected else { return nil }
+            guard let service = record.localService else { return nil }
+            guard service == .googleCalendar ? record.hasGoogleUISignIn : record.status == .connected else {
+                guard let address = record.account,
+                      service == .googleCalendar ? record.googleUISignInEnded == true
+                        : service == .outlookCalendar && record.needsItsSignInAgain else { return nil }
+                let account = CalendarAccount(id: record.credentialID, provider: service == .googleCalendar ? .google : .outlook,
+                                              address: address,
+                                              connectorSlug: ConnectorToolNaming.accountToolPrefix(for: service, among: connectors),
+                                              needsSignIn: true)
+                return (account, SignedOutCalendarTransport())
+            }
             switch service {
             case .googleCalendar:
                 guard let address = record.account else { return nil }
                 let account = CalendarAccount(id: record.credentialID, provider: .google, address: address,
                                               connectorSlug: ConnectorToolNaming.accountToolPrefix(for: service, among: connectors))
                 let api = GoogleCalendarAPI(rest: GoogleREST(base: environment.google.calendarAPI, session: googleUISession(for: record)))
-                return (account, GoogleCalendarTransport(api: api, account: account, timeZone: environment.timeZone()))
+                return (account, GoogleCalendarTransport(api: api, account: account, timeZone: environment.timeZone))
             case .outlookCalendar:
                 guard let address = record.account else { return nil }
                 let account = CalendarAccount(id: record.credentialID, provider: .outlook, address: address,
                                               connectorSlug: ConnectorToolNaming.accountToolPrefix(for: service, among: connectors))
                 let api = OutlookCalendarAPI(graph: GraphAPI(base: environment.microsoft.graph, session: accountSession(for: record)))
-                return (account, OutlookCalendarTransport(api: api, account: account, timeZone: environment.timeZone()))
+                return (account, OutlookCalendarTransport(api: api, account: account, timeZone: environment.timeZone))
             case .appleCalendar:
                 guard let store = environment.macData else { return nil }
                 let account = CalendarAccount(id: record.id, provider: .apple, connectorSlug: record.slug)
@@ -2929,14 +3101,14 @@ actor ConnectorSession {
         }
         var early: Refresh?
         if let current = credential, current.kind == .oauth, current.needsRefresh(at: now()) {
-            early = await refresh(from: current.accessToken)
+            early = try await refresh(from: current.accessToken)
         }
         let tokenUsed = credential?.accessToken
         do {
             return try await operation(client)
         } catch MCPHTTPError.unauthorized(let challenge) {
             let outcome: Refresh
-            if let early, !early.isRefreshed { outcome = early } else { outcome = await refresh(from: tokenUsed) }
+            if let early, !early.isRefreshed { outcome = early } else { outcome = try await refresh(from: tokenUsed) }
             switch outcome {
             case .refreshed: break
             case .refused: throw Failure.signInRequired(challenge)
@@ -2950,14 +3122,14 @@ actor ConnectorSession {
         }
     }
 
-    private func refresh(from staleToken: String?) async -> Refresh {
+    private func refresh(from staleToken: String?) async throws -> Refresh {
         if let current = credential?.accessToken, current != staleToken { return .refreshed }
-        if let refreshing { return await refreshing.value }
-        let task = Task { await renew() }
+        let task = refreshing ?? Task {
+            defer { refreshing = nil }
+            return await renew()
+        }
         refreshing = task
-        let outcome = await task.value
-        refreshing = nil
-        return outcome
+        return try await task.valueUnlessCancelled()
     }
 
     private func renew() async -> Refresh {
@@ -2969,6 +3141,7 @@ actor ConnectorSession {
             guard let current = credential, current.kind == .oauth, current.refreshToken != nil else { return .refused }
             do {
                 let refreshed = try await ConnectorOAuth.refresh(current, http: http, now: now())
+                guard credential == current else { return .refreshed }
                 switch Result(catching: { try credentials.load(id) }) {
                 case .success(let stored?) where stored.refreshToken != current.refreshToken: break
                 case .success(nil): break
@@ -2980,7 +3153,8 @@ actor ConnectorSession {
             } catch let error where Self.isRefusal(error) {
                 if await adoptStoredReplacement() { return .refreshed }
                 try? await sleep(Self.refreshRetryDelays[0])
-                return await adoptStoredReplacement() ? .refreshed : .refused
+                let hasReplacement = await adoptStoredReplacement()
+                return hasReplacement || credential != current ? .refreshed : .refused
             } catch {
                 failure = Self.describe(error)
                 if attempt < Self.refreshRetryDelays.count {

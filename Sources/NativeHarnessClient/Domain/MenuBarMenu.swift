@@ -36,11 +36,15 @@ struct MenuBarMenu: Equatable, Sendable {
         let line: String
         let help: String
         var detail: String = ""
+        var resets: String? = nil
     }
 
     var sections: [Section] = []
     var usage: [UsageAccount] = []
     var usageToday: String?
+#if os(Windows)
+    var update: UpdateLine?
+#endif
     var keepsScreenAwake = false
     var screenAwakePausedForBattery = false
     var keepsAwakeWithLidClosed = false
@@ -169,7 +173,8 @@ enum MenuBarMenuProjection {
                 help: ([[label, harnesses].joined(separator: " · ")] + windows.map {
                     limitLine($0.window, now: now, locale: locale, timeZone: timeZone)
                 }).joined(separator: "\n"),
-                detail: detail.joined(separator: " · ")
+                detail: detail.joined(separator: " · "),
+                resets: windowResetSummary(account.metrics, now: now)
             )
         }
     }

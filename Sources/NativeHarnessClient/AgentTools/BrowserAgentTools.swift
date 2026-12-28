@@ -74,7 +74,6 @@ final class BrowserAgentTools {
     var commandTimeout: Duration = .seconds(15)
     var loadTimeout: Duration = .seconds(30)
     var vault: VaultCenter?
-    var takesOwnProfile: (@MainActor (UUID, String, String) -> Bool)?
     var setupsPictured: (@Sendable (Data) async -> [OneTimeCodeSetup])?
     var marksPicture: (@Sendable (Data, String, [BrowserAgentMark], Double) async -> Data?)?
     var clipboardIsConcealed: () -> Bool = { false }
@@ -84,6 +83,7 @@ final class BrowserAgentTools {
     weak var handoffs: (any BrowserHandoffPresenting)?
     static let handoffDefaultWait: Duration = .seconds(600)
     var fileChooserWait: Duration = .seconds(2)
+    var coverSettleTime: Duration = .milliseconds(300)
     var frameAskInterval: Duration = .seconds(3)
     static let vaultBoundary = AgentToolFailure(.refused, retry: .no)
     var handoffNotices: [UUID: Set<String>] = [:]
@@ -572,15 +572,15 @@ final class BrowserAgentTools {
             let place = Self.over(windows.filter { $0.kind == kind })
             return switch kind {
             case .passkey:
-                "\(name) is open \(place): it waits for the person at this Mac (a passkey, a phone's QR code or a security "
+                "\(name) is open \(place): it waits for the person at this \(HostWords.kind) (a passkey, a phone's QR code or a security "
                     + "key, or a note that none is available), and the page's request waits until it closes."
             case .signIn:
-                "\(name) is open \(place): it asks the person at this Mac for a username and password, and the page waits "
+                "\(name) is open \(place): it asks the person at this \(HostWords.kind) for a username and password, and the page waits "
                     + "until it closes."
             case .print:
-                "\(name) is open \(place): it waits for the person at this Mac, and the page waits until it closes."
+                "\(name) is open \(place): it waits for the person at this \(HostWords.kind), and the page waits until it closes."
             case .other:
-                "\(name) is open \(place) and waits for the person at this Mac."
+                "\(name) is open \(place) and waits for the person at this \(HostWords.kind)."
             }
         }
         let tabs = windows.contains { $0.tab != nil }
@@ -600,7 +600,7 @@ final class BrowserAgentTools {
     static func describeUnknownTabDialog(_ windows: [BrowserChromiumWindow]) -> String {
         let names = kinds(of: windows).map { name(of: $0, in: windows) }.joined(separator: " and ")
         return names.prefix(1).uppercased() + names.dropFirst() + " is open in the browser, and which tab opened it is not known, "
-            + "so it may be another task's. It waits for the person at this Mac, who alone can close it."
+            + "so it may be another task's. It waits for the person at this \(HostWords.kind), who alone can close it."
     }
 
     static func describe(_ prompt: BrowserPermissionPrompt) -> String {
@@ -643,7 +643,7 @@ final class BrowserAgentTools {
         case .opened:
             return "The page opened \(request.url) in \(app), outside the browser."
         case .noApp:
-            return "The page tried to open \(request.url), which no app on this Mac opens; nothing happened."
+            return "The page tried to open \(request.url), which no app on this \(HostWords.kind) opens; nothing happened."
         case .ignored:
             return "The page asked again to open \(request.url) in another app; as in Chrome, the browser lets that through only "
                 + "after the next click or key press."
@@ -700,7 +700,7 @@ final class BrowserAgentTools {
     }
 
     private func allowFile(_ address: String, on page: BrowserAgentPage, sessionID: UUID?, shown: Bool = false) async throws {
-        guard let path = BrowserAgentWorkspaceFile.realPath(ofFileAddress: address),
+        guard let path = BrowserAgentWorkspaceFile.realPath(ofFileAddress: address, lookingIn: page.workspaceRoots),
               !BrowserAgentWorkspaceFile.isInside(path, roots: page.workspaceRoots) else { return }
         if let sessionID, openedOutsideFolders[sessionID]?.contains(path) == true { return }
         guard let sessionID, await allowsFileOutsideFolders(sessionID, path) else {
@@ -1095,7 +1095,7 @@ final class BrowserAgentTools {
         let point: (x: Double, y: Double)
         let target: String
         if let ref = arguments["ref"]?.stringValue {
-            point = try await center(of: ref, on: page)
+            point = try await reachableCenter(of: ref, on: page)
             target = ref
         } else if let x = arguments["x"]?.doubleValue, let y = arguments["y"]?.doubleValue {
             point = (x, y)
@@ -1144,61 +1144,44 @@ final class BrowserAgentTools {
         } catch let error as BrowserAgentToolError where !error.message.contains(" is stale") {
             throw BrowserAgentToolError("\(ref) cannot take keyboard focus, so it is not a text field.")
         }
-        let kind = try await call(page, ref: ref, element: element, function: """
-            function() {
-              \(VaultPageScripts.passwordFieldTests)
-              if (this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement) {
-                if (this.readOnly || this.disabled) return 'readonly';
-                this.select();
-                return isPasswordField(this) || looksLikeCodeField(this) ? 'signIn' : 'field';
-              }
-              if (this.isContentEditable) {
-                const range = document.createRange();
-                range.selectNodeContents(this);
-                const selection = window.getSelection();
-                selection.removeAllRanges();
-                selection.addRange(range);
-                return 'editable';
-              }
-              return 'other';
-            }
-            """)
-        switch kind.stringValue {
+        let field = try await call(page, ref: ref, element: element, function: Self.fieldFunction)
+        switch field.stringValue {
         case "readonly": throw BrowserAgentToolError("\(ref) is read-only or disabled.")
         case "other": throw BrowserAgentToolError("\(ref) is not an editable text field.")
-        case "signIn": try await takeOwnProfile(sessionID, on: page, how: "typed into a password or code field",
-                                                undone: "nothing was typed", again: "type again")
         default: break
+        }
+        if let holder = field["lost"]?.stringValue {
+            throw BrowserAgentToolError("Nothing was typed: \(ref) did not keep the keyboard focus, and "
+                + (holder.isEmpty ? "no element has it now." : "\(holder) has it now, which is not an editable text field.")
+                + " browser_snapshot shows the page as it is now.")
         }
         if text.isEmpty {
             try await dispatch(BrowserAgentKeyPress.parse("Backspace")!, on: page)
         } else {
             _ = try await send(page, "Input.insertText", ["text": .string(text)])
         }
-        var summary = "Typed \(text.count) characters into \(ref)"
+        var summary = "Typed \(text.count) characters into "
+            + (field["moved"]?.stringValue.map { "\($0), which took the keyboard focus from \(ref)" } ?? ref)
+        let isGone = (try? await call(page, ref: ref, element: element, function: "function() { return this.isConnected; }")) == .bool(false)
         if arguments["submit"]?.boolValue == true {
             try await dispatch(BrowserAgentKeyPress.parse("Enter")!, on: page)
             summary += " and pressed Enter"
         }
-        return .text(summary + ".")
+        return .text(summary + "." + (isGone && field["moved"] == nil
+            ? " The page took \(ref) away while it was typed into; browser_snapshot shows whether the text stayed." : ""))
     }
 
     private func pressKey(_ arguments: JSONValue, on page: BrowserAgentPage, sessionID: UUID?) async throws -> AgentToolResult {
         guard let name = arguments["key"]?.stringValue else {
             throw BrowserAgentToolError("browser_press_key needs a key.")
         }
-        guard let press = BrowserAgentKeyPress.parse(name) else {
+        guard let press = BrowserAgentKeyPress.parse(name, usesMacEditingCommands: usesMacEditingCommands) else {
             throw BrowserAgentToolError("Unknown key \(name). Use names like Enter, Tab, Escape, ArrowDown, "
                 + "Backspace, or one character, with modifiers joined by + (Shift+Tab, Meta+a).")
         }
-        if press.macEditingCommands.contains(where: { $0.hasPrefix("paste") }), clipboardIsConcealed() {
+        if press.pastes(usesMacEditingCommands: usesMacEditingCommands), clipboardIsConcealed() {
             throw BrowserAgentToolError("The clipboard holds what a password manager copied for the person, so Yardlet does not "
                 + "paste it for you. Fill a saved sign-in with browser_fill_credential, or type the text.")
-        }
-        if press.insertsText, sessionID != nil, takesOwnProfile != nil,
-           await VaultPageScripts.focusMayBePassword(page.cdp, timeout: commandTimeout) {
-            try await takeOwnProfile(sessionID, on: page, how: "pressed keys in a password field", undone: "no key was pressed",
-                                     again: "focus the field and press the key again")
         }
         try await dispatch(press, on: page)
         return .text("Pressed \(name).")
@@ -1308,6 +1291,11 @@ final class BrowserAgentTools {
         let wanted = [appears, disappears].compactMap { $0 }
         var reading: PageTextReading?
         while true {
+            if page.isClosed() { throw BrowserDevToolsError.closed }
+            if page.openFailure() != nil || page.crash() != nil {
+                throw BrowserAgentToolError("browser_wait_for stopped: tabId \"\(page.tabID)\" has no page to wait for.")
+            }
+            if page.dialog != nil { throw BrowserAgentDialogOpened() }
             var appeared = true, gone = true
             if !wanted.isEmpty {
                 let read = try await readPageText(page, showing: wanted, after: reading)
@@ -1443,9 +1431,9 @@ final class BrowserAgentTools {
         var lines = ["Waited \(Self.format(timeout)) seconds for \(wanted.joined(separator: " and ")); "
             + (count == 1 ? "it did not." : count == 2 ? "neither happened." : "none of them happened.")]
         if let network {
-            let urls = network.inFlightURLs
-            lines.append("\(urls.count) XHR or fetch request" + (urls.count == 1 ? " is" : "s are") + " still in flight"
-                + (urls.isEmpty ? "." : ": " + urls.prefix(5).joined(separator: ", ") + (urls.count > 5 ? ", …" : "") + "."))
+            let urls = network.inFlightURLs, count = network.inFlightCount
+            lines.append("\(count) XHR or fetch request" + (count == 1 ? " is" : "s are") + " still in flight"
+                + (urls.isEmpty ? "." : ": " + urls.prefix(5).joined(separator: ", ") + (count > min(urls.count, 5) ? ", …" : "") + "."))
         }
         var loaded = true
         if let state = try? await evaluateValue(page, "[location.href, document.title, document.readyState]").arrayValue?
@@ -1769,7 +1757,7 @@ final class BrowserAgentTools {
         }
         let text = arguments["text"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
         let ceiling = sessionID.flatMap { handoffs?.handoffWaitCeiling(for: $0) } ?? .seconds(25 * 60)
-        let asked = arguments["timeout"]?.doubleValue.map { Duration.milliseconds(Int(max(0, $0) * 1000)) } ?? Self.handoffDefaultWait
+        let asked = arguments["timeout"]?.doubleValue.map { Duration.seconds(min(max(0, $0), 86_400)) } ?? Self.handoffDefaultWait
         let timeout = min(asked, ceiling)
         guard let started = page.handOff(String(reason.prefix(500))) else {
             throw BrowserAgentToolError("This browser cannot hand a tab to the person.")
@@ -1935,7 +1923,7 @@ final class BrowserAgentTools {
         }
         var line = "\(request.method) \(request.url) → \(outcome), \(request.resourceType)"
         if request.fromCache { line += ", from cache" }
-        if let duration = request.duration { line += ", \(Int(duration.rounded())) ms" }
+        if let duration = request.duration { line += ", \(Int(saturating: duration.rounded())) ms" }
         return line
     }
 
@@ -1945,11 +1933,6 @@ final class BrowserAgentTools {
         }
         if let refusal = vaultObservationRefusal(page, AgentToolCatalog.evaluate) {
             throw BrowserAgentToolError(refusal, Self.vaultBoundary)
-        }
-        if sessionID != nil, takesOwnProfile != nil,
-           await VaultPageScripts.holdsSignInField(page.cdp, timeout: commandTimeout) {
-            try await takeOwnProfile(sessionID, on: page, what: "what its page scripts do", how: "page script",
-                                     undone: "the function did not run", again: "call browser_evaluate again")
         }
         let document = try? await send(page, "Page.getFrameTree")["frameTree"]?["frame"]?["loaderId"]?.stringValue
         page.vaultFills.noteScript(in: document)
@@ -2048,7 +2031,7 @@ final class BrowserAgentTools {
         let (windows, unknownTab) = browserDialogs(sessionID)
         if page.dialog == nil, let sessionID, !windows.isEmpty {
             guard !accept else {
-                throw BrowserAgentToolError(Self.describeBrowserDialog(windows) + " Only the person at this Mac can complete it; "
+                throw BrowserAgentToolError(Self.describeBrowserDialog(windows) + " Only the person at this \(HostWords.kind) can complete it; "
                     + "browser_handle_dialog with accept false closes it.")
             }
             guard directory?.closeBrowserDialogs(for: sessionID) == true else {
@@ -2115,8 +2098,23 @@ final class BrowserAgentTools {
             }
         }
         _ = page.answerFileDialog(paths: paths)
+        let took = await tookFiles(chooser.id, on: page)
+        guard took != false else {
+            throw BrowserAgentToolError("The page did not take the files: the file input they were for is gone or refused them. "
+                + "browser_snapshot shows the page as it is now; a click on its file input opens the chooser again.",
+                AgentToolFailure(.notFound, retry: .withChanges, details: ["tabId": .string(String(page.tabID))]))
+        }
         return .text("Gave the file chooser " + paths.map { "“\(URL(filePath: $0).lastPathComponent)”" }
-            .joined(separator: ", ") + ".")
+            .joined(separator: ", ") + "." + (took == nil ? " The page has not confirmed it yet." : ""))
+    }
+
+    private func tookFiles(_ chooser: Int, on page: BrowserAgentPage) async -> Bool? {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while page.dialog == nil, !Task.isCancelled, ContinuousClock.now < deadline {
+            if let took = page.tookFiles(chooser) { return took }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        return page.tookFiles(chooser)
     }
 
     func dispatch(_ press: BrowserAgentKeyPress, on page: BrowserAgentPage) async throws {
@@ -2168,6 +2166,53 @@ final class BrowserAgentTools {
         return (box.x + box.width / 2, box.y + box.height / 2)
     }
 
+    private func reachableCenter(of ref: String, on page: BrowserAgentPage) async throws -> (x: Double, y: Double) {
+        let first = try await center(of: ref, on: page)
+        guard try await cover(of: ref, at: first, on: page) != nil else { return first }
+        try await Task.sleep(for: coverSettleTime)
+        let point = try await center(of: ref, on: page)
+        guard let cover = try await cover(of: ref, at: point, on: page) else { return point }
+        let place = "(\(Self.format(point.x)), \(Self.format(point.y)))"
+        guard !cover.isEmpty else {
+            throw BrowserAgentToolError("\(ref) was not clicked: its center \(place) is outside the visible part of the page or of "
+                + "its frame, even after scrolling. browser_scroll or browser_resize can bring it into view.")
+        }
+        throw BrowserAgentToolError("\(ref) was not clicked: \(cover) covers it at \(place) and would take the click. Close what "
+            + "covers it or scroll it clear, then try again. browser_click with that x and y clicks what is on top.")
+    }
+
+    private func cover(of ref: String, at point: (x: Double, y: Double), on page: BrowserAgentPage) async throws -> String? {
+        var x = point.x, y = point.y
+        func cover(over element: BrowserAgentSnapshot.Ref) async throws -> String? {
+            try await call(page, ref: ref, element: element, arguments: [
+                .object(["value": .number(x)]), .object(["value": .number(y)])
+            ], function: Self.coverFunction)["cover"]?.stringValue
+        }
+        do {
+            let element = try element(ref, on: page)
+            for owner in try frameOwners(of: element, ref: ref, on: page).reversed() {
+                if let found = try await cover(over: owner) { return found }
+                let corner = try await contentCorner(of: owner, ref: ref, on: page)
+                x -= corner.x
+                y -= corner.y
+            }
+            return try await cover(over: element)
+        } catch let error where error is BrowserAgentDialogOpened || error is CancellationError {
+            throw error
+        } catch {
+            return nil
+        }
+    }
+
+    private func contentCorner(of owner: BrowserAgentSnapshot.Ref, ref: String, on page: BrowserAgentPage) async throws
+        -> (x: Double, y: Double) {
+        let model = try await send(page, "DOM.getBoxModel", ["backendNodeId": .integer(Int64(owner.node))],
+                                   session: owner.session, ref: ref)
+        let content = model["model"]?["content"]?.arrayValue?.compactMap(\.doubleValue) ?? []
+        guard content.count == 8 else { throw BrowserAgentToolError("\(ref)'s frame has no box on the page.") }
+        return (stride(from: 0, to: 8, by: 2).map { content[$0] }.min()!, stride(from: 1, to: 8, by: 2).map { content[$0] }.min()!)
+    }
+
     private func scrollIntoView(_ ref: String, _ element: BrowserAgentSnapshot.Ref, on page: BrowserAgentPage) async throws {
         for owner in try frameOwners(of: element, ref: ref, on: page).reversed() {
             _ = try await send(page, "DOM.scrollIntoViewIfNeeded", ["backendNodeId": .integer(Int64(owner.node))],
@@ -2197,12 +2242,9 @@ final class BrowserAgentTools {
                                    session: element.session, ref: ref)
         var offset = (x: 0.0, y: 0.0)
         for owner in try frameOwners(of: element, ref: ref, on: page) {
-            let model = try await send(page, "DOM.getBoxModel", ["backendNodeId": .integer(Int64(owner.node))],
-                                       session: owner.session, ref: ref)
-            let content = model["model"]?["content"]?.arrayValue?.compactMap(\.doubleValue) ?? []
-            guard content.count == 8 else { throw BrowserAgentToolError("\(ref)'s frame has no box on the page.") }
-            offset.x += stride(from: 0, to: 8, by: 2).map { content[$0] }.min()!
-            offset.y += stride(from: 1, to: 8, by: 2).map { content[$0] }.min()!
+            let corner = try await contentCorner(of: owner, ref: ref, on: page)
+            offset.x += corner.x
+            offset.y += corner.y
         }
         for quad in quads["quads"]?.arrayValue ?? [] {
             let points = quad.arrayValue?.compactMap(\.doubleValue) ?? []
@@ -2365,6 +2407,6 @@ final class BrowserAgentTools {
     }
 
     static func format(_ value: Double) -> String {
-        value.rounded() == value ? String(Int(value)) : String(format: "%.1f", value)
+        Int(exactly: value).map { String($0) } ?? String(format: "%.1f", value)
     }
 }

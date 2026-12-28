@@ -15,7 +15,8 @@ final class AppModel {
     let modelCatalogs: HarnessModelCatalogStore
     let composerDrafts: ComposerDrafts
     let taskWorkspaces: TaskWorkspaceStore
-    let splits: SplitStore
+    let splitWindows: SplitWindows
+    var splits: SplitStore { splitWindows.front }
     let projects: ProjectStore
     let codexEnvironmentManager: CodexEnvironmentManager?
     let worktrees: TaskWorktreeService
@@ -72,11 +73,11 @@ final class AppModel {
         get { taskShells.launch }
         set { taskShells.launch = newValue }
     }
-    private(set) var codexCapabilitiesBySessionID: [UUID: CodexCapabilityState] = [:]
+    let codexCapabilitiesBySessionID = TaskStateTable<CodexCapabilityState>()
     private(set) var codexStatusBySessionID: [UUID: CodexStatusReading] = [:]
-    private(set) var providerCapabilitiesBySessionID: [UUID: ProviderCapabilityState] = [:]
+    let providerCapabilitiesBySessionID = TaskStateTable<ProviderCapabilityState>()
     private(set) var harnessSwitchesBySessionID: [UUID: HarnessSwitchState] = [:]
-    private(set) var providerUsageBySessionID: [UUID: HarnessProtocolUsage] = [:]
+    let providerUsageBySessionID = TaskStateTable<HarnessProtocolUsage>()
     private(set) var restoredCodexTokenUsageBySessionID: [UUID: CodexThreadTokenUsage] = [:]
     @ObservationIgnored private var savedContextUsage: [UUID: TaskContextUsageSnapshot] = [:]
     @ObservationIgnored private var contextUsageSaves: [UUID: Task<Void, Never>] = [:]
@@ -141,7 +142,7 @@ final class AppModel {
     @ObservationIgnored private(set) var publicationCounts = AppModelPublicationCounts()
     @ObservationIgnored private(set) var eventsBySessionID: [UUID: [HarnessEventEnvelope]] = [:]
     @ObservationIgnored private(set) var providerActivityBySessionID: [UUID: Date] = [:]
-    @ObservationIgnored private var transcriptBuilders: [UUID: TranscriptBuilder] = [:]
+    @ObservationIgnored private let transcriptBuilders = TranscriptBuilderTable()
     @ObservationIgnored private var pendingTranscriptDeltas: [UUID: [PendingTranscriptDelta]] = [:]
     @ObservationIgnored private var transcriptPublicationTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var codexSnapshotCheckpointTasks: [UUID: Task<Void, Never>] = [:]
@@ -229,7 +230,7 @@ final class AppModel {
     @ObservationIgnored private let legacyFolderPreferences: LegacyProjectFolderPreferences
     private var notifiedBackgroundStates = Set<String>()
     private(set) var adaptersBySessionID: [UUID: any HarnessAdapter] = [:]
-    private(set) var handlesBySessionID: [UUID: HarnessSessionHandle] = [:]
+    let handlesBySessionID = TaskStateTable<HarnessSessionHandle>()
     private var eventTasksBySessionID: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored var agentTools: (any AgentToolLaunchProviding)?
     var connectorCenter: ConnectorCenter?
@@ -247,6 +248,9 @@ final class AppModel {
     @ObservationIgnored var keepsAwakeWithLidClosed = false
     @ObservationIgnored var lidAwakePause: LidAwakePause?
     var lidSleepHelper: LidSleepHelper?
+#if os(Windows)
+    @ObservationIgnored var settingsUpdateChecks: YardletSettingSwitch?
+#endif
     var launchAtLogin: LaunchAtLogin?
     @ObservationIgnored var settingsVault: VaultCenter?
     var cliUpdates: CLIUpdateCenter?
@@ -288,6 +292,7 @@ final class AppModel {
         fileTaskIndex: FileTaskIndex? = nil,
         codexHistorySelectionRepository: any CodexHistorySelectionRepository = UserDefaultsCodexHistorySelectionRepository(),
         transcriptRepository: any TranscriptRepository = UserDefaultsTranscriptRepository(),
+        conversationArchiveStore: (any ConversationArchiveStore)? = nil,
         composerDraftRepository: any ComposerDraftRepository = InMemoryComposerDraftRepository(),
         taskWorkspaceRepository: any TaskWorkspaceRepository = InMemoryTaskWorkspaceRepository(),
         taskSuggestionRepository: any TaskSuggestionRepository = InMemoryTaskSuggestionRepository(),
@@ -317,10 +322,16 @@ final class AppModel {
         self.connections = connections ?? ProviderConnectionStore()
         self.modelCatalogs = modelCatalogs ?? HarnessModelCatalogStore()
         self.composerDrafts = ComposerDrafts(repository: composerDraftRepository)
-        browserClient()?.currentTask = { [weak store] in store?.selectedSessionID }
         self.taskWorkspaces = TaskWorkspaceStore(repository: taskWorkspaceRepository, browserClient: browserClient)
         self.taskSuggestions = TaskSuggestionStore(repository: taskSuggestionRepository)
-        self.splits = SplitStore(repository: splitRepository)
+        let splitWindows = SplitWindows(repository: splitRepository)
+        self.splitWindows = splitWindows
+        browserClient()?.currentTasks = { [weak store, weak splitWindows, weak taskWorkspaces, weak mailbox] in
+            var current = Set((splitWindows?.onScreenSessionIDs ?? []) + [store?.selectedSessionID].compactMap(\.self))
+            if splitWindows?.showsHomeAnywhere == true { current.insert(TaskWorkspaceStore.draftID) }
+            if mailbox?.isShown == true { current.insert(TaskWorkspaceStore.mailID) }
+            return current.union(taskWorkspaces?.poppedOutBrowserIDs ?? [])
+        }
         self.projects = ProjectStore(
             repository: projectRepository,
             chatWorkspaceHome: chatWorkspaceHome ?? (isVisualFixture
@@ -343,7 +354,10 @@ final class AppModel {
         self.fileTaskIndex = fileTaskIndex
         self.codexHistorySelectionRepository = codexHistorySelectionRepository
         self.transcriptRepository = transcriptRepository
-        self.transcriptSnapshots = TranscriptSnapshotWriter(repository: transcriptRepository)
+        self.transcriptSnapshots = TranscriptSnapshotWriter(
+            repository: transcriptRepository,
+            conversationArchiveStore: conversationArchiveStore
+        )
         self.sessionTitleResolver = sessionTitleResolver
         self.sessionTitleRetryCount = max(0, sessionTitleRetryCount)
         self.sessionTitleRetryInterval = sessionTitleRetryInterval
@@ -371,20 +385,28 @@ final class AppModel {
         continuations.model = self
         transcripts.didSet = { [weak self] id in
             guard let self else { return }
-            let change = self.transcriptTurns.transcriptChanged(id)
+            let change = self.transcriptTurns.transcriptChanged(id, to: self.transcripts.unobservedValue(for: id))
             for entry in self.conversationSearches { entry.search?.transcriptChanged(id, change: change) }
             self.refreshAttentionDetail(for: id)
             if self.taskWaits.isWaiting(on: id), !self.isRunning(id) { self.taskMayHaveSettled(id, urgent: false) }
         }
         codexPresentations.didSet = { [weak self] id in
-            for entry in self?.conversationSearches ?? [] { entry.search?.codexStateChanged(id) }
-            self?.refreshCodexRailState(for: id)
-            self?.refreshAttentionDetail(for: id)
-            self?.linkCodexParentIfNeeded(for: id)
-            self?.keepCodexTokenUsage(for: id)
+            guard let self else { return }
+            self.transcriptSnapshots.sourceChanged(for: id)
+            for entry in self.conversationSearches { entry.search?.codexStateChanged(id) }
+            self.refreshCodexRailState(for: id)
+            self.refreshAttentionDetail(for: id)
+            self.linkCodexParentIfNeeded(for: id)
+            self.keepCodexTokenUsage(for: id)
+            if self.taskWaits.isWaiting(on: id), !self.isRunning(id) { self.taskMayHaveSettled(id, urgent: false) }
         }
         for (id, entries) in initialTranscripts { transcripts[id] = entries }
-        transcriptBuilders = initialTranscripts.mapValues { TranscriptBuilder(entries: $0) }
+        for (id, entries) in initialTranscripts { transcriptBuilders[id] = TranscriptBuilder(entries: entries) }
+        transcriptBuilders.readNow = { [weak self] id in
+            guard let self else { return }
+            self.showPersistedTranscript(self.transcriptSnapshots.restoreNow(id, self.transcriptRestoring([id])), for: id)
+        }
+        transcripts.willRead = { [weak transcriptBuilders = self.transcriptBuilders] id in transcriptBuilders?.readIfUnread(id) }
         errorBySessionID = initialErrors
         for (id, state) in initialCodexPresentation { codexPresentations[id] = state }
         followUps.seed(initialCodexQueues)
@@ -394,9 +416,9 @@ final class AppModel {
             guard let self, !self.isRunning(sessionID) else { return }
             self.scheduleFollowUpDrain(for: sessionID)
         }
-        codexCapabilitiesBySessionID = initialCodexCapabilities
-        providerCapabilitiesBySessionID = initialProviderCapabilities
-        providerUsageBySessionID = initialProviderUsage
+        for (id, state) in initialCodexCapabilities { codexCapabilitiesBySessionID[id] = state }
+        for (id, state) in initialProviderCapabilities { providerCapabilitiesBySessionID[id] = state }
+        for (id, usage) in initialProviderUsage { providerUsageBySessionID[id] = usage }
         if self.connections.codexEnvironmentManager == nil {
             self.connections.codexEnvironmentManager = codexEnvironmentManager
         }
@@ -416,14 +438,23 @@ final class AppModel {
             taskWorkspaces.restoreSelection(in: store)
             importFolderPreferencesIfNeeded(legacyProjectFolderPreferences)
         }
-        splits.adopt(
+        splitWindows.adopt(
             selection: store.selectedSessionID,
             knownSessionIDs: Set(store.sessions.map(\.id)),
             isFinal: !restoresIndexOnLaunch
         )
-        splits.onFocusedSessionChange = { [weak store] id in store?.selectedSessionID = id }
-        store.onSelectionChange = { [weak splits, weak self] id in
-            splits?.focusSession(id)
+        splitWindows.onFocusedSessionChange = { [weak store, weak self] id, isInFront in
+            guard !isInFront else {
+                store?.selectedSessionID = id
+                return
+            }
+            if let id, let self, !self.isRestoringIndex { self.noteConversationOpened(id) }
+            self?.continuations.taskOpened(id)
+            self?.noteMemorySaverScreen()
+        }
+        store.onSelectionChange = { [weak splitWindows, weak self] id in
+            splitWindows?.front.focusSession(id)
+            if let id, let self, !self.isRestoringIndex { self.noteConversationOpened(id) }
             self?.continuations.taskOpened(id)
             self?.noteMemorySaverScreen()
         }
@@ -437,6 +468,9 @@ final class AppModel {
         taskWorkspaces.onSideChatClose = { [weak self] id in self?.endSideChat(of: id) }
         self.connections.onSignedIn = { [weak self] harness, connection, isFirstReading in
             Task { await self?.continuations.continueTasks(afterSignInOf: harness, connection: connection, isFirstReading: isFirstReading) }
+        }
+        self.connections.onSubscriptionPaid = { [weak self] harness, connection in
+            Task { await self?.continuations.clearPaymentErrors(of: harness, connection: connection) }
         }
         resourceMonitor.request = { [weak self] in self?.taskResourceRequest() ?? TaskResourceRequest() }
         resourceMonitor.describe = { [weak self] in self?.taskResourceDescription($0) }
@@ -461,6 +495,12 @@ final class AppModel {
         projects.project(for: session)
     }
 
+    func startNestedDraft(under session: SessionRecord) {
+        let isChat = projects.isChat(session)
+            && (session.isMovedToChats || projects.isChatFolder(session.workspaceURL))
+        composerDrafts.home.startNested(under: session, project: project(for: session), isChat: isChat)
+    }
+
     func instructionSources(for session: SessionRecord) -> TaskInstructionSources {
         InstructionSourceProjection.sources(
             providerReported: instructionSourcesBySessionID[session.id],
@@ -469,26 +509,47 @@ final class AppModel {
         )
     }
 
+    func readInstructionSources(for session: SessionRecord) async -> TaskInstructionSources {
+        let reported = instructionSourcesBySessionID[session.id]
+        let folder = session.workspaceURL, roots = session.additionalRootURLs
+        return await DiskLook.wait(at: folder) {
+            InstructionSourceProjection.sources(providerReported: reported, cwd: folder, additionalRoots: roots)
+        }
+    }
+
     private(set) var hasRestoredIndex = false
 
-    func restoreIndex() async {
+    func restoreIndex(again: Bool = false, waitsForTitles: Bool = true, showsTasksUnread: Bool = false,
+                      onListed: () -> Void = {}) async {
         guard restoresIndexOnLaunch, !hasRestoredIndex else { return }
         isRestoringIndex = true
         do {
             try await store.restore()
+            if again { bootstrapError = nil }
             importFolderPreferencesIfNeeded(legacyFolderPreferences)
             taskWorkspaces.restoreSelection(in: store)
-            splits.restore(
+            splitWindows.restore(
                 knownSessionIDs: Set(store.sessions.map(\.id)),
                 fallbackSessionID: store.selectedSessionID
             )
-            composerDrafts.retainSessions(Set(store.sessions.map(\.id)))
-            await loadPersistedTranscripts()
+            if let archived = store.archivedSessions {
+                composerDrafts.retainSessions(Set(store.sessions.map(\.id)).union(archived.map(\.id)))
+            }
+            let listed = store.sessions.map(\.id)
+            transcriptBuilders.expect(listed, readsWhenAsked: showsTasksUnread)
+            let shown = Set(splitWindows.onScreenSessionIDs + [store.selectedSessionID].compactMap(\.self))
+            await loadPersistedTranscripts(showsTasksUnread ? listed.filter(shown.contains) : listed)
             await loadSavedContextUsage()
-            await loadPersistedGrokSessionMetadata()
             loadPersistedFollowUps()
             restoreQueuedSessionToolStarts()
             loadPersistedCodexHistorySelections()
+            isRestoringIndex = false
+            handlePendingNotificationResponses()
+            handlePendingExternalLinks()
+            onListed()
+            await loadPersistedTranscripts(listed)
+            await loadPersistedGrokSessionMetadata()
+            admitQueuedSessionToolStarts()
             sessionListFollowIsReady = true
             hasRestoredIndex = true
         } catch {
@@ -498,9 +559,12 @@ final class AppModel {
             )
         }
         isRestoringIndex = false
+        if !again { Task { await withdrawQuestionsOfLastRun() } }
         handlePendingNotificationResponses()
         handlePendingExternalLinks()
-        if hasRestoredIndex { await reconcilePersistedProviderTitles() }
+        guard hasRestoredIndex else { return }
+        let titles = Task { await reconcilePersistedProviderTitles() }
+        if waitsForTitles { await titles.value }
     }
 
     func projectForNewTask(workspaceURL: URL, projectID: UUID?, registersProject: Bool = false) async -> Project? {
@@ -547,7 +611,13 @@ final class AppModel {
         let model = Self.modelOption(submission.providerOptions, harness: submission.harness)
         if let limit = PlanLimit(accountChoice(harness: submission.harness, connection: connection), model: model),
            !submission.sentByPerson || submission.approvedLimit != limit { throw limit }
-        let created = try await createSession(for: submission)
+        var checked = submission
+        if !isVisualFixture, AttachmentCheck.holdsFiles(submission.attachments) {
+            checked.attachments = try await AttachmentCheck.ready(submission.attachments,
+                                                                  for: HarnessComposerInputPolicy(harness: submission.harness))
+        }
+        guard !checked.isCalledOff() else { return nil }
+        let created = try await createSession(for: checked)
         if let created, let assignment = submission.accountAssignment {
             accountAssignments.record(assignment, for: created.id)
         }
@@ -567,8 +637,10 @@ final class AppModel {
                 titleOrigin: submission.titleOrigin,
                 initialPrompt: submission.prompt, initialAttachments: submission.attachments,
                 connection: submission.connection, providerOptions: submission.providerOptions,
-                selectsSession: submission.selectsTask, parentTaskID: submission.parentTaskID,
-                takesDraftWorkspace: submission.takesDraftWorkspace, sentByPerson: submission.sentByPerson, approvedLimit: submission.approvedLimit
+                selectsSession: submission.selectsTask, isStillShown: submission.isStillShown,
+                windowID: submission.windowID, parentTaskID: submission.parentTaskID,
+                takesDraftWorkspace: submission.takesDraftWorkspace, sentByPerson: submission.sentByPerson,
+                keepsFirstMessage: submission.keepsFirstMessage, approvedLimit: submission.approvedLimit
             )
             if created == nil, !store.sessions.contains(where: { Project.isSamePath($0.workspaceURL, chatFolder) }),
                (try? FileManager.default.contentsOfDirectory(atPath: chatFolder.path(percentEncoded: false)))?
@@ -585,30 +657,33 @@ final class AppModel {
                 initialPrompt: submission.prompt, initialAttachments: submission.attachments,
                 connection: submission.connection, projectID: submission.projectID,
                 providerOptions: submission.providerOptions,
-                selectsSession: submission.selectsTask, parentTaskID: submission.parentTaskID,
-                takesDraftWorkspace: submission.takesDraftWorkspace, sentByPerson: submission.sentByPerson, approvedLimit: submission.approvedLimit,
+                selectsSession: submission.selectsTask, isStillShown: submission.isStillShown,
+                windowID: submission.windowID, parentTaskID: submission.parentTaskID,
+                takesDraftWorkspace: submission.takesDraftWorkspace, sentByPerson: submission.sentByPerson,
+                keepsFirstMessage: submission.keepsFirstMessage, approvedLimit: submission.approvedLimit,
                 registersProject: submission.registersProject
             )
         }
         try submission.connection?.validate(for: submission.harness)
         let worktree = try await worktrees.create(from: folder, prompt: submission.prompt)
-        let created = await createSession(
+        let created = submission.isCalledOff() ? nil : await createSession(
             id: submission.taskID, harness: submission.harness, workspaceURL: worktree.workspaceURL,
             runtimeExecutableURL: submission.runtimeURL, title: submission.title,
             titleOrigin: submission.titleOrigin,
             initialPrompt: submission.prompt, initialAttachments: submission.attachments,
             connection: submission.connection, projectID: submission.projectID,
-            sourceFolder: folder, providerOptions: submission.providerOptions,
-            selectsSession: submission.selectsTask, parentTaskID: submission.parentTaskID,
-            takesDraftWorkspace: submission.takesDraftWorkspace, sentByPerson: submission.sentByPerson, approvedLimit: submission.approvedLimit,
+            sourceFolder: folder, workspaceOrigin: worktree.origin, providerOptions: submission.providerOptions,
+            selectsSession: submission.selectsTask, isStillShown: submission.isStillShown,
+            windowID: submission.windowID, parentTaskID: submission.parentTaskID,
+            takesDraftWorkspace: submission.takesDraftWorkspace, sentByPerson: submission.sentByPerson,
+            keepsFirstMessage: submission.keepsFirstMessage, approvedLimit: submission.approvedLimit,
             registersProject: submission.registersProject
         )
         if created == nil,
            !store.sessions.contains(where: { Project.isSamePath($0.workspaceURL, worktree.workspaceURL) }) {
             await worktrees.discard(worktree)
         } else if let created, worktree.largeFilesLeftAsPointers > 0 {
-            addWorktreeNotice(L10n.format("In the worktree of “%@”, %lld Git LFS files stay pointers: their content isn't on this Mac.",
-                                          created.title, worktree.largeFilesLeftAsPointers))
+            addWorktreeNotice(HostWords.largeFilesLeftAsPointers(worktree.largeFilesLeftAsPointers, in: created.title))
         }
         return created
     }
@@ -627,18 +702,23 @@ final class AppModel {
         connection: ProviderConnection? = nil,
         projectID: UUID? = nil,
         sourceFolder: URL? = nil,
+        workspaceOrigin: WorkspaceGitOrigin? = nil,
         providerOptions: [String: String] = [:],
         selectsSession: Bool = true,
+        isStillShown: @MainActor () -> Bool = { true },
+        windowID: UUID? = nil,
         parentTaskID: UUID? = nil,
         takesDraftWorkspace: Bool = false,
         holdsInitialPrompt: Bool = false,
         isMovedToChats: Bool = false,
         sentByPerson: Bool = false,
+        keepsFirstMessage: Bool = false,
         approvedLimit: PlanLimit? = nil,
         registersProject: Bool = false
     ) async -> SessionRecord? {
         let primaryFolder = sourceFolder ?? workspaceURL
         var createdSessionID: UUID?
+        let keepsMessage = keepsFirstMessage || !sentByPerson
         let firstMessage = initialPrompt.map { prompt in
             initialPromptSender.map {
                 TaskMessage(senderID: $0.id.uuidString, senderName: $0.title, body: prompt,
@@ -674,25 +754,40 @@ final class AppModel {
                 titleOrigin: titleOrigin ?? (initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
                     ? .provisional
                     : .manual),
-                selectsSession: selectsSession,
+                selectsSession: false,
                 providerOptions: providerOptions,
                 connection: connection,
                 projectID: project?.id,
                 additionalRoots: additionalRoots,
                 isMovedToChats: staysInChats,
+                workspaceOrigin: workspaceOrigin,
                 parentTaskID: parentTaskID
             )
             createdSessionID = session.id
+            noteConversationStarted(session)
+            if selectsSession, isStillShown(), !splitWindows.takes(session.id, startedIn: windowID) {
+                store.selectedSessionID = session.id
+            }
             let marked = sentByPerson && startsAskingForSuggestions.insert(session.id).inserted
             defer { if marked { startsAskingForSuggestions.remove(session.id) } }
             if takesDraftWorkspace { handOffDraftWorkspace(to: session.id) }
             if holdsInitialPrompt { return store.sessions.first(where: { $0.id == session.id }) ?? session }
             try await startCreatedSession(session, initialPrompt: initialPrompt, text: firstMessage,
-                                          initialAttachments: initialAttachments, allowing: sentByPerson ? approvedLimit : nil)
+                                          initialAttachments: initialAttachments, keepsMessage: keepsMessage,
+                                          allowing: sentByPerson ? approvedLimit : nil,
+                                          returning: sentByPerson ? .queue : .conversation)
             return store.sessions.first(where: { $0.id == session.id }) ?? session
         } catch {
             if let id = createdSessionID {
-                guard store.sessions.contains(where: { $0.id == id }) else { return nil }
+                guard let created = store.sessions.first(where: { $0.id == id }) else { return nil }
+                if followUps.isStopping {
+                    guard sentByPerson else { return nil }
+                    if !followUps.isSending(in: id), let firstMessage, !firstMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        followUps.startSending(QueuedFollowUp(draft: CodexComposerDraft(
+                            inputs: [.text(firstMessage)] + initialAttachments)), in: id)
+                    }
+                    return created
+                }
                 await turnEnded(id, as: .failed, cause: .notStarted, notificationDetail: error.localizedDescription)
                 errorBySessionID[id] = error.localizedDescription
                 recordUnstartedMessage(firstMessage, attachments: initialAttachments,
@@ -707,10 +802,10 @@ final class AppModel {
     @discardableResult
     func startHeldTask(_ session: SessionRecord, text: String) async -> Bool {
         do {
-            try await startCreatedSession(session, initialPrompt: text, text: text, initialAttachments: [])
+            try await startCreatedSession(session, initialPrompt: text, text: text, initialAttachments: [], keepsMessage: true)
             return true
         } catch {
-            guard store.sessions.contains(where: { $0.id == session.id }) else { return false }
+            guard !followUps.isStopping, store.sessions.contains(where: { $0.id == session.id }) else { return false }
             await turnEnded(session.id, as: .failed, cause: .notStarted, notificationDetail: error.localizedDescription)
             errorBySessionID[session.id] = error.localizedDescription
             recordUnstartedMessage(text, attachments: [], error: error.localizedDescription, for: session.id)
@@ -721,36 +816,60 @@ final class AppModel {
     private func recordUnstartedMessage(_ text: String?, attachments: [CodexUserInput], error: String,
                                         for sessionID: UUID) {
         if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let draft = CodexComposerDraft(inputs: [.text(text)] + attachments)
-            let input = HarnessUserInput.projecting(draft).input
-            mutateTranscript(for: sessionID, publishImmediately: true) { builder in
-                builder.appendUser(input.promptText, images: input.transcriptImages)
-            }
-            if store.sessions.first(where: { $0.id == sessionID })?.harness == .codex {
-                followUps.append(QueuedFollowUp(draft: draft, state: .failed, failureMessage: error), to: sessionID)
-            }
+            keepUnstartedMessage(text, attachments: attachments, error: error, for: sessionID)
         }
         recordLocalError(error, for: sessionID)
     }
 
-    private func startCreatedSession(_ session: SessionRecord, initialPrompt: String?, text: String?,
-                                     initialAttachments: [CodexUserInput], allowing approval: PlanLimit? = nil) async throws {
-        let sends = initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-        if sends {
-            try checkPlanLimit(session, allowing: approval)
-            await markSubmissionStarted(for: session.id)
+    func keepUnstartedMessage(_ text: String, attachments: [CodexUserInput], error: String, for sessionID: UUID) {
+        let draft = CodexComposerDraft(inputs: [.text(text)] + attachments)
+        let input = HarnessUserInput.projecting(draft).input
+        var entryID: UUID?
+        mutateTranscript(for: sessionID, publishImmediately: true) { builder in
+            entryID = builder.appendUser(input.promptText, images: input.transcriptImages)
         }
-        try await attach(session, resumesExistingSession: false)
+        followUps.append(QueuedFollowUp(draft: draft, state: .failed, failureMessage: error, unstartedEntryID: entryID),
+                         to: sessionID)
+    }
+
+    private func startCreatedSession(_ session: SessionRecord, initialPrompt: String?, text: String?,
+                                     initialAttachments: [CodexUserInput], keepsMessage: Bool,
+                                     allowing approval: PlanLimit? = nil,
+                                     returning place: UnsentMessagePlace = .conversation) async throws {
+        let sends = initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        if sends { try checkPlanLimit(session, allowing: approval) }
+        let startsTurn = sends && followUps.beginTurnStart(session.id)
+        defer { if startsTurn { turnStartEnded(for: session) } }
+        var kept: QueuedFollowUp?
+        if sends, keepsMessage, let text = text ?? initialPrompt {
+            let message = QueuedFollowUp(draft: CodexComposerDraft(inputs: [.text(text)] + initialAttachments))
+            followUps.startSending(message, in: session.id)
+            kept = message
+        }
+        if startsTurn { await markSubmissionStarted(for: session.id) }
+        do {
+            try await attach(session, resumesExistingSession: false)
+        } catch {
+            if let kept, !followUps.isStopping { followUps.doneSending(kept.id, in: session.id) }
+            throw error
+        }
+        if let kept {
+            guard !followUps.isStopping else { return }
+            followUps.doneSending(kept.id, in: session.id)
+        }
         guard sends, let initialPrompt else { return }
         try checkPlanLimit(session, allowing: approval)
         if initialAttachments.isEmpty {
-            await send(HarnessUserInput(text: text ?? initialPrompt), to: session, allowing: approval)
+            await send(HarnessUserInput(text: text ?? initialPrompt), to: session, allowing: approval, continuingStart: startsTurn,
+                       returning: place)
         } else {
             let draft = CodexComposerDraft(inputs: [.text(initialPrompt)] + initialAttachments)
             if session.harness == .codex {
-                await submitCodex(draft, action: .automatic, to: session, allowing: approval)
+                await submitCodex(draft, action: .automatic, to: session, allowing: approval, continuingStart: startsTurn,
+                                  returning: place)
             } else {
-                await send(HarnessUserInput.projecting(draft).input, to: session, allowing: approval)
+                await send(HarnessUserInput.projecting(draft).input, to: session, allowing: approval, continuingStart: startsTurn,
+                           returning: place)
             }
         }
     }
@@ -916,15 +1035,20 @@ final class AppModel {
     }
 
     func isSessionVisible(_ id: UUID) -> Bool {
-        guard !taskWindowIDs.isEmpty, let selected = store.selectedSessionID else { return false }
-        if selected == id { return true }
-        let workspace = taskWorkspaces.state(for: selected)
-        return workspace.panels.trailingSurfaceID == "sideChat" && workspace.sideChatSessionID == id
+        splitWindows.shown(in: taskWindowIDs).contains { window in
+            guard let selected = window === splits ? store.selectedSessionID : window.focusedSessionID else { return false }
+            return (selected == id || taskWorkspaces.state(for: selected).showsBeside(id)) && splitWindows.isSeen(window.id)
+        } || splitWindows.stores.contains {
+            splitWindows.showsHome($0.id) && taskWorkspaces.state(for: TaskWorkspaceStore.draftID).showsBeside(id)
+                && splitWindows.isSeen($0.id)
+        }
     }
 
     func isSessionDrawn(_ id: UUID) -> Bool {
-        isSessionVisible(id) || (!taskWindowIDs.isEmpty && splits.maximizedPane == nil
-            && splits.activeSplit?.sessionIDs.contains(id) == true)
+        isSessionVisible(id) || splitWindows.shown(in: taskWindowIDs).contains {
+            $0.maximizedPane == nil && splitWindows.isSeen($0.id)
+                && $0.activeSplit?.sessionIDs.contains { $0 == id || taskWorkspaces.state(for: $0).showsBeside(id) } == true
+        }
     }
 
     private func contextualDraft(_ draft: CodexComposerDraft, for sessionID: UUID) throws -> CodexComposerDraft {
@@ -943,6 +1067,7 @@ final class AppModel {
     func resume(_ session: SessionRecord) async {
         guard !isHeld(session, by: TaskBlocker.holdingOffRuntimeUse),
               let session = store.sessions.first(where: { $0.id == session.id }) else { return }
+        noteConversationOpened(session.id)
         if let refusal = sendRefusal(for: session) {
             composerDrafts.tasks.draft(for: session.id).notice = refusal.message
             return
@@ -966,85 +1091,238 @@ final class AppModel {
             await submitConversationEdit(.init(inputs: [.text(prompt)] + draft.attachments), to: session)
             return
         }
+        let marked = await preparePendingTurnReportForPersonMessage(action: .automatic, in: session)
+        defer { if marked, !isRunning(session.id) { sessionTools.activePersonTurnSessionIDs.remove(session.id) } }
         await send(HarnessUserInput(text: prompt), to: session)
+    }
+
+    private func personMessageSteersRunningTurn(action: CodexComposerAction, in session: SessionRecord) -> Bool {
+        guard Self.isWorking(session) else { return false }
+        switch action {
+        case .queue:
+            return false
+        case .steer:
+            return FollowUpPolicy(harness: session.harness)?.steers == true
+        case .automatic:
+            return FollowUpMode.current(in: preferences) == .steer
+                && FollowUpPolicy(harness: session.harness)?.steers == true
+                && continuations.accountSwitchesAfterTurn[session.id] == nil
+        }
+    }
+
+    @discardableResult
+    private func preparePendingTurnReportForPersonMessage(action: CodexComposerAction, in session: SessionRecord) async -> Bool {
+        if action != .queue, !Self.isWorking(session) {
+            await settlePendingTurnReportBeforePersonTurn(for: session.id)
+            sessionTools.activePersonTurnSessionIDs.insert(session.id)
+            return true
+        }
+        if personMessageSteersRunningTurn(action: action, in: session),
+           sessionTools.pendingTurnReport(for: session.id)?.awaitsNewTurn != true {
+            sessionTools.clearPendingTurnReport(for: session.id)
+        }
+        return false
     }
 
     @discardableResult
     func sendDraft(of session: SessionRecord, action: CodexComposerAction = .automatic,
-                   allowing approval: PlanLimit? = nil) -> Task<Void, Never>? {
+                   allowing approval: PlanLimit? = nil, taken: @escaping @MainActor () -> Void = {}) -> Task<Void, Never>? {
         if action != .queue, let limit = planLimit(for: session, action: action), limit != approval {
             composerDrafts.tasks.draft(for: session.id).blockedAction = action
             return nil
         }
         let wiring = ComposerSessionOptionsProjection.wiring(for: session.harness)
         let options = AppModelRemoteBridge.composerOptions(of: session, in: self)
-        guard let message = composerDrafts.tasks.draft(for: session.id).takeMessage(
-            options: options, action: action, submitsCodexDraft: wiring.submission == .codexDraft,
-            submitsFollowUp: wiring.followUpQueue != nil) else { return nil }
+        let draft = composerDrafts.tasks.draft(for: session.id)
+        let take = {
+            draft.takeMessage(options: options, action: action, submitsCodexDraft: wiring.submission == .codexDraft,
+                              submitsFollowUp: wiring.followUpQueue != nil)
+        }
+        guard !isVisualFixture, AttachmentCheck.holdsFiles(draft.submission.inputs) else {
+            guard let message = take() else { return nil }
+            taken()
+            return Task { await deliver(message, to: session, allowing: approval) }
+        }
+        guard !draft.isCheckingFiles else { return nil }
+        draft.notice = nil
         return Task {
-            switch message {
-            case let .codexDraft(draft, action): await sendPersonsCodexDraft(draft, action: action, to: session, allowing: approval)
-            case let .input(input, action): await sendPersonsMessage(input, action: action, to: session, allowing: approval)
+            let message = await draft.takeWhenReady(for: options.input) {
+                guard !isHeld(session, by: TaskBlocker.holdingOffActions) else { return nil }
+                return take()
             }
+            guard let message else { return }
+            taken()
+            await deliver(message, to: session, allowing: approval)
+        }
+    }
+
+    private func deliver(_ message: ComposerSend, to session: SessionRecord, allowing approval: PlanLimit?) async {
+        switch message {
+        case let .codexDraft(draft, action): await sendPersonsCodexDraft(draft, action: action, to: session, allowing: approval)
+        case let .input(input, action): await sendPersonsMessage(input, action: action, to: session, allowing: approval)
         }
     }
 
     func sendPersonsMessage(_ input: HarnessUserInput, action: CodexComposerAction = .automatic,
                             to session: SessionRecord, allowing approval: PlanLimit? = nil, fromRemote: Bool = false) async {
+        noteConversationOpened(session.id)
         if action != .queue || fromRemote, let limit = planLimit(for: session, action: action), limit != approval {
             if fromRemote {
                 reportTaskError(limit.message, in: session.id)
             } else {
-                restoreBlocked(Self.codexDraft(from: input), action: action, for: session)
+                keepAtLimit(Self.codexDraft(from: input), limit, action: action, place: .composer, in: session.id)
             }
             return
         }
         let marked = startsAskingForSuggestions.insert(session.id).inserted
         defer { if marked { startsAskingForSuggestions.remove(session.id) } }
         let waits = waitsForPersonsMessage(input.text, in: session.id)
-        if action == .automatic {
-            await send(input, to: session, allowing: approval)
+        let markedPerson = await preparePendingTurnReportForPersonMessage(action: action, in: session)
+        defer { if markedPerson { personMessageLeft(session.id) } }
+        let place: UnsentMessagePlace = fromRemote ? .queue : .composer
+        let isTaken = if action == .automatic {
+            await send(input, to: session, allowing: approval, returning: place)
         } else {
-            await submitFollowUp(input, action: action, to: session, allowing: approval)
+            await submitFollowUp(input, action: action, to: session, allowing: approval, returning: place)
         }
-        if let waits { await answerWaits(waits, forPersonsMessageIn: session.id) }
+        if isTaken, let waits { await answerWaits(waits, forPersonsMessageIn: session.id) }
     }
 
     func sendPersonsCodexDraft(_ draft: CodexComposerDraft, action: CodexComposerAction, to session: SessionRecord,
                                allowing approval: PlanLimit? = nil) async {
+        noteConversationOpened(session.id)
         if action != .queue, let limit = planLimit(for: session, action: action), limit != approval {
-            restoreBlocked(draft, action: action, for: session)
+            keepAtLimit(draft, limit, action: action, place: .composer, in: session.id)
             return
         }
         let waits = draft.isEmpty ? nil : waitsForPersonsMessage(draft.text, in: session.id)
-        await submitCodex(draft, action: action, to: session, allowing: approval)
-        if let waits { await answerWaits(waits, forPersonsMessageIn: session.id) }
+        let markedPerson = await preparePendingTurnReportForPersonMessage(action: action, in: session)
+        defer { if markedPerson { personMessageLeft(session.id) } }
+        let isTaken = await submitCodex(draft, action: action, to: session, allowing: approval, returning: .composer)
+        if isTaken, let waits { await answerWaits(waits, forPersonsMessageIn: session.id) }
     }
 
-    private func restoreBlocked(_ message: CodexComposerDraft, action: CodexComposerAction, for session: SessionRecord) {
-        let draft = composerDrafts.tasks.draft(for: session.id)
-        if draft.submission.isEmpty { draft.restoreUnsent(message) }
-        draft.blockedAction = action
+    private func personMessageLeft(_ id: UUID) {
+        guard !isRunning(id), !followUps.isTurnStarting(id) else { return }
+        sessionTools.activePersonTurnSessionIDs.remove(id)
     }
 
-    func send(_ input: HarnessUserInput, to session: SessionRecord, allowing approval: PlanLimit? = nil) async {
-        if let limit = planLimit(for: session, action: .automatic), limit != approval {
-            reportTaskError(limit.message, in: session.id)
+    private func holdForTurnStart(_ draft: CodexComposerDraft, action: CodexComposerAction, for session: SessionRecord) {
+        let steers = action == .steer || (action == .automatic && followUpMode == .steer
+            && continuations.accountSwitchesAfterTurn[session.id] == nil)
+        followUps.append(QueuedFollowUp(draft: draft, steered: steers && FollowUpPolicy(harness: session.harness)?.steers == true
+            ? true : nil), to: session.id)
+    }
+
+    private func turnStartEnded(for session: SessionRecord) {
+        followUps.endTurnStart(session.id)
+        Task {
+            if let target = await runningFollowUpTarget(for: session) {
+                guard followUps.takeHeldByStart(session.id), !followUps.isPaused(session.id),
+                      !continuations.stoppedByPerson.contains(session.id) else { return }
+                await steerInOrder(into: target, in: session.id)
+            } else if !isRunning(session.id), followUps.takeHeldByStart(session.id) {
+                scheduleFollowUpDrain(for: session.id)
+            }
+        }
+    }
+
+    @discardableResult
+    private func giveBack(_ message: CodexComposerDraft, to place: UnsentMessagePlace, in id: UUID, reason: String?,
+                          takenOut entryID: UUID? = nil) -> Bool {
+        if place == .composer, composerDrafts.tasks.draft(for: id).takeBack(message) {
+            composerDrafts.persistNow()
+            return true
+        }
+        followUps.append(QueuedFollowUp(draft: message, state: .failed, failureMessage: reason, unstartedEntryID: entryID),
+                         to: id)
+        return false
+    }
+
+    private func keepAtLimit(_ message: CodexComposerDraft, _ limit: PlanLimit, action: CodexComposerAction,
+                             place: UnsentMessagePlace, in id: UUID) {
+        guard place.isPersons, !message.isEmpty, store.sessions.contains(where: { $0.id == id }) else {
+            return reportTaskError(limit.message, in: id)
+        }
+        returnUnsent(message, action: action, to: place, in: id, because: limit)
+    }
+
+    private func returnUnsent(_ message: CodexComposerDraft, action: CodexComposerAction, to place: UnsentMessagePlace,
+                              in id: UUID, because error: any Error, takenOut entryID: UUID? = nil) {
+        let reason = error.localizedDescription, draft = composerDrafts.tasks.draft(for: id)
+        if giveBack(message, to: place, in: id, reason: reason, takenOut: entryID), error is PlanLimit {
+            draft.blockedAction = action
+        } else if !isToldOnACard(error, in: id) {
+            draft.notice = TranscriptRecoveryProjection.errorSummary(reason)
+        }
+    }
+
+    private func isToldOnACard(_ error: any Error, in id: UUID) -> Bool {
+        guard !(error is PlanLimit), let session = store.sessions.first(where: { $0.id == id }) else { return false }
+        return TaskErrorNotice.offersAWayOn(error.localizedDescription, harness: session.harness)
+    }
+
+    private func noteRefusedSignIn(_ error: any Error, in session: SessionRecord) {
+        let message = error.localizedDescription
+        guard ProviderSignIn.asksToSignIn(message), !ProviderSignIn.needsSubscriptionPayment(message, harness: session.harness),
+              connections.choice(for: session.harness, connection: session.connection).snapshot?.state != .signedOut else { return }
+        continuations.noteSignInRefused(message, for: session.id)
+    }
+
+    private func turnNeverRan(_ id: UUID, before: SessionRecord?, error: any Error) async {
+        continuations.takeBackUsageLimitAutoContinue(for: id)
+        guard let before, !Self.isWorking(before), !ProviderSignIn.asksToSignIn(error.localizedDescription),
+              followUps.queue(for: id).allSatisfy({ $0.state == .failed }),
+              store.sessions.first(where: { $0.id == id })?.status == .failed else { return }
+        try? await store.updateSession(id: id, status: before.status, completionState: before.completionState,
+                                       updatesRecency: false)
+    }
+
+    private func giveBackHeld(_ message: CodexComposerDraft, to place: UnsentMessagePlace, in id: UUID) {
+        guard place != .sender, store.sessions.contains(where: { $0.id == id }) else { return }
+        guard place != .conversation, !message.isEmpty else {
+            composerDrafts.tasks.draft(for: id).keepDiffComments(sentIn: message.text, images: message.imageURLs)
             return
         }
+        giveBack(message, to: place, in: id, reason: nil)
+    }
+
+    private func waitForEdit(_ message: CodexComposerDraft, from place: UnsentMessagePlace, in id: UUID) -> Bool {
+        switch place {
+        case .queue:
+            guard !message.isEmpty, store.sessions.contains(where: { $0.id == id }) else { return false }
+            followUps.append(QueuedFollowUp(draft: message, unstartedEntryID: UUID()), to: id)
+            return true
+        case .conversation:
+            giveBackHeld(message, to: place, in: id)
+            composerDrafts.tasks.draft(for: id).notice = L10n.string("A message is being edited in this task.")
+            return false
+        case .composer, .sender:
+            return false
+        }
+    }
+
+    @discardableResult
+    func send(_ input: HarnessUserInput, to session: SessionRecord, allowing approval: PlanLimit? = nil,
+              continuingStart: Bool = false, returning place: UnsentMessagePlace = .conversation) async -> Bool {
+        if let limit = planLimit(for: session, action: .automatic), limit != approval {
+            keepAtLimit(Self.codexDraft(from: input), limit, action: .automatic, place: place, in: session.id)
+            return false
+        }
         if composerDrafts.tasks.draft(for: session.id).editState != nil {
+            guard place == .composer else { return waitForEdit(Self.codexDraft(from: input), from: place, in: session.id) }
             await submitConversationEdit(CodexComposerDraft(inputs: [.text(input.text)]
                 + input.images.map { $0.composerInput(detail: .auto) }
                 + input.mentions.compactMap(CodexUserInput.localMention(for:))
                 + input.media.compactMap(\.composerInput)), to: session, allowing: approval)
-            return
+            return false
         }
         guard !isHeld(session, by: TaskBlocker.holdingOffConversationUse) else {
-            composerDrafts.tasks.draft(for: session.id).keepDiffComments(sentIn: input.text, images: input.images.map(\.url))
-            return
+            giveBackHeld(Self.codexDraft(from: input), to: place, in: session.id)
+            return false
         }
         continuations.handOverUsageLimitAutoContinue(for: session.id)
-        continuations.personActed(on: session.id)
+        if place != .sender { continuations.personActed(on: session.id) }
         if continuations.usageLimitSwitchErrorBySessionID[session.id] != nil {
             continuations.usageLimitSwitchErrorBySessionID.removeValue(forKey: session.id)
         }
@@ -1053,10 +1331,8 @@ final class AppModel {
         guard !input.isEmpty,
               !isHeld(session, by: TaskBlocker.holdingOffRuntimeUse),
               let saved = store.sessions.first(where: { $0.id == session.id }) else {
-            if store.sessions.contains(where: { $0.id == session.id }) {
-                composerDrafts.tasks.draft(for: session.id).keepDiffComments(sentIn: input.text, images: input.images.map(\.url))
-            }
-            return
+            giveBackHeld(Self.codexDraft(from: input), to: place, in: session.id)
+            return false
         }
         var session = saved
         if session.harness == .claudeCode, ClaudeComposerCommands.isResetCandidate(input.text) {
@@ -1068,22 +1344,22 @@ final class AppModel {
                 await loadProviderCapabilities(for: session)
                 if let state = providerCapabilitiesBySessionID[session.id], !state.errors.isEmpty {
                     sourceDraft.notice = state.errors.joined(separator: "\n")
-                    return
+                    return false
                 }
             }
-            guard let resetSource = matchingSession(session, allowingInitialAttachment: true) else { return }
+            guard let resetSource = matchingSession(session, allowingInitialAttachment: true) else { return false }
             let commands = providerCapabilitiesBySessionID[session.id]?.composerCommands ?? []
             if ClaudeComposerCommands.isSessionReset(input.text, commands: commands) {
                 guard input.images.isEmpty, input.media.isEmpty, input.mentions.isEmpty,
                       input.text.split(whereSeparator: \.isWhitespace).count == 1 else {
                     sourceDraft.notice = L10n.string("Start a new conversation without arguments or attachments.")
-                    return
+                    return false
                 }
-                guard await restartClaudeConversation(resetSource) != nil else { return }
+                guard await restartClaudeConversation(resetSource) != nil else { return false }
                 if sourceDraft.snapshot == submittedDraft,
                    submittedDraft.text.trimmingCharacters(in: .whitespacesAndNewlines) == input.text,
                    submittedDraft.attachments.isEmpty { sourceDraft.clear() }
-                return
+                return true
             }
             if sourceDraft.snapshot == submittedDraft,
                submittedDraft.text.trimmingCharacters(in: .whitespacesAndNewlines) == input.text {
@@ -1091,30 +1367,44 @@ final class AppModel {
             }
         }
         if session.harness == .codex {
-            await submitCodex(Self.codexDraft(from: input), action: .automatic, to: session, allowing: approval)
-            return
+            return await submitCodex(Self.codexDraft(from: input), action: .automatic, to: session, allowing: approval,
+                                     continuingStart: continuingStart, returning: place)
         }
         if let refusal = sendRefusal(for: session) {
-            keepUnsent(Self.codexDraft(from: input), for: session.id, reason: refusal.message)
-            return
+            keepUnsent(Self.codexDraft(from: input), for: session.id, place: place, reason: refusal.message)
+            return false
         }
+        guard continuingStart || followUps.beginTurnStart(session.id) else {
+            holdForTurnStart(CodexComposerDraft(input), action: .automatic, for: session)
+            return true
+        }
+        var endsStart = !continuingStart
+        defer { if endsStart { turnStartEnded(for: session) } }
         if await runningFollowUpTarget(for: session) != nil {
-            await submitFollowUp(input, action: .automatic, to: session, allowing: approval)
-            return
+            if endsStart { turnStartEnded(for: session) }
+            endsStart = false
+            return await submitFollowUp(input, action: .automatic, to: session, allowing: approval, returning: place)
         }
         if continuations.accountSwitchesAfterTurn[session.id] != nil,
            !continuations.callOffAutomaticAccountMove(for: session.id) {
             followUps.append(QueuedFollowUp(draft: CodexComposerDraft(input)), to: session.id)
-            return
+            return true
         }
-        if let first = followUps.queue(for: session.id).first, first.waitsToBeSteered {
+        if endsStart, let first = followUps.queue(for: session.id).first, first.waitsToBeSteered {
             followUps.append(QueuedFollowUp(draft: CodexComposerDraft(input), steered: true), to: session.id)
+            endsStart = false
+            followUps.endTurnStart(session.id)
             await startQueuedTurn(with: first.id, in: session, attaching: true)
-            return
+            return true
         }
+        var entryID: UUID?
         mutateTranscript(for: session.id, publishImmediately: true) { builder in
-            builder.appendUser(input.promptText, images: input.transcriptImages)
+            entryID = builder.appendUser(input.promptText, images: input.transcriptImages)
         }
+        var reachedAgent = false
+        let before = store.sessions.first { $0.id == session.id }
+        let message = QueuedFollowUp(draft: CodexComposerDraft(input), unstartedEntryID: entryID)
+        followUps.startSending(message, in: session.id)
         await markSubmissionStarted(for: session.id)
         do {
             if handlesBySessionID[session.id] == nil {
@@ -1134,31 +1424,59 @@ final class AppModel {
             var outgoing = input
             outgoing.text = try contextualDraft(CodexComposerDraft(input.text), for: session.id).text
             try checkPlanLimit(session, allowing: approval)
+            guard await followUps.handOver(message, in: session.id) else { return true }
             try await adapter.send(outgoing, to: handle)
+            reachedAgent = true
+            followUps.doneSending(message.id, in: session.id)
             try await contextWasDelivered(to: session.id)
+            return true
         } catch {
-            guard store.sessions.contains(where: { $0.id == session.id }) else { return }
-            await turnEnded(session.id, as: .failed, cause: .notStarted, notificationDetail: error.localizedDescription)
-            errorBySessionID[session.id] = error.localizedDescription
-            recordLocalError(error.localizedDescription, for: session.id)
-            composerDrafts.tasks.draft(for: session.id).keepDiffComments(sentIn: input.text, images: input.images.map(\.url))
+            guard !followUps.isStopping else { return true }
+            followUps.doneSending(message.id, in: session.id)
+            guard store.sessions.contains(where: { $0.id == session.id }) else { return false }
+            noteRefusedSignIn(error, in: session)
+            let isGivenBack = !reachedAgent && place.isPersons
+            if isGivenBack {
+                returnUnsent(Self.codexDraft(from: input), action: .automatic, to: place, in: session.id, because: error)
+            } else if !reachedAgent {
+                composerDrafts.tasks.draft(for: session.id).keepDiffComments(sentIn: input.text, images: input.images.map(\.url))
+            }
+            if !reachedAgent, let entryID {
+                mutateTranscript(for: session.id, publishImmediately: true) { builder in
+                    if isGivenBack { builder.removeUnstartedMessage(entryID) } else { builder.markUnsent(entryID) }
+                }
+            }
+            await turnEnded(session.id, as: .failed, cause: .notStarted, notificationDetail: error.localizedDescription,
+                            isMessageUnsent: isGivenBack)
+            if !isGivenBack || isToldOnACard(error, in: session.id) {
+                errorBySessionID[session.id] = error.localizedDescription
+            }
+            if isGivenBack {
+                await turnNeverRan(session.id, before: before, error: error)
+            } else {
+                recordLocalError(error.localizedDescription, for: session.id)
+            }
+            return false
         }
     }
 
     var followUpMode: FollowUpMode { FollowUpMode.current(in: preferences) }
 
+    @discardableResult
     func submitFollowUp(_ input: HarnessUserInput, action: CodexComposerAction, to source: SessionRecord,
-                        allowing approval: PlanLimit? = nil) async {
-        continuations.personActed(on: source.id)
+                        allowing approval: PlanLimit? = nil, returning place: UnsentMessagePlace = .conversation) async -> Bool {
+        if place != .sender { continuations.personActed(on: source.id) }
         switch FollowUpPolicy(harness: source.harness) {
         case .codex?:
             var input = input
             input.text = input.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            await submitCodex(Self.codexDraft(from: input), action: action, to: source, allowing: approval)
+            return await submitCodex(Self.codexDraft(from: input), action: action, to: source, allowing: approval,
+                                     returning: place)
         case let policy?:
-            await submitHeldFollowUp(input, action: policy.steers ? action : .queue, to: source, allowing: approval)
+            return await submitHeldFollowUp(input, action: policy.steers ? action : .queue, to: source, allowing: approval,
+                                            returning: place)
         case nil:
-            return
+            return false
         }
     }
 
@@ -1170,49 +1488,52 @@ final class AppModel {
         return CodexComposerDraft(inputs: inputs)
     }
 
+    @discardableResult
     func submitCodex(
         _ draft: CodexComposerDraft,
         action: CodexComposerAction,
         to session: SessionRecord,
-        allowing approval: PlanLimit? = nil
-    ) async {
+        allowing approval: PlanLimit? = nil,
+        continuingStart: Bool = false,
+        returning place: UnsentMessagePlace = .conversation
+    ) async -> Bool {
         if action != .queue, let limit = planLimit(for: session, action: action), limit != approval {
-            reportTaskError(limit.message, in: session.id)
-            return
+            keepAtLimit(draft, limit, action: action, place: place, in: session.id)
+            return false
         }
-        continuations.personActed(on: session.id)
+        if place != .sender { continuations.personActed(on: session.id) }
         if session.harness == .codex, CodexComposerCommands.isBuiltin(draft.text) {
-            await submitCodexCommand(draft, action: action, to: session, allowing: approval)
-            return
+            return await submitCodexCommand(draft, action: action, to: session, allowing: approval)
         }
         if composerDrafts.tasks.draft(for: session.id).editState != nil {
+            guard place == .composer else { return waitForEdit(draft, from: place, in: session.id) }
             guard action == .automatic else {
                 composerDrafts.tasks.draft(for: session.id).notice = L10n.string("Edited messages cannot be queued or steered.")
-                return
+                return false
             }
             await submitConversationEdit(draft, to: session, allowing: approval)
-            return
+            return false
         }
         guard !isHeld(session, by: TaskBlocker.holdingOffConversationUse) else {
-            composerDrafts.tasks.draft(for: session.id).keepDiffComments(sentIn: draft.text, images: draft.imageURLs)
-            return
+            giveBackHeld(draft, to: place, in: session.id)
+            return false
         }
         guard session.harness == .codex,
               !draft.isEmpty,
-              store.sessions.contains(where: { $0.id == session.id }) else { return }
+              store.sessions.contains(where: { $0.id == session.id }) else { return false }
         if action != .queue, let refusal = sendRefusal(for: session) {
-            keepUnsent(draft, for: session.id, reason: refusal.message)
-            return
+            keepUnsent(draft, for: session.id, place: place, reason: refusal.message)
+            return false
         }
         if action == .automatic, continuations.accountSwitchesAfterTurn[session.id] != nil {
             queueCodexDraft(draft, for: session)
-            return
+            return true
         }
-        appendCodexDraftToTranscript(draft, for: session.id)
+        let entryID = appendCodexDraftToTranscript(draft, for: session.id)
 
         if action == .queue {
             queueCodexDraft(draft, for: session)
-            return
+            return true
         }
         let followUpMode = FollowUpMode.current(in: preferences)
 
@@ -1220,21 +1541,31 @@ final class AppModel {
             if action == .automatic, followUpMode == .queue,
                codexPresentationBySessionID[session.id]?.activeTurnID != nil {
                 queueCodexDraft(draft, for: session)
-                return
+                return true
             }
             let message = L10n.string("Codex steer is unavailable for this runtime")
             queueCodexDraft(draft, for: session, failureMessage: message)
             errorBySessionID[session.id] = message
             recordLocalError(message, for: session.id)
-            return
+            return false
         }
 
+        guard continuingStart || !followUps.waitsForTurnStart(session.id) else {
+            holdForTurnStart(draft, action: action, for: session)
+            return true
+        }
+        let endsStart = action == .automatic && !continuingStart && followUps.beginTurnStart(session.id)
+        defer { if endsStart { turnStartEnded(for: session) } }
         let followsRunningTurn = isRunning(session.id)
+        var before = store.sessions.first { $0.id == session.id }
+        let message = QueuedFollowUp(draft: draft, unstartedEntryID: entryID)
+        followUps.startSending(message, in: session.id)
         if action == .automatic, !followsRunningTurn {
             await markSubmissionStarted(for: session.id)
         }
         var startedTurn = false
         var steersRunningTurn = false
+        var reachedAgent = false
         do {
             if !followsRunningTurn, await isSignedOut(session.harness, connection: session.connection) {
                 throw HarnessSignInRequired()
@@ -1256,15 +1587,19 @@ final class AppModel {
             case .automatic:
                 if let runningTurn {
                     guard followUpMode == .steer else {
+                        followUps.doneSending(message.id, in: session.id)
                         queueCodexDraft(draft, for: session)
-                        return
+                        return true
                     }
                     steersRunningTurn = true
-                    try await delivery.steer(QueuedFollowUp(draft: draft), into: runningTurn, priority: .next)
+                    guard await followUps.handOver(message, joinsRunningTurn: true, in: session.id) else { return true }
+                    try await delivery.steer(message, into: runningTurn, priority: .next)
                 } else {
                     startedTurn = true
+                    if followsRunningTurn { before = store.sessions.first { $0.id == session.id } }
                     await markSubmissionStarted(for: session.id)
                     try checkPlanLimit(session, allowing: approval)
+                    guard await followUps.handOver(message, in: session.id) else { return true }
                     try await delivery.start(draft) { try contextualDraft($0, for: session.id) }
                 }
             case .steer:
@@ -1273,21 +1608,49 @@ final class AppModel {
                         L10n.string("Codex steer requires an active turn")
                     )
                 }
-                try await delivery.steer(QueuedFollowUp(draft: draft), into: runningTurn, priority: .next)
+                guard await followUps.handOver(message, joinsRunningTurn: true, in: session.id) else { return true }
+                try await delivery.steer(message, into: runningTurn, priority: .next)
             case .queue:
                 break
             }
+            reachedAgent = true
+            followUps.doneSending(message.id, in: session.id)
             if startedTurn { try await contextWasDelivered(to: session.id) }
-            guard store.sessions.contains(where: { $0.id == session.id }) else { return }
+            guard store.sessions.contains(where: { $0.id == session.id }) else { return true }
             errorBySessionID.removeValue(forKey: session.id)
+            return true
         } catch {
-            guard store.sessions.contains(where: { $0.id == session.id }) else { return }
-            if action == .automatic, !steersRunningTurn {
-                await turnEnded(session.id, as: .failed, cause: .notStarted, notificationDetail: error.localizedDescription)
+            guard !followUps.isStopping else { return true }
+            followUps.doneSending(message.id, in: session.id)
+            guard store.sessions.contains(where: { $0.id == session.id }) else { return false }
+            noteRefusedSignIn(error, in: session)
+            let isGivenBack = !reachedAgent && place.isPersons
+            if isGivenBack {
+                returnUnsent(draft, action: action, to: place, in: session.id, because: error, takenOut: entryID)
+            } else if !reachedAgent, place != .sender {
+                giveBack(draft, to: .queue, in: session.id, reason: error.localizedDescription, takenOut: entryID)
             }
-            queueCodexDraft(draft, for: session, failureMessage: error.localizedDescription)
-            errorBySessionID[session.id] = error.localizedDescription
-            recordLocalError(error.localizedDescription, for: session.id)
+            if !reachedAgent, let entryID {
+                mutateTranscript(for: session.id, publishImmediately: true) { builder in
+                    if place == .sender { builder.markUnsent(entryID) } else { builder.removeUnstartedMessage(entryID) }
+                }
+            }
+            let joinsRunningTurn = steersRunningTurn
+                || (followsRunningTurn && !startedTurn && handlesBySessionID[session.id] != nil)
+            let endsTurn = action == .automatic && !joinsRunningTurn
+            if endsTurn {
+                await turnEnded(session.id, as: .failed, cause: .notStarted, notificationDetail: error.localizedDescription,
+                                isMessageUnsent: isGivenBack)
+            }
+            if !isGivenBack || isToldOnACard(error, in: session.id) {
+                errorBySessionID[session.id] = error.localizedDescription
+            }
+            if !isGivenBack {
+                recordLocalError(error.localizedDescription, for: session.id)
+            } else if endsTurn {
+                await turnNeverRan(session.id, before: before, error: error)
+            }
+            return false
         }
     }
 
@@ -1301,23 +1664,27 @@ final class AppModel {
         _ input: HarnessUserInput,
         action: CodexComposerAction,
         to source: SessionRecord,
-        allowing approval: PlanLimit?
-    ) async {
+        allowing approval: PlanLimit?,
+        returning place: UnsentMessagePlace
+    ) async -> Bool {
         guard let session = store.sessions.first(where: { $0.id == source.id }),
               !isHeld(session, by: TaskBlocker.holdingOffActions) else {
-            if store.sessions.contains(where: { $0.id == source.id }) {
-                composerDrafts.tasks.draft(for: source.id).keepDiffComments(sentIn: input.text, images: input.images.map(\.url))
-            }
-            return
+            giveBackHeld(Self.codexDraft(from: input), to: place, in: source.id)
+            return false
         }
         var input = input
         input.text = input.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !input.isEmpty else { return }
+        guard !input.isEmpty else { return false }
         if action != .automatic, composerDrafts.tasks.draft(for: session.id).editState != nil {
+            guard place == .composer else { return waitForEdit(Self.codexDraft(from: input), from: place, in: session.id) }
             composerDrafts.tasks.draft(for: session.id).notice = L10n.string("Edited messages cannot be queued or steered.")
-            return
+            return false
         }
         continuations.handOverUsageLimitAutoContinue(for: session.id)
+        if action != .queue, followUps.waitsForTurnStart(session.id) {
+            holdForTurnStart(CodexComposerDraft(input), action: action, for: session)
+            return true
+        }
         let target = await runningFollowUpTarget(for: session)
         let mode: FollowUpMode = switch action {
         case .automatic: continuations.accountSwitchesAfterTurn[session.id] == nil ? FollowUpMode.current(in: preferences) : .queue
@@ -1325,17 +1692,23 @@ final class AppModel {
         case .steer: .steer
         }
         guard mode == .steer else {
-            followUps.append(QueuedFollowUp(draft: CodexComposerDraft(input)), to: session.id)
+            let item = QueuedFollowUp(draft: CodexComposerDraft(input))
+            followUps.append(item, to: session.id)
+            if item.isNotFromPerson { _ = followUps.waitsForTurnStart(session.id) }
             if target == nil { scheduleFollowUpDrain(for: session.id) }
-            return
+            return true
         }
         guard let target else {
-            await send(input, to: session, allowing: approval)
-            return
+            return await send(input, to: session, allowing: approval, returning: place)
         }
         let item = QueuedFollowUp(draft: CodexComposerDraft(input), steered: true)
         followUps.append(item, to: session.id)
         await steerInOrder(into: target, in: session.id, approvedItem: item.id, allowing: approval)
+        guard followUps.item(item.id, in: session.id)?.state == .failed else {
+            return store.sessions.contains { $0.id == session.id }
+        }
+        if place == .sender { followUps.remove(item.id, from: session.id) }
+        return false
     }
 
     private func steerInOrder(into target: FollowUpTarget, in sessionID: UUID,
@@ -1355,6 +1728,10 @@ final class AppModel {
         guard let session = matchingSession(source, allowingInitialAttachment: true),
               let item = followUps.item(itemID, in: session.id),
               !isHeld(session, by: TaskBlocker.holdingOffActions) else { return }
+        if followUps.waitsForTurnStart(session.id) {
+            if FollowUpPolicy(harness: session.harness)?.steers == true { followUps.steerNext(itemID, in: session.id) }
+            return
+        }
         guard let target = await runningFollowUpTarget(for: session) else {
             await startQueuedTurn(with: itemID, in: session, attaching: true)
             return
@@ -1434,6 +1811,9 @@ final class AppModel {
         }
         var interruptFailed = false
         do {
+            if isRunning(session.id), handlesBySessionID[session.id] != nil {
+                continuations.stoppedByPerson.insert(session.id)
+            }
             await stopSessionToolWork(for: session.id, stopping: false)
             guard store.sessions.contains(where: { $0.id == session.id }),
                   let adapter = adaptersBySessionID[session.id],
@@ -1451,6 +1831,7 @@ final class AppModel {
             }
         } catch {
             interruptFailed = true
+            if isRunning(session.id) { liftStop(of: session.id) }
             if pendingStopAndSendItemBySessionID[session.id] == itemID, isRunning(session.id) {
                 pendingStopAndSendItemBySessionID.removeValue(forKey: session.id)
             }
@@ -1473,10 +1854,16 @@ final class AppModel {
         if item.state == .sent {
             guard await withdrawFollowUp(item, in: session) else { return }
         }
-        if pendingStopAndSendItemBySessionID[session.id] == itemID {
-            pendingStopAndSendItemBySessionID.removeValue(forKey: session.id)
+        takeOutOfQueue(itemID, from: session.id)
+    }
+
+    private func takeOutOfQueue(_ itemID: UUID, from sessionID: UUID) {
+        if pendingStopAndSendItemBySessionID[sessionID] == itemID {
+            pendingStopAndSendItemBySessionID.removeValue(forKey: sessionID)
         }
-        followUps.remove(itemID, from: session.id)
+        if let entryID = followUps.remove(itemID, from: sessionID)?.unstartedEntryID {
+            mutateTranscript(for: sessionID, publishImmediately: true) { $0.removeUnstartedMessage(entryID) }
+        }
     }
 
     @discardableResult
@@ -1493,10 +1880,7 @@ final class AppModel {
             Task { await editHeldFollowUp(itemID, for: session) }
             return nil
         }
-        if pendingStopAndSendItemBySessionID[session.id] == itemID {
-            pendingStopAndSendItemBySessionID.removeValue(forKey: session.id)
-        }
-        followUps.remove(itemID, from: session.id)
+        takeOutOfQueue(itemID, from: session.id)
         composer.restoreUnsent(item.draft)
         composerDrafts.persistNow()
         return item.draft
@@ -1509,11 +1893,13 @@ final class AppModel {
 
     func retryQueued(_ itemID: UUID, for session: SessionRecord) {
         guard followUps.retry(itemID, in: session.id) else { return }
+        liftStop(of: session.id)
         scheduleFollowUpDrain(for: session.id)
     }
 
     func resumeQueue(for session: SessionRecord) {
         guard followUps.resume(session.id) else { return }
+        liftStop(of: session.id)
         scheduleFollowUpDrain(for: session.id)
     }
 
@@ -1556,27 +1942,64 @@ final class AppModel {
             markFollowUpFailed(itemID, message: limit.message, in: sessionID)
             return
         }
+        guard let queued = followUps.item(itemID, in: sessionID) else { return }
+        let ready: CodexComposerDraft
+        do {
+            ready = try await withReadyFiles(queued.draft, for: task.harness)
+        } catch {
+            markFollowUpFailed(itemID, message: error.localizedDescription, in: sessionID)
+            return
+        }
         let holds = target.delivery.policy.holdsSentMessages
         let place = followUps.queue(for: sessionID).firstIndex { $0.id == itemID }
         if holds {
             followUps.markSent(itemID, messageID: UUID().uuidString.lowercased(), first: priority == .now, in: sessionID)
         }
-        guard let item = followUps.item(itemID, in: sessionID) else { return }
+        guard var item = followUps.item(itemID, in: sessionID) else { return }
+        item.draft = ready
         do {
+            if !holds {
+                guard await followUps.handOver(item, joinsRunningTurn: true, in: sessionID) else { return }
+            }
             try await target.delivery.steer(item, into: target.turn, priority: priority)
-            guard !holds, store.sessions.contains(where: { $0.id == sessionID }) else { return }
+            followUps.doneSending(itemID, in: sessionID)
+            guard store.sessions.contains(where: { $0.id == sessionID }) else { return }
+            if !item.isNotFromPerson {
+                if sessionTools.pendingTurnReport(for: sessionID)?.awaitsNewTurn != true {
+                    sessionTools.clearPendingTurnReport(for: sessionID)
+                }
+                sessionTools.activePersonTurnSessionIDs.insert(sessionID)
+            }
+            guard !holds else { return }
             followUps.remove(itemID, from: sessionID)
+            returnToTranscript(item, in: sessionID)
         } catch is HarnessFollowUpNotNow {
+            followUps.doneSending(itemID, in: sessionID)
             guard store.sessions.contains(where: { $0.id == sessionID }) else { return }
             followUps.hold(itemID, in: sessionID, at: place)
         } catch {
+            guard !followUps.isStopping else { return }
+            followUps.doneSending(itemID, in: sessionID)
             guard store.sessions.contains(where: { $0.id == sessionID }) else { return }
             markFollowUpFailed(itemID, message: error.localizedDescription, in: sessionID)
         }
     }
 
+    private func withReadyFiles(_ draft: CodexComposerDraft, for harness: HarnessKind) async throws -> CodexComposerDraft {
+        guard !isVisualFixture, AttachmentCheck.holdsFiles(draft.inputs) else { return draft }
+        return CodexComposerDraft(inputs: try await AttachmentCheck.ready(draft.inputs, for: HarnessComposerInputPolicy(harness: harness)))
+    }
+
     private func startQueuedTurn(with itemID: UUID, in session: SessionRecord, attaching: Bool) async {
-        guard let item = followUps.item(itemID, in: session.id), item.state != .sent,
+        guard let initial = followUps.item(itemID, in: session.id), initial.state != .sent,
+              firstBlocker(of: session, among: TaskBlocker.holdingOffSends) == nil,
+              attaching || handlesBySessionID[session.id] != nil,
+              !Task.isCancelled, followUps.beginTurnStart(session.id) else { return }
+        defer { turnStartEnded(for: session) }
+        if !initial.isNotFromPerson {
+            await settlePendingTurnReportBeforePersonTurn(for: session.id)
+        }
+        guard var item = followUps.item(itemID, in: session.id), item.state != .sent,
               firstBlocker(of: session, among: TaskBlocker.holdingOffSends) == nil,
               attaching || handlesBySessionID[session.id] != nil,
               !Task.isCancelled, followUps.claim(itemID) else { return }
@@ -1589,6 +2012,15 @@ final class AppModel {
             return
         }
         do {
+            item.draft = try await withReadyFiles(item.draft, for: session.harness)
+        } catch {
+            if pendingStopAndSendItemBySessionID[session.id] == itemID {
+                pendingStopAndSendItemBySessionID.removeValue(forKey: session.id)
+            }
+            markFollowUpFailed(itemID, message: error.localizedDescription, in: session.id)
+            return
+        }
+        do {
             if handlesBySessionID[session.id] == nil {
                 try await attach(session, resumesExistingSession: session.providerSessionID != nil)
             }
@@ -1598,9 +2030,17 @@ final class AppModel {
             if let message = modelRestoreErrors[session.id] {
                 throw HarnessAdapterError.capabilityUnavailable(message)
             }
-            await markSubmissionStarted(for: session.id)
+            let isPersonTurn = !item.isNotFromPerson
+            if !isPersonTurn {
+                sessionTools.activePersonTurnSessionIDs.remove(session.id)
+            }
+            let priorTurnID = !isPersonTurn ? latestTurnID(of: session) : nil
+            followUps.startSending(item, in: session.id)
+            await markSubmissionStarted(for: session.id, isPersonTurn: isPersonTurn, priorTurnID: priorTurnID)
             try checkPlanLimit(session)
+            guard await followUps.handOver(item, in: session.id) else { return }
             try await delivery.start(item.draft) { try contextualDraft($0, for: session.id) }
+            followUps.doneSending(itemID, in: session.id)
             guard store.sessions.contains(where: { $0.id == session.id }) else { return }
             if pendingStopAndSendItemBySessionID[session.id] == itemID {
                 pendingStopAndSendItemBySessionID.removeValue(forKey: session.id)
@@ -1609,20 +2049,26 @@ final class AppModel {
             if !delivery.policy.recordsMessagesWhenQueued {
                 let input = HarnessUserInput.projecting(item.draft).input
                 mutateTranscript(for: session.id, publishImmediately: true) { builder in
+                    if let entryID = item.unstartedEntryID { builder.removeUnstartedMessage(entryID) }
                     builder.appendUser(input.promptText, images: input.transcriptImages)
                 }
+            } else {
+                returnToTranscript(item, in: session.id)
             }
             try await contextWasDelivered(to: session.id)
             if let target = await runningFollowUpTarget(for: session) {
                 await steerInOrder(into: target, in: session.id)
             }
         } catch {
+            guard !followUps.isStopping else { return }
+            followUps.doneSending(itemID, in: session.id)
             guard store.sessions.contains(where: { $0.id == session.id }) else { return }
             if pendingStopAndSendItemBySessionID[session.id] == itemID {
                 pendingStopAndSendItemBySessionID.removeValue(forKey: session.id)
             }
             await turnEnded(session.id, as: .failed, cause: .notStarted, notificationDetail: error.localizedDescription)
             markFollowUpFailed(itemID, message: error.localizedDescription, in: session.id)
+            noteRefusedSignIn(error, in: session)
         }
     }
 
@@ -1650,8 +2096,11 @@ final class AppModel {
     }
 
     func sendsQueueNext(_ id: UUID) -> Bool {
-        nextFollowUpToDrain(in: id)?.state == .pending && !followUps.isPaused(id)
-            && continuations.accountSwitchesAfterTurn[id] == nil && continuations.usageLimitHold(of: id) == nil
+        guard let next = nextFollowUpToDrain(in: id), next.state == .pending else { return false }
+        if next.isNotFromPerson, continuations.stoppedByPerson.contains(id),
+           pendingStopAndSendItemBySessionID[id] != next.id { return false }
+        return !followUps.isPaused(id) && continuations.accountSwitchesAfterTurn[id] == nil
+            && continuations.usageLimitHold(of: id) == nil
     }
 
     private func nextFollowUpToDrain(in sessionID: UUID) -> QueuedFollowUp? {
@@ -1674,7 +2123,7 @@ final class AppModel {
             composer.notice = L10n.string("Send or clear the current draft before editing a queued message.")
             return
         }
-        followUps.remove(itemID, from: session.id)
+        takeOutOfQueue(itemID, from: session.id)
         composer.restoreUnsent(item.draft)
         composerDrafts.persistNow()
     }
@@ -1714,9 +2163,11 @@ final class AppModel {
         switch delivery.state {
         case .read:
             followUps.remove(item.id, from: sessionID)
+            Task { await followUps.settle() }
             let input = HarnessUserInput.projecting(item.draft).input
             let images = input.transcriptImages
             mutateTranscript(for: sessionID, publishImmediately: true) { builder in
+                if let entryID = item.unstartedEntryID { builder.removeUnstartedMessage(entryID) }
                 builder.appendUser(input.promptText.isEmpty && images.isEmpty
                     ? L10n.string("Attached context") : input.promptText, images: images,
                     joinsRunningTurn: delivery.joinsRunningTurn == true)
@@ -1759,7 +2210,12 @@ final class AppModel {
         .milliseconds(600), .milliseconds(1_200), .milliseconds(2_400), .milliseconds(4_800)]
 
     private func markFollowUpFailed(_ itemID: UUID, message: String, in sessionID: UUID) {
+        let wasNonPerson = followUps.item(itemID, in: sessionID)?.isNotFromPerson == true
         guard followUps.markFailed(itemID, message: message, in: sessionID) else { return }
+        if wasNonPerson {
+            let currentTurnID = store.sessions.first(where: { $0.id == sessionID }).flatMap(latestTurnID(of:))
+            sessionTools.noteQueuedFollowUpFailed(in: sessionID, currentTurnID: currentTurnID)
+        }
         reportTaskError(message, in: sessionID)
     }
 
@@ -1777,7 +2233,7 @@ final class AppModel {
     }
 
     var shellBusySessionIDs: Set<UUID> {
-        Set(runningShellCommandBySessionID.keys)
+        Set(runningShellCommandBySessionID.keys).union(sessionTools.hostsOfUnfinishedRuns)
     }
 
     private func linkCodexParentIfNeeded(for id: UUID) {
@@ -1815,21 +2271,29 @@ final class AppModel {
         if latestTurns[id] != latestTurn { latestTurns[id] = latestTurn }
         let transcript = transcripts[id].map(TaskAttentionDetail.reading) ?? .none
         var detail = codexPresentations[id].map { TaskAttentionDetail.reading($0).merged(over: transcript) } ?? transcript
-        if sessionToolWaits ?? sessionToolWaitsForPerson(in: id) { detail.pendingRequest = .approval }
+        if sessionToolWaits ?? sessionToolWaitsForPerson(in: id) {
+            detail.pendingRequest = .approval
+            detail.idleRequest = .approval
+        }
         if continuations.asksRestartQuestion(in: id) { detail.idleRequest = .input }
         if continuations.connectionResumes[id]?.isWaiting == true { detail.isReconnecting = true }
         if let wait = browserWaits[id] { detail.browserWait = wait.wait }
         applyClaudeAppActivity(to: &detail, of: id)
         if taskAttentionDetails[id]?.pendingRequest != detail.pendingRequest { continuations.restartRecordMayHaveChanged() }
+        let previousDetail = taskAttentionDetails[id]
         if detail == .none {
             if taskAttentionDetails[id] != nil { taskAttentionDetails.removeValue(forKey: id) }
         } else if taskAttentionDetails[id] != detail {
             taskAttentionDetails[id] = detail
         }
+        if previousDetail != taskAttentionDetails[id], taskWaits.isWaiting(on: id), !isRunning(id) {
+            taskMayHaveSettled(id, urgent: false)
+        }
     }
 
     var hasRunningWork: Bool {
         !runningShellCommandBySessionID.isEmpty || store.sessions.contains { $0.status == .running }
+            || sessionTools.runs.values.contains { $0.state == .starting || $0.state == .running }
     }
 
     var keepsMacAwake: Bool {
@@ -1837,11 +2301,13 @@ final class AppModel {
         return Self.keepsMacAwake(
             hasRunningWork: hasRunningWork,
             phoneCanAnswer: remote?.isEnabled == true && remote?.devices.isEmpty == false,
-            sessions: store.sessions)
+            sessions: store.sessions, subagents: sessionTools.runs.values.map(\.state))
     }
 
-    nonisolated static func keepsMacAwake(hasRunningWork: Bool, phoneCanAnswer: Bool, sessions: [SessionRecord]) -> Bool {
-        hasRunningWork || (phoneCanAnswer && sessions.contains { $0.status == .waitingForApproval })
+    nonisolated static func keepsMacAwake(hasRunningWork: Bool, phoneCanAnswer: Bool, sessions: [SessionRecord],
+                                          subagents: [AgentRun.State] = []) -> Bool {
+        hasRunningWork || (phoneCanAnswer
+            && (sessions.contains { $0.status == .waitingForApproval } || subagents.contains(.waitingForApproval)))
     }
 
     func runShellCommand(_ command: String, in source: SessionRecord) {
@@ -1895,7 +2361,8 @@ final class AppModel {
         guard store.sessions.contains(where: { $0.id == sessionID }) else { return }
         mutateTranscript(for: sessionID, publishImmediately: true) { $0.replaceUserText(of: entryID, with: text) }
         guard !result.wasStopped else { return }
-        pendingShellDeliveries[sessionID, default: []].append(ClaudeShellDelivery(entryID: entryID, text: text))
+        pendingShellDeliveries[sessionID, default: []].append(
+            ClaudeShellDelivery(entryID: entryID, text: text, finishedAt: Date()))
         persistShellDeliveries(for: sessionID)
         scheduleShellDelivery(for: sessionID)
     }
@@ -1912,15 +2379,32 @@ final class AppModel {
         }
     }
 
+    func deliverShellOutputLeftByLastRun(now: Date) async {
+        guard RestartResumePreference.isOn(in: preferences) else { return }
+        for session in store.sessions.sorted(by: { $0.updatedAt > $1.updatedAt }) {
+            guard pendingShellDeliveries[session.id]?.first?.isDue(afterRestartAt: now) == true,
+                  continuations.usageLimitHold(of: session.id) == nil,
+                  planLimit(for: session) == nil, sendRefusal(for: session) == nil else { continue }
+            scheduleShellDelivery(for: session.id)
+            await shellDeliveryTasks[session.id]?.value
+        }
+    }
+
+    private func takeShellDelivery(_ delivery: ClaudeShellDelivery, for sessionID: UUID) {
+        pendingShellDeliveries[sessionID]?.removeAll { $0.entryID == delivery.entryID }
+        if pendingShellDeliveries[sessionID]?.isEmpty == true { pendingShellDeliveries.removeValue(forKey: sessionID) }
+        persistShellDeliveries(for: sessionID)
+    }
+
     private func deliverShellCommand(for sessionID: UUID) async {
         guard let session = store.sessions.first(where: { $0.id == sessionID }), session.harness == .claudeCode,
               !Self.isWorking(session), firstBlocker(of: session, among: TaskBlocker.holdingOffSends) == nil,
               continuations.accountSwitchesAfterTurn[sessionID] == nil,
+              !continuations.awaitsRestartContinuation(sessionID), !followUps.isStopping,
               !followUps.queue(for: sessionID).contains(where: { $0.state != .failed }),
               let delivery = pendingShellDeliveries[sessionID]?.first else { return }
-        pendingShellDeliveries[sessionID]?.removeFirst()
-        if pendingShellDeliveries[sessionID]?.isEmpty == true { pendingShellDeliveries.removeValue(forKey: sessionID) }
-        persistShellDeliveries(for: sessionID)
+        continuations.startingShellOutput.insert(sessionID)
+        defer { continuations.startingShellOutput.remove(sessionID) }
         do {
             if handlesBySessionID[sessionID] == nil {
                 try await attach(session, resumesExistingSession: session.providerSessionID != nil)
@@ -1934,9 +2418,20 @@ final class AppModel {
             await markSubmissionStarted(for: sessionID)
             let submission = try contextualDraft(CodexComposerDraft(inputs: [.text(delivery.text)]), for: sessionID)
             try checkPlanLimit(session)
+            guard !followUps.isStopping else { return }
+            let waiting = pendingShellDeliveries[sessionID] ?? []
+            takeShellDelivery(delivery, for: sessionID)
+            await followUps.settle()
+            guard !followUps.isStopping else {
+                followUps.saveShellDeliveries(waiting, for: sessionID)
+                return
+            }
+            continuations.startingShellOutput.remove(sessionID)
             try await adapter.send(HarnessUserInput(text: submission.text), to: handle)
             try await contextWasDelivered(to: sessionID)
         } catch {
+            guard !followUps.isStopping else { return }
+            takeShellDelivery(delivery, for: sessionID)
             guard store.sessions.contains(where: { $0.id == sessionID }) else { return }
             await turnEnded(sessionID, as: .failed, cause: .notStarted, notificationDetail: error.localizedDescription)
             errorBySessionID[sessionID] = error.localizedDescription
@@ -2021,7 +2516,7 @@ final class AppModel {
     func retryTurn(_ turnID: String, in session: SessionRecord) async {
         guard continuations.retryingSessionIDs.insert(session.id).inserted else { return }
         defer { continuations.retryingSessionIDs.remove(session.id) }
-        if session.harness == .codex {
+        if session.harness == .codex, codexPresentationBySessionID[session.id]?.thread?.turns.isEmpty == false {
             await retryCodexTurn(turnID, in: session)
         } else {
             await retryTranscriptTurn(in: session)
@@ -2070,7 +2565,20 @@ final class AppModel {
               composerDrafts.tasks.draft(for: session.id).editState == nil,
               followUps.queue(for: session.id).isEmpty,
               !isHeld(session, by: TaskBlocker.holdingOffActions) else { return }
-        await send(HarnessUserInput(text: RestartContinuation.claudeRetry), to: session)
+        guard let request = entries.last(where: { if case .user = $0.content { true } else { false } }), request.isUnsent == true,
+              case let .user(text, images) = request.content else {
+            await send(HarnessUserInput(text: RestartContinuation.claudeRetry), to: session)
+            return
+        }
+        if let limit = planLimit(for: session) { return reportTaskError(limit.message, in: session.id) }
+        if let refusal = sendRefusal(for: session) {
+            composerDrafts.tasks.draft(for: session.id).notice = refusal.message
+            return
+        }
+        mutateTranscript(for: session.id, publishImmediately: true) { $0.removeUnsentRequest(request.id) }
+        var unsent = HarnessUserInput(text: text)
+        unsent.images = (images ?? []).compactMap { $0.url.flatMap { HarnessUserInput.ImageAttachment(url: $0) } }
+        await send(unsent, to: session)
     }
 
     private func canRetryCodexTurn(_ turnID: String, in source: SessionRecord, allowingMutation: Bool = false) -> Bool {
@@ -2086,31 +2594,34 @@ final class AppModel {
     }
 
     private func submitCodexCommand(_ input: CodexComposerDraft, action: CodexComposerAction, to source: SessionRecord,
-                                    allowing approval: PlanLimit?) async {
+                                    allowing approval: PlanLimit?) async -> Bool {
         let draft = composerDrafts.tasks.draft(for: source.id)
-        guard let session = matchingSession(source) else { return }
+        guard let session = matchingSession(source) else { return false }
         let command = input.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard command == "/compact" || command == "/review", input.inputs.count == 1,
               action == .automatic, draft.editState == nil, followUps.queue(for: session.id).isEmpty,
               session.status != .running, session.status != .waitingForApproval,
               !isHeld(session, by: TaskBlocker.holdingOffRuntimeUse), beginConversationChange(of: session.id) else {
             draft.notice = L10n.string("Use this command with an empty composer while the chat is idle.")
-            return
+            return false
         }
         defer { endConversationChange(of: session.id) }
         let snapshot = draft.snapshot
         if command == "/review" {
             pendingCodexReview = CodexReviewRequest(session: session, draft: snapshot)
-            return
+            return false
         }
         do {
             let (_, provider, handle) = try await codexProvider(for: session)
-            guard matchingSession(session, allowingInitialAttachment: true) != nil else { return }
+            guard matchingSession(session, allowingInitialAttachment: true) != nil else { return false }
             try checkPlanLimit(session, allowing: approval)
             try await provider.compactConversation(in: handle)
-            if matchingSession(session, allowingInitialAttachment: true) != nil, draft.snapshot == snapshot { draft.clear() }
+            if matchingSession(session, allowingInitialAttachment: true) != nil, draft.snapshot == snapshot,
+               snapshot.text.trimmingCharacters(in: .whitespacesAndNewlines) == command { draft.clear() }
+            return true
         } catch {
             if matchingSession(session, allowingInitialAttachment: true) != nil { draft.notice = error.localizedDescription }
+            return false
         }
     }
 
@@ -2184,7 +2695,9 @@ final class AppModel {
         case .initialize:
             guard !isRunning, draft.editState == nil else { return }
             let instructions = session.workspaceURL.appending(path: CodexInitPrompt.fileName)
-            guard !FileManager.default.fileExists(atPath: instructions.path(percentEncoded: false)) else {
+            guard await !DiskLook.answer(at: instructions, {
+                FileManager.default.fileExists(atPath: instructions.path(percentEncoded: false))
+            }) else {
                 draft.notice = L10n.string("AGENTS.md already exists here. Skipping /init to avoid overwriting it")
                 return
             }
@@ -2260,21 +2773,35 @@ final class AppModel {
         }
     }
 
-    private func appendCodexDraftToTranscript(_ draft: CodexComposerDraft, for sessionID: UUID) {
+    @discardableResult
+    private func appendCodexDraftToTranscript(_ draft: CodexComposerDraft, for sessionID: UUID) -> UUID? {
         let text = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let images = draft.inputs.compactMap(\.sentImage)
         let fallback = images.isEmpty && draft.inputs.contains { input in
             if case .text = input { return false }
             return true
         } ? L10n.string("Attached context") : ""
-        guard !text.isEmpty || !fallback.isEmpty || !images.isEmpty else { return }
+        guard !text.isEmpty || !fallback.isEmpty || !images.isEmpty else { return nil }
+        var entryID: UUID?
         mutateTranscript(for: sessionID, publishImmediately: true) { builder in
-            builder.appendUser(text.isEmpty ? fallback : text, images: images)
+            entryID = builder.appendUser(text.isEmpty ? fallback : text, images: images)
         }
+        return entryID
     }
 
-    func markSubmissionStarted(for sessionID: UUID) async {
+    private func returnToTranscript(_ item: QueuedFollowUp, in sessionID: UUID) {
+        guard let entryID = item.unstartedEntryID,
+              transcriptBuilders[sessionID]?.entries.contains(where: { $0.id == entryID }) != true else { return }
+        appendCodexDraftToTranscript(item.draft, for: sessionID)
+    }
+
+    func markSubmissionStarted(for sessionID: UUID, isPersonTurn: Bool = false, priorTurnID: String? = nil) async {
         guard store.sessions.contains(where: { $0.id == sessionID }) else { return }
+        if isPersonTurn {
+            sessionTools.activePersonTurnSessionIDs.insert(sessionID)
+        } else if !isRunning(sessionID), !sessionTools.activePersonTurnSessionIDs.contains(sessionID) {
+            sessionTools.noteNewTurnStarted(in: sessionID, priorTurnID: priorTurnID)
+        }
         pendingStopAndSendItemBySessionID.removeValue(forKey: sessionID)
         continuations.stoppedByPerson.remove(sessionID)
         continuations.unseenRestartResumes.removeValue(forKey: sessionID)
@@ -2288,16 +2815,27 @@ final class AppModel {
             status: .running,
             completionState: SessionCompletionState.none
         )
+        if !continuations.stoppedByPerson.contains(sessionID) { liftStop(of: sessionID) }
     }
 
-    func interrupt(_ session: SessionRecord) async {
+    func interrupt(_ session: SessionRecord, byPerson: Bool = true) async {
+        if byPerson {
+            if stopQueuedChildTask(session.id, tellsCaller: true), !isRunning(session.id) { return }
+            if isRunning(session.id), handlesBySessionID[session.id] != nil {
+                continuations.stoppedByPerson.insert(session.id)
+                stopQueuedChildTasks(of: session.id)
+            }
+        }
         await stopSessionToolWork(for: session.id)
         guard let current = store.sessions.first(where: { $0.id == session.id }),
               let adapter = adaptersBySessionID[session.id],
               let handle = handlesBySessionID[session.id] else { return }
         continuations.personActed(on: session.id)
         let isRunning = current.status == .running || current.status == .waitingForApproval
-        if isRunning { continuations.stoppedByPerson.insert(session.id) }
+        if isRunning {
+            if byPerson { continuations.stoppedByPerson.insert(session.id) }
+            continuations.cancelUsageLimitAutoContinue(for: session.id)
+        }
         pendingStopAndSendItemBySessionID.removeValue(forKey: session.id)
         let pausesQueue = isRunning && followUps.pause(session.id)
         if isRunning { await withdrawSentFollowUps(in: current) }
@@ -2305,24 +2843,27 @@ final class AppModel {
             try await adapter.interrupt(handle)
         } catch {
             guard store.sessions.contains(where: { $0.id == session.id }) else { return }
+            if byPerson, self.isRunning(session.id) { liftStop(of: session.id) }
             if pausesQueue { resumeQueue(for: current) }
             errorBySessionID[session.id] = error.localizedDescription
         }
     }
 
+    @discardableResult
     func respond(
         to permissionRequestID: String,
         decision: PermissionDecision,
         in session: SessionRecord
-    ) async {
+    ) async -> Bool {
         await respond(to: permissionRequestID, action: nil, decision: decision, in: session)
     }
 
+    @discardableResult
     func respond(
         to permissionRequestID: String,
         action: PermissionRequestAction,
         in session: SessionRecord
-    ) async {
+    ) async -> Bool {
         await respond(
             to: permissionRequestID,
             action: action,
@@ -2331,11 +2872,12 @@ final class AppModel {
         )
     }
 
+    @discardableResult
     func respond(
         to permissionRequestID: String,
         answer: PermissionStructuredAnswer,
         in session: SessionRecord
-    ) async {
+    ) async -> Bool {
         await respond(
             to: permissionRequestID,
             action: nil,
@@ -2351,13 +2893,16 @@ final class AppModel {
         answer: PermissionStructuredAnswer? = nil,
         decision: PermissionDecision,
         in session: SessionRecord
-    ) async {
+    ) async -> Bool {
+        guard sessionTools.beginAnswering(permissionRequestID, in: session.id) else { return false }
+        defer { sessionTools.endAnswering(permissionRequestID, in: session.id) }
         if await answerSessionToolRequest(permissionRequestID, action: action, answer: answer, decision: decision,
-                                          in: session.id) { return }
-        if await continuations.answerRestartQuestion(permissionRequestID, answer: answer, in: session) { return }
+                                          in: session.id) { return true }
+        if await continuations.answerRestartQuestion(permissionRequestID, answer: answer, in: session) { return true }
+        guard !isAnswered(permissionRequestID, in: session.id) else { return false }
         guard store.sessions.contains(where: { $0.id == session.id }),
               let adapter = adaptersBySessionID[session.id],
-              let handle = handlesBySessionID[session.id] else { return }
+              let handle = handlesBySessionID[session.id] else { return false }
         do {
             if let answer, let responder = adapter as? any HarnessStructuredPermissionResponding {
                 try await responder.respond(
@@ -2379,7 +2924,7 @@ final class AppModel {
                     in: handle
                 )
             }
-            guard store.sessions.contains(where: { $0.id == session.id }) else { return }
+            guard store.sessions.contains(where: { $0.id == session.id }) else { return true }
             var pending = codexPendingRequestRepository.load(for: session.id)
             pending.removeAll { $0.id == permissionRequestID }
             if pending.isEmpty {
@@ -2391,22 +2936,39 @@ final class AppModel {
                 builder.resolvePermission(id: permissionRequestID, decision: decision)
             }
             withdrawAnsweredApprovalNotifications(for: session.id)
+        } catch is HarnessRequestAlreadyAnswered {
+            return false
         } catch {
-            guard store.sessions.contains(where: { $0.id == session.id }) else { return }
+            guard store.sessions.contains(where: { $0.id == session.id }) else { return false }
             errorBySessionID[session.id] = error.localizedDescription
             recordLocalError(error.localizedDescription, for: session.id)
+            return false
         }
+        return true
     }
 
+    private func isAnswered(_ requestID: String, in taskID: UUID) -> Bool {
+        if let request = codexPresentationBySessionID[taskID]?.serverRequestsByID[requestID] {
+            return request.resolution != .pending
+        }
+        let entries = transcriptBuilders[taskID]?.entries ?? transcriptBySessionID[taskID] ?? []
+        if let state = entries.permissionState(of: requestID) { return state != .pending }
+        return sessionTools.hasSettled(requestID, in: taskID)
+    }
+
+    @discardableResult
     func respondCodex(
         to serverRequestID: String,
         response: CodexServerRequestResponse,
         in session: SessionRecord
-    ) async {
-        if await answerSessionToolCodexRequest(serverRequestID, response: response, in: session.id) { return }
-        if await continuations.answerRestartQuestion(serverRequestID, codexResponse: response, in: session) { return }
+    ) async -> Bool {
+        guard sessionTools.beginAnswering(serverRequestID, in: session.id) else { return false }
+        defer { sessionTools.endAnswering(serverRequestID, in: session.id) }
+        if await answerSessionToolCodexRequest(serverRequestID, response: response, in: session.id) { return true }
+        if await continuations.answerRestartQuestion(serverRequestID, codexResponse: response, in: session) { return true }
+        guard !isAnswered(serverRequestID, in: session.id) else { return false }
         guard session.harness == .codex,
-              store.sessions.contains(where: { $0.id == session.id }) else { return }
+              store.sessions.contains(where: { $0.id == session.id }) else { return true }
         guard let adapter = adaptersBySessionID[session.id],
               let provider = adapter as? any CodexPresentationProviding,
               let handle = handlesBySessionID[session.id] else {
@@ -2417,11 +2979,11 @@ final class AppModel {
                     for: session.id
                 )
             }
-            return
+            return isVisualFixture
         }
         do {
             try await provider.respond(to: serverRequestID, response: response, in: handle)
-            guard store.sessions.contains(where: { $0.id == session.id }) else { return }
+            guard store.sessions.contains(where: { $0.id == session.id }) else { return true }
             if var state = codexPresentationBySessionID[session.id],
                let request = state.serverRequestsByID[serverRequestID],
                request.resolution == .pending,
@@ -2436,11 +2998,15 @@ final class AppModel {
                 persistCodexTimelineItems(state, for: session.id)
             }
             withdrawAnsweredApprovalNotifications(for: session.id)
+        } catch is HarnessRequestAlreadyAnswered {
+            return false
         } catch {
-            guard store.sessions.contains(where: { $0.id == session.id }) else { return }
+            guard store.sessions.contains(where: { $0.id == session.id }) else { return false }
             errorBySessionID[session.id] = error.localizedDescription
             recordLocalError(error.localizedDescription, for: session.id)
+            return false
         }
+        return true
     }
 
     private func resolveVisualFixtureCodexRequest(
@@ -2467,7 +3033,7 @@ final class AppModel {
     func archive(_ session: SessionRecord) async {
         worktreeNotice = nil
         guard let archived = await archiveTask(session) else { return }
-        await cleanUpWorktree(afterArchiving: archived)
+        await cleanUpWorktree(of: archived)
     }
 
     @discardableResult
@@ -2476,6 +3042,7 @@ final class AppModel {
     ) async -> SessionRecord? {
         guard let session = store.sessions.first(where: { $0.id == session.id }) else { return nil }
         bootstrapError = nil
+        if ifStillEligible == nil { leaveStartQueue(session.id) }
         var archivedInProvider = false
         var heldForArchive = false
         defer { if heldForArchive { endConversationChange(of: session.id) } }
@@ -2486,6 +3053,7 @@ final class AppModel {
                 guard current.providerSessionID == session.providerSessionID, current.connection == session.connection,
                       ifStillEligible(current), beginConversationChange(of: current.id) else { return nil }
                 heldForArchive = true
+                leaveStartQueue(session.id)
             }
             if let (provider, providerSessionID) = lifecycle {
                 try await provider.archiveProviderSession(providerSessionID: providerSessionID)
@@ -2503,12 +3071,11 @@ final class AppModel {
     }
 
     @discardableResult
-    private func cleanUpWorktree(afterArchiving session: SessionRecord) async -> String? {
+    private func cleanUpWorktree(of session: SessionRecord) async -> String? {
         let layout = worktrees.layout
         guard !isVisualFixture,
               !store.sessions.contains(where: { $0.id == session.id }),
-              let worktree = layout.worktreeURL(containing: session.workspaceURL),
-              !store.sessions.contains(where: { layout.worktreeURL(containing: $0.workspaceURL) == worktree })
+              !store.sessions.contains(where: { layout.shareWorktree($0.workspaceURL, session.workspaceURL) })
         else { return nil }
         let message: String? = switch await worktrees.cleanUp(
             workspaceURL: session.workspaceURL, recordedBranch: session.branch
@@ -2529,16 +3096,27 @@ final class AppModel {
         return message
     }
 
+    private func worktreeRepository(of session: SessionRecord) async -> URL? {
+        if let origin = session.originWorkspaceURL { return origin }
+        return await worktrees.repository(ofWorktree: session.workspaceURL, branch: session.branch,
+                                          among: projects.project(for: session)?.roots ?? [])
+    }
+
     private func restoreWorktree(for session: SessionRecord, worktreeName: String? = nil) async {
         guard !isVisualFixture else { return }
         let message: String? = switch await worktrees.restore(
-            workspaceURL: session.workspaceURL, repositoryURL: session.originWorkspaceURL, branch: session.branch,
+            workspaceURL: session.workspaceURL, repositoryURL: await worktreeRepository(of: session), branch: session.branch,
             worktreeName: worktreeName
         ) {
         case .notNeeded:
             nil
         case .recreated:
             L10n.format("Recreated the worktree of “%@” from %@.", session.title, session.branch ?? "")
+        case let .recreatedBeside(leftovers):
+            L10n.format("Recreated the worktree of “%@” from %@. What was left in its old folder is now in %@.",
+                        session.title, session.branch ?? "", leftovers)
+        case .repositoryMissing(""):
+            L10n.format("Couldn't recreate the worktree of “%@” because its repository isn't known.", session.title)
         case let .repositoryMissing(path):
             L10n.format("Couldn't recreate the worktree of “%@” because the repository at %@ no longer exists.",
                         session.title, path)
@@ -2564,9 +3142,32 @@ final class AppModel {
 
     @discardableResult
     func taskFolderMissing(_ session: SessionRecord) -> TaskFolderMissing? {
-        guard checksTaskFolders, var missing = TaskFolderMissing(workspaceURL: session.workspaceURL) else {
+        guard checksTaskFolders else { return noteTaskFolder(nil, of: session) }
+        guard DiskLook.isQuick(session.workspaceURL) else { return missingTaskFolders[session.id] }
+        return noteTaskFolder(TaskFolderMissing(workspaceURL: session.workspaceURL), of: session)
+    }
+
+    private static var taskFolderLooks: [URL: Task<TaskFolderMissing?, Never>] = [:]
+
+    @discardableResult
+    func lookForTaskFolder(_ session: SessionRecord) async -> TaskFolderMissing? {
+        let folder = session.workspaceURL
+        guard checksTaskFolders, !DiskLook.isQuick(folder) else { return taskFolderMissing(session) }
+        let look = Self.taskFolderLooks[folder] ?? Task {
+            await DiskLook.wait(at: folder) { TaskFolderMissing(workspaceURL: folder) }
+        }
+        Self.taskFolderLooks[folder] = look
+        let missing = await look.value
+        if Self.taskFolderLooks[folder] == look { Self.taskFolderLooks[folder] = nil }
+        guard store.sessions.first(where: { $0.id == session.id })?.workspaceURL == folder else { return missing }
+        return noteTaskFolder(missing, of: session)
+    }
+
+    private func noteTaskFolder(_ missing: TaskFolderMissing?, of session: SessionRecord) -> TaskFolderMissing? {
+        guard var missing else {
             if let previous = missingTaskFolders[session.id] {
                 missingTaskFolders.removeValue(forKey: session.id)
+                retryUndeliveredReplies(to: session.id)
                 if let draft = composerDrafts.tasks.existingDraft(for: session.id),
                    draft.notice == previous.localizedDescription {
                     draft.notice = nil
@@ -2582,20 +3183,20 @@ final class AppModel {
     }
 
     func refreshTaskFolder(_ id: UUID) async {
-        guard let session = store.sessions.first(where: { $0.id == id }), taskFolderMissing(session) != nil,
+        guard let session = store.sessions.first(where: { $0.id == id }), await lookForTaskFolder(session) != nil,
               await !followMovedClaudeFolder(of: session) else { return }
         let recovery = await worktrees.folderRecovery(
-            workspaceURL: session.workspaceURL, repositoryURL: session.originWorkspaceURL, branch: session.branch,
+            workspaceURL: session.workspaceURL, repositoryURL: await worktreeRepository(of: session), branch: session.branch,
             worktreeName: session.worktreeName
         )
-        guard matchingSession(session) != nil, var missing = taskFolderMissing(session) else { return }
+        let folder = session.workspaceURL
+        let canCreate = await DiskLook.answer(at: folder) { recovery == .emptyFolder && MissingTaskDirectory.canCreate(folder) }
+        var origin = session.originWorkspaceURL
+        if let place = origin, await !DiskLook.answer(at: place, { DiskLook.holdsFolder(place) }) { origin = nil }
+        guard var missing = await lookForTaskFolder(session), matchingSession(session) != nil else { return }
         missing.worktreeBranch = if case let .worktree(branch) = recovery { branch } else { nil }
-        missing.canRecreateEmptyFolder = recovery == .emptyFolder && MissingTaskDirectory.canCreate(session.workspaceURL)
-        missing.availableOrigin = session.originWorkspaceURL.flatMap { origin in
-            var isDirectory: ObjCBool = false
-            return FileManager.default.fileExists(atPath: origin.nativePath, isDirectory: &isDirectory)
-                && isDirectory.boolValue ? origin : nil
-        }
+        missing.canRecreateEmptyFolder = canCreate
+        missing.availableOrigin = origin
         if missingTaskFolders[id] != missing { missingTaskFolders[id] = missing }
     }
 
@@ -2653,19 +3254,18 @@ final class AppModel {
     }
 
     @discardableResult
-    func continueInAnotherFolder(_ id: UUID, to folder: URL) async -> SessionRecord? {
+    func continueInAnotherFolder(_ id: UUID, to folder: URL, selects: Bool = true) async -> SessionRecord? {
         guard let source = store.sessions.first(where: { $0.id == id }), !store.isTemporary(id),
               !isHeld(source, by: [.change, .accountSwitch, .conversationChange]),
               taskFolderMissing(source) != nil, recoveringTaskFolders.insert(id).inserted else { return nil }
         defer { recoveringTaskFolders.remove(id); taskMayHaveSettled(id) }
         let selection = store.selectedSessionID
-        func destinationExists() -> Bool {
-            var directory: ObjCBool = false
-            return folder.isFileURL && FileManager.default.fileExists(atPath: folder.nativePath, isDirectory: &directory)
-                && directory.boolValue
+        func destinationExists() async -> Bool {
+            guard folder.isFileURL else { return false }
+            return await DiskLook.answer(at: folder) { DiskLook.holdsFolder(folder) }
         }
         do {
-            guard destinationExists() else { throw CocoaError(.fileReadNoSuchFile) }
+            guard await destinationExists() else { throw CocoaError(.fileReadNoSuchFile) }
             if source.harness == .codex, let moved = try await continueCodexInFolder(source, to: folder) {
                 return moved
             }
@@ -2678,8 +3278,8 @@ final class AppModel {
                 default: await replayACPConversation(for: source)
                 }
             }
+            guard await destinationExists() else { throw CocoaError(.fileReadNoSuchFile) }
             guard let current = matchingSession(source), taskFolderMissing(current) != nil else { return nil }
-            guard destinationExists() else { throw CocoaError(.fileReadNoSuchFile) }
             flushTranscriptDeltas(for: id)
             var entries = transcriptBuilders[id]?.entries ?? []
             if let state = codexPresentationBySessionID[id], state.thread?.turns.isEmpty == false {
@@ -2711,7 +3311,7 @@ final class AppModel {
                 next.text = draft.text
                 next.attachments = draft.attachments
             }
-            if store.selectedSessionID == selection { store.selectedSessionID = child.id }
+            if selects, store.selectedSessionID == selection { store.selectedSessionID = child.id }
             return child
         } catch {
             if store.sessions.contains(where: { $0.id == id }) {
@@ -2723,7 +3323,7 @@ final class AppModel {
 
     func archiveTaskWithMissingFolder(_ id: UUID) async {
         guard let task = store.listedSessions.first(where: { $0.id == id }), !Self.isWorking(task),
-              taskFolderMissing(task) != nil, recoveringTaskFolders.insert(id).inserted else { return }
+              await lookForTaskFolder(task) != nil, recoveringTaskFolders.insert(id).inserted else { return }
         defer { recoveringTaskFolders.remove(id); taskMayHaveSettled(id) }
         await archiveTask(task, ifStillEligible: { current in
             current.workspaceURL == task.workspaceURL && !Self.isWorking(current)
@@ -2733,13 +3333,16 @@ final class AppModel {
 
     func sendRefusal(for session: SessionRecord) -> TaskSendRefusal? {
         if isHeldElsewhere(session) { return .heldElsewhere }
-        return taskFolderMissing(session).map(TaskSendRefusal.folderMissing)
+        guard let missing = taskFolderMissing(session) else { return nil }
+        if !DiskLook.isQuick(session.workspaceURL) { Task { await refreshTaskFolder(session.id) } }
+        return .folderMissing(missing)
     }
 
-    private func keepUnsent(_ unsent: CodexComposerDraft, for sessionID: UUID, reason: String) {
+    private func keepUnsent(_ unsent: CodexComposerDraft, for sessionID: UUID, place: UnsentMessagePlace, reason: String) {
+        guard place != .sender else { return }
         let draft = composerDrafts.tasks.draft(for: sessionID)
-        if draft.text.isEmpty, draft.attachments.isEmpty, draft.editState == nil {
-            draft.restoreUnsent(unsent)
+        if place.isPersons {
+            giveBack(unsent, to: place, in: sessionID, reason: reason)
         } else {
             draft.keepDiffComments(sentIn: unsent.text, images: unsent.imageURLs)
         }
@@ -2769,6 +3372,7 @@ final class AppModel {
             }
             await restoreWorktree(for: session)
             guard let restored = try await store.unarchiveSession(id: session.id) else { return }
+            if FollowUpPolicy(harness: restored.harness) != nil { followUps.takeBack(restored.id) }
             if [.claudeCode, .codex].contains(restored.harness), restored.providerSessionID != nil {
                 keepListedWhileSourceArchives(restored.id)
             }
@@ -2780,10 +3384,35 @@ final class AppModel {
         }
     }
 
+    func unarchiveInCodex(_ id: UUID) async {
+        guard let session = store.sessions.first(where: { $0.id == id }), let shown = errorBySessionID[id],
+              CodexThreadArchived.explains(shown), unarchivingSessionIDs.insert(id).inserted else { return }
+        defer { unarchivingSessionIDs.remove(id); taskMayHaveSettled(id) }
+        var failure: String?
+        do {
+            guard let (provider, providerSessionID) = try await providerSessionLifecycle(for: session) else { return }
+            try await provider.unarchiveProviderSession(providerSessionID: providerSessionID)
+            if matchingSession(session) != nil { keepListedWhileSourceArchives(id) }
+        } catch {
+            failure = error.localizedDescription
+        }
+        if errorBySessionID[id] == shown { errorBySessionID[id] = failure }
+    }
+
     struct TaskArchiveOutcome: Equatable {
         let sessionID: UUID
         var failure: String?
         var worktreeNotice: String?
+    }
+
+    @discardableResult
+    func archiveChats(of group: WorkspaceGroup) async -> [TaskArchiveOutcome] {
+        await archive(group.sessions.compactMap { listed in
+            store.listedSessions.first {
+                $0.id == listed.id && project(for: $0)?.id == group.project?.id
+                    && (group.project != nil || $0.workspaceURL == listed.workspaceURL)
+            }
+        })
     }
 
     @discardableResult
@@ -2808,7 +3437,7 @@ final class AppModel {
         }
         if let firstFailure { bootstrapError = firstFailure }
         for session in archived {
-            let notice = await cleanUpWorktree(afterArchiving: session)
+            let notice = await cleanUpWorktree(of: session)
             if let index = outcomes.firstIndex(where: { $0.sessionID == session.id }) {
                 outcomes[index].worktreeNotice = notice
             }
@@ -2890,13 +3519,14 @@ final class AppModel {
         var archived = 0
         var firstFailure: String?
         for task in plan.tasks {
-            guard let current = store.sessions.first(where: { $0.id == task.id }),
-                  current.workspaceURL == task.workspaceURL, current.projectID == task.projectID,
-                  Self.folderIsAbsent(current.workspaceURL), canArchiveMissingFolderTask(current),
+            let folder = task.workspaceURL
+            guard await DiskLook.answer(at: folder, { Self.folderIsAbsent(folder) }),
+                  let current = store.sessions.first(where: { $0.id == task.id }),
+                  current.workspaceURL == folder, current.projectID == task.projectID, canArchiveMissingFolderTask(current),
                   await hasNoCodexBackgroundTerminals(current) else { continue }
             if await archiveTask(current, ifStillEligible: { listed in
-                listed.workspaceURL == task.workspaceURL && listed.projectID == task.projectID
-                    && Self.folderIsAbsent(listed.workspaceURL) && self.canArchiveMissingFolderTask(listed)
+                listed.workspaceURL == folder && listed.projectID == task.projectID
+                    && (!DiskLook.isQuick(folder) || Self.folderIsAbsent(folder)) && self.canArchiveMissingFolderTask(listed)
             }) != nil {
                 archived += 1
             } else if firstFailure == nil {
@@ -2995,6 +3625,7 @@ final class AppModel {
 
     func delete(_ session: SessionRecord) async {
         guard store.sessions.contains(where: { $0.id == session.id }) else { return }
+        worktreeNotice = nil
         bootstrapError = nil
         do {
             if let (provider, handle) = attachedSessionLifecycle(for: session.id) {
@@ -3006,8 +3637,9 @@ final class AppModel {
             bootstrapError = error.localizedDescription
             return
         }
-        guard store.sessions.contains(where: { $0.id == session.id }) else { return }
+        guard let session = store.sessions.first(where: { $0.id == session.id }) else { return }
         await removeSessionState(for: session, removal: .discard)
+        await cleanUpWorktree(of: session)
     }
 
     private enum SessionRemoval {
@@ -3018,9 +3650,16 @@ final class AppModel {
     func discardSession(id: UUID) async throws {
         try await store.discardSession(id: id)
         taskWorkspaces.remove(for: id)
+        conversationArchive.deleteTask(id)
+    }
+
+    private func leaveStartQueue(_ id: UUID) {
+        stopQueuedChildTask(id, tellsCaller: false)
+        stopQueuedChildTasks(of: id)
     }
 
     private func removeSessionState(for session: SessionRecord, removal: SessionRemoval) async {
+        leaveStartQueue(session.id)
         if let side = taskWorkspaces.loadedState(for: session.id)?.sideChatSessionID, store.isTemporary(side),
            let child = store.sessions.first(where: { $0.id == side }) {
             await removeSessionState(for: child, removal: .discard)
@@ -3036,19 +3675,24 @@ final class AppModel {
         agentTools?.releaseAgentTools(for: session.id)
         connectorScopeBySessionID.removeValue(forKey: session.id)
         await closing?.value
-        splits.removeSession(session.id)
+        splitWindows.removeSession(session.id)
         do {
             switch removal {
-            case let .archive(providerArchived):
+            case let .archive(providerArchived) where !store.isTemporary(session.id):
                 try await store.archiveSession(id: session.id, providerArchived: providerArchived)
-                taskWorkspaces.remove(for: session.id)
-            case .discard:
+                taskWorkspaces.setAside(session.id)
+                followUps.setAside(session.id)
+            case .archive, .discard:
                 try await discardSession(id: session.id)
+                composerDrafts.remove(for: session.id)
+                followUps.discard(session.id)
             }
-            composerDrafts.remove(for: session.id)
+            sessionTools.forgetReplies(to: session.id)
             simulators.taskRemoved(session.id)
             simulatorTools.taskRemoved(session.id)
             pullRequestDetails.forget(session.id)
+            pullRequests.forget(session.id)
+            connectorViewHosts.removeValue(forKey: session.id)
             withdrawApprovalNotifications(for: session.id)
             eventsBySessionID.removeValue(forKey: session.id)
             providerActivityBySessionID.removeValue(forKey: session.id)
@@ -3083,18 +3727,27 @@ final class AppModel {
             missingTaskFolders.removeValue(forKey: session.id)
             providerRetryBySessionID.removeValue(forKey: session.id)
             rateLimitWarningBySessionID.removeValue(forKey: session.id)
-            followUps.discard(session.id)
             codexPendingRequestRepository.remove(for: session.id)
             codexTimelineItemRepository.remove(for: session.id)
             codexHistorySelectionRepository.remove(for: session.id)
             if case .discard = removal {
                 taskSuggestions.remove(for: session.id)
                 accountAssignments.remove(for: session.id)
+                conversationArchive.deleteTask(session.id)
             }
-            if case .discard = removal, let fileTaskIndex { await fileTaskIndex.remove(session.id) }
+            if case .archive = removal { conversationArchive.release(session.id) }
+            if case .discard = removal { await fileTaskIndex?.remove(session.id) } else { await fileTaskIndex?.release(session.id) }
             await stopSessionToolWork(for: session.id)
             closeIdleAgentRuns { $0.hostTaskID == session.id }
-            if case .discard = removal { sessionTools.forget(session.id) }
+            sessionTools.letGoOfRuns(hostedBy: session.id)
+            sessionTools.activePersonTurnSessionIDs.remove(session.id)
+            sessionTools.clearPendingTurnReport(for: session.id)
+            sessionTools.cancelPendingTurnReports(forCaller: session.id)
+            sessionTools.clearDeliveredTurn(for: session.id)
+            if case .discard = removal {
+                sessionTools.forget(session.id)
+                connectorCenter?.appCalls.forget(task: session.id)
+            }
             transcriptSnapshots.remove(for: session.id)
             providerCapabilitiesBySessionID.removeValue(forKey: session.id)
             harnessSwitchesBySessionID.removeValue(forKey: session.id)
@@ -3244,37 +3897,46 @@ final class AppModel {
         state.errors = []
         state.actionMessage = nil
         codexCapabilitiesBySessionID[session.id] = state
+        var errors: [String] = []
 
         do {
             let (_, provider, _) = try await codexProvider(for: session)
             guard store.sessions.contains(where: { $0.id == session.id }) else { return }
             do {
-                state.modes = try await provider.collaborationModes()
+                let modes = try await provider.collaborationModes()
                 guard let current = store.sessions.first(where: { $0.id == session.id }) else { return }
-                restoreCodexMode(in: &state, from: current)
+                codexCapabilitiesBySessionID[session.id, default: .empty].modes = modes
+                restoreCodexMode(in: &codexCapabilitiesBySessionID[session.id, default: .empty], from: current)
             } catch {
                 guard store.sessions.contains(where: { $0.id == session.id }) else { return }
-                state.errors.append(L10n.format("Modes unavailable: %@", error.localizedDescription))
+                errors.append(L10n.format("Modes unavailable: %@", error.localizedDescription))
             }
             do {
-                state.skills = try await provider.skills(in: session.workspaceURL)
+                let known = codexCapabilitiesBySessionID[session.id]?.skills ?? []
+                let skills = try await provider.skills(in: session.workspaceURL)
                 guard store.sessions.contains(where: { $0.id == session.id }) else { return }
+                if codexCapabilitiesBySessionID[session.id]?.skills ?? [] == known {
+                    codexCapabilitiesBySessionID[session.id, default: .empty].skills = skills
+                }
             } catch {
                 guard store.sessions.contains(where: { $0.id == session.id }) else { return }
-                state.errors.append(L10n.format("Skills unavailable: %@", error.localizedDescription))
+                errors.append(L10n.format("Skills unavailable: %@", error.localizedDescription))
             }
             do {
-                state.plugins = try await provider.plugins(in: session.workspaceURL)
+                let plugins = try await provider.plugins(in: session.workspaceURL)
                 guard store.sessions.contains(where: { $0.id == session.id }) else { return }
+                codexCapabilitiesBySessionID[session.id, default: .empty].plugins = plugins
             } catch {
                 guard store.sessions.contains(where: { $0.id == session.id }) else { return }
-                state.errors.append(L10n.format("Plugins unavailable: %@", error.localizedDescription))
+                errors.append(L10n.format("Plugins unavailable: %@", error.localizedDescription))
             }
         } catch {
             guard store.sessions.contains(where: { $0.id == session.id }) else { return }
-            state.errors = [error.localizedDescription]
+            errors = [error.localizedDescription]
         }
         guard store.sessions.contains(where: { $0.id == session.id }) else { return }
+        state = codexCapabilitiesBySessionID[session.id] ?? .empty
+        state.errors = errors
         state.isLoading = false
         state.hasListedCapabilities = true
         codexCapabilitiesBySessionID[session.id] = state
@@ -3459,6 +4121,7 @@ final class AppModel {
                 try? await discardSession(id: child.id)
                 return nil
             }
+            if selectsSession { noteConversationStarted(child) }
             transcriptBuilders[child.id] = TranscriptBuilder(entries: snapshot.transcript.entries)
             publishTranscript(for: child.id)
             if selectsSession, !inBackground, store.selectedSessionID == selectedAtStart { store.selectedSessionID = child.id }
@@ -3524,6 +4187,7 @@ final class AppModel {
             }
             flushTranscriptDeltas(for: source.id)
             flushTranscriptDeltas(for: child.id)
+            if selectsSession { noteConversationStarted(started) }
             let inherited = transcriptBuilders[source.id]?.entries ?? transcriptBySessionID[source.id] ?? []
             transcriptBuilders[child.id] = TranscriptBuilder(entries: inherited + (transcriptBuilders[child.id]?.entries ?? []))
             publishTranscript(for: child.id)
@@ -3565,6 +4229,7 @@ final class AppModel {
                 try? await discardSession(id: next.id)
                 return nil
             }
+            noteConversationStarted(next)
             if selects, store.selectedSessionID == selectedAtStart { store.selectedSessionID = next.id }
             return next
         } catch {
@@ -3824,6 +4489,15 @@ final class AppModel {
         setClaudeTranscriptTail(ClaudeTranscriptTail(providerSessionID: providerID, window: read.window), for: session.id)
     }
 
+    func readEarlierConversation(of session: SessionRecord) async {
+        if HarnessPresentationPolicy(harness: session.harness).usesCodexTimeline,
+           codexPresentationBySessionID[session.id]?.thread?.turnsNextCursor != nil {
+            await loadMoreCodexTurns(for: session)
+        } else if hasEarlierClaudeHistory(session) {
+            await readEarlierClaudeHistory(for: session)
+        }
+    }
+
     func hasEarlierClaudeHistory(_ session: SessionRecord) -> Bool {
         guard session.harness == .claudeCode, let providerID = session.providerSessionID,
               let tail = claudeTranscriptTailBySessionID[session.id] else { return false }
@@ -3882,6 +4556,7 @@ final class AppModel {
         settleDetachedCodexState(&state, for: session.id)
         guard codexPresentationBySessionID[session.id] != state else { return }
         codexPresentations[session.id] = state
+        syncCodexStateToArchive(state, for: session.id, force: true)
     }
 
     private func loadEarlierDetachedCodexTurns(for source: SessionRecord, before cursor: String) async {
@@ -3896,6 +4571,7 @@ final class AppModel {
             CodexTaskReducer().mergeTurnPage(page, prepending: true, into: &state)
             settleDetachedCodexState(&state, for: session.id)
             codexPresentations[session.id] = state
+            syncCodexStateToArchive(state, for: session.id, force: true)
         } catch {
             guard store.sessions.contains(where: { $0.id == session.id }) else { return }
             updateCodexActionError(error, for: session.id)
@@ -3920,6 +4596,10 @@ final class AppModel {
         mergePersistedCodexServerRequests(into: &state, for: sessionID)
         mergePersistedCodexTimelineItems(into: &state, for: sessionID)
         CodexTaskReducer().endRuntime(in: &state)
+    }
+
+    func offersOriginalConversation(of session: SessionRecord) -> Bool {
+        session.harness == .claudeCode && session.inheritedContext?.nativeConversationOrigin != nil
     }
 
     func canOpenOriginalConversation(in session: SessionRecord) -> Bool {
@@ -3966,6 +4646,7 @@ final class AppModel {
                 try? await discardSession(id: original.id)
                 return nil
             }
+            if selectsSession { noteConversationStarted(original) }
             transcriptBuilders[original.id] = TranscriptBuilder(entries: snapshot.entries)
             publishTranscript(for: original.id)
             if selectsSession && store.selectedSessionID == selectedAtStart { store.selectedSessionID = original.id }
@@ -4075,6 +4756,9 @@ final class AppModel {
                 }
                 guard matchingSession(session) != nil,
                       store.sessions.contains(where: { $0.id == forkedSession.id }) else { return nil }
+                if selectsSession, let forkedRecord = store.sessions.first(where: { $0.id == forkedSession.id }) {
+                    noteConversationStarted(forkedRecord)
+                }
                 if selectsSession, !inBackground, store.selectedSessionID == selectedAtStart {
                     store.selectedSessionID = forkedSession.id
                 }
@@ -4365,9 +5049,11 @@ final class AppModel {
         shown: [URL],
         hidden: [URL]
     ) -> [URL] {
+        var seen = Set<[String]>()
         let candidates = conversations.compactMap { conversation -> URL? in
             let folder = ConversationImportPlacement.folder(of: conversation)
-            guard !projects.isChatFolder(conversation.workspaceURL),
+            guard seen.insert([conversation.workspaceURL, folder].map(ProjectSidebarPresentation.folderKey)).inserted,
+                  !projects.isChatFolder(conversation.workspaceURL),
                   !projects.isChatFolder(folder),
                   !hidden.contains(where: {
                       Project.isSamePath($0, folder) || Project.isSamePath($0, conversation.workspaceURL)
@@ -4393,9 +5079,15 @@ final class AppModel {
         let shown = shownProjectRoots()
         let hidden = hiddenProjectRoots()
         let enclosing = importEnclosingRoots(amongResolved: resolved, shown: shown, hidden: hidden)
+        var known: [[String]: ConversationImportDestination] = [:]
         return Dictionary(
-            resolved.map {
-                ($0.id, importDestination(forResolved: $0, shown: shown, enclosing: enclosing, hidden: hidden, origin: origin))
+            resolved.map { conversation in
+                let folders = [conversation.workspaceURL, ConversationImportPlacement.folder(of: conversation)]
+                    .map(ProjectSidebarPresentation.folderKey)
+                let destination = known[folders] ?? importDestination(
+                    forResolved: conversation, shown: shown, enclosing: enclosing, hidden: hidden, origin: origin)
+                known[folders] = destination
+                return (conversation.id, destination)
             },
             uniquingKeysWith: { first, _ in first }
         )
@@ -4544,7 +5236,7 @@ final class AppModel {
         }
         guard !Task.isCancelled, let indexed = try? await store.indexedProviderSessions() else { return }
         let keptListed = sessionListFollowKeptListed()
-        let attached = handlesBySessionID.values.map {
+        let attached = handlesBySessionID.dictionary.values.map {
             SessionListFollow.IndexedSession(harness: $0.harness, providerSessionID: $0.providerSessionID)
         }
         let plan = SessionListFollow.plan(entries, state: SessionListFollow.State(
@@ -4601,7 +5293,8 @@ final class AppModel {
             || runningShellCommandBySessionID[id] != nil
             || composerDrafts.tasks.existingDraft(for: id).map { !$0.snapshot.isEmpty } == true
             || !followUps.queue(for: id).isEmpty
-            || store.selectedSessionID == id || splits.focusedSessionID == id || splits.groupedSessionIDs.contains(id)
+            || store.selectedSessionID == id
+            || splitWindows.stores.contains { $0.focusedSessionID == id || $0.groupedSessionIDs.contains(id) }
             || isHeld(task, by: TaskBlocker.holdingOffActions) || unarchivingSessionIDs.contains(id)
     }
 
@@ -4802,19 +5495,20 @@ final class AppModel {
         return (session, activity)
     }
 
-    func openCodexSubagent(threadID: String, from sourceSession: SessionRecord) async {
+    @discardableResult
+    func openCodexSubagent(threadID: String, from sourceSession: SessionRecord, selects: Bool = true) async -> UUID? {
         guard sourceSession.harness == .codex,
               !threadID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              let sourceSession = matchingSession(sourceSession) else { return }
+              let sourceSession = matchingSession(sourceSession) else { return nil }
         if let existingID = TaskLineage.task(continuing: threadID, harness: .codex, among: store.sessions,
                                              environmentScope: sourceSession.environmentScope,
                                              connection: sourceSession.connection),
            let existing = store.sessions.first(where: { $0.id == existingID }) {
-            store.selectedSessionID = existing.id
+            if selects { store.selectedSessionID = existing.id }
             if existing.parentTaskID == nil, existing.id != sourceSession.id {
                 _ = try? await store.linkParents([existing.id: sourceSession.id])
             }
-            return
+            return existing.id
         }
 
         if isVisualFixture {
@@ -4832,7 +5526,7 @@ final class AppModel {
                 )
                 guard matchingSession(sourceSession) != nil else {
                     try? await discardSession(id: child.id)
-                    return
+                    return nil
                 }
                 let parentThreadID = codexPresentationBySessionID[sourceSession.id]?.thread?.id
                     ?? sourceSession.providerSessionID
@@ -4866,11 +5560,12 @@ final class AppModel {
                     serverRequestsByID: [:],
                     lastAppliedSequence: nil
                 )
-                store.selectedSessionID = child.id
+                if selects { store.selectedSessionID = child.id }
+                return child.id
             } catch {
                 updateCodexActionError(error, for: sourceSession.id)
             }
-            return
+            return nil
         }
         do {
             let child = try await store.createSession(
@@ -4887,20 +5582,22 @@ final class AppModel {
             do {
                 guard matchingSession(sourceSession) != nil else {
                     try? await discardSession(id: child.id)
-                    return
+                    return nil
                 }
                 try await attach(child, resumesExistingSession: true)
                 guard matchingSession(sourceSession) != nil else {
                     await removeSessionState(for: child, removal: .discard)
-                    return
+                    return nil
                 }
-                store.selectedSessionID = child.id
+                if selects { store.selectedSessionID = child.id }
+                return child.id
             } catch {
                 try? await discardSession(id: child.id)
                 throw error
             }
         } catch {
             updateCodexActionError(error, for: sourceSession.id)
+            return nil
         }
     }
 
@@ -4957,6 +5654,7 @@ final class AppModel {
         } catch HarnessAdapterError.capabilityUnavailable {
             state = unsupportedProviderState(for: session.harness)
         } catch {
+            state = providerCapabilitiesBySessionID[session.id] ?? .empty
             state.errors = [error.localizedDescription]
         }
         guard store.sessions.contains(where: { $0.id == session.id }) else { return }
@@ -4969,23 +5667,30 @@ final class AppModel {
 
     func loadHarnessSwitches(for session: SessionRecord) async {
         guard store.sessions.contains(where: { $0.id == session.id }) else { return }
+        let adapter = await registryAdapter(for: session)
+        guard store.sessions.contains(where: { $0.id == session.id }) else { return }
         var state = harnessSwitchesBySessionID[session.id] ?? HarnessSwitchState()
         state.reach = harnessSwitchReach(for: session)
-        let adapter = await registryAdapter(for: session)
         guard let switching = adapter as? any HarnessAccountPluginSwitching, switching.switchesAccountPlugins else {
             harnessSwitchesBySessionID[session.id] = state
             return
         }
         state.isLoading = true
+        state.errors = []
         harnessSwitchesBySessionID[session.id] = state
+        let known = state.accountPlugins
+        var plugins: [HarnessAccountPlugin]?
+        var errors: [String] = []
         do {
-            state.accountPlugins = try await switching.accountPlugins()
-            state.errors = []
+            plugins = try await switching.accountPlugins()
         } catch {
-            state.errors = [L10n.format("Plugins unavailable: %@", error.localizedDescription)]
+            errors = [L10n.format("Plugins unavailable: %@", error.localizedDescription)]
         }
-        state.isLoading = false
         guard store.sessions.contains(where: { $0.id == session.id }) else { return }
+        state = harnessSwitchesBySessionID[session.id] ?? HarnessSwitchState()
+        if let plugins, state.accountPlugins == known { state.accountPlugins = plugins }
+        if !errors.isEmpty { state.errors = errors }
+        state.isLoading = false
         harnessSwitchesBySessionID[session.id] = state
     }
 
@@ -5085,17 +5790,15 @@ final class AppModel {
             let catalog = try? await provider.modelCatalog(for: handle)
             guard !Task.isCancelled, handlesBySessionID[session.id] == handle,
                   store.sessions.contains(where: { $0.id == session.id }) else { return }
+            if let catalog {
+                codexCapabilitiesBySessionID[session.id, default: .empty].modelCatalog = catalog
+                modelCatalogs.recordCodex(catalog, for: session)
+            }
             let skills = try? await provider.skills(in: session.workspaceURL)
             guard !Task.isCancelled, handlesBySessionID[session.id] == handle,
                   store.sessions.contains(where: { $0.id == session.id }),
                   catalog != nil || skills != nil else { return }
-            var state = codexCapabilitiesBySessionID[session.id] ?? .empty
-            if let catalog {
-                state.modelCatalog = catalog
-                modelCatalogs.recordCodex(catalog, for: session)
-            }
-            if let skills { state.skills = skills }
-            codexCapabilitiesBySessionID[session.id] = state
+            if let skills { codexCapabilitiesBySessionID[session.id, default: .empty].skills = skills }
             await refreshMCPServers(for: session)
             return
         }
@@ -5321,7 +6024,9 @@ final class AppModel {
         guard !isVisualFixture else { return }
         if let connection {
             await connections.inspectRegistrations(for: harness, runtimeSelections: runtimeSelections, useRecent: true)
-            guard connections.duplicateOwners[connection.id] == nil, !connections.heldAccountReads.contains(connection.id) else { return }
+            guard connections.duplicateOwners[connection.id] == nil, !connections.heldAccountReads.contains(connection.id) else {
+                return modelCatalogs.noteNotAsked(for: harness, connection: connection)
+            }
         }
         do { try connection?.validate(for: harness) } catch { return }
         switch harness {
@@ -5399,26 +6104,31 @@ final class AppModel {
 
     func shutdown() async {
         memorySaverState.runtimesOfReplacedCLIs.removeAll()
+        followUps.stopForQuit()
         continuations.shutdown()
         scheduledTasks.stop()
         stopFollowingAccountMoves()
         interruptAgentRunsForQuit()
+        for id in Array(approvalNotificationIDs.keys) { withdrawApprovalNotifications(for: id) }
+        keepStreamedAnswers()
         await sessionTools.keptRunWriter.flushed()
         await endSideChatsForQuit()
         sessionJobReads.values.forEach { $0.cancel() }
         sessionJobReads.removeAll()
         routingEvaluationLoop?.cancel()
         sessionTools.admissionLoop?.cancel()
+        sessionTools.cancelTurnEndWatchers()
+        sessionTools.activePersonTurnSessionIDs.removeAll()
         resourceMonitor.stop()
         pullRequests.stop()
         pullRequestDetails.stop()
         composerDrafts.persistNow()
         taskWorkspaces.persistNow()
-        splits.persistNow()
+        splitWindows.persistNow()
         await StateFileWriter.shared.flushed()
         await simulators.stopForQuit()
         taskWorkspaces.persistNow()
-        let attachments = handlesBySessionID.compactMap { localSessionID, handle in
+        let attachments = handlesBySessionID.dictionary.compactMap { localSessionID, handle in
             adaptersBySessionID[localSessionID].map { ($0, handle) }
         }
         let codexStates = codexPresentations.dictionary
@@ -5435,7 +6145,7 @@ final class AppModel {
         codexSnapshotCheckpointTasks.removeAll()
         modelRestoreErrors.removeAll()
         eventTasksBySessionID.values.forEach { $0.cancel() }
-        transcriptPublicationTasks.values.forEach { $0.cancel() }
+        publishWaitingTranscripts()
         codexPresentationTasks.values.forEach { $0.cancel() }
         followUpDrainTasks.values.forEach { $0.cancel() }
         for sessionID in Set(runningShellCommandBySessionID.keys).union(pendingShellDeliveries.keys) {
@@ -5444,8 +6154,6 @@ final class AppModel {
         taskShells.closeAll()
         sessionTitleResolutionTasks.values.forEach { $0.cancel() }
         eventTasksBySessionID.removeAll()
-        pendingTranscriptDeltas.removeAll()
-        transcriptPublicationTasks.removeAll()
         codexPresentationTasks.removeAll()
         followUpDrainTasks.removeAll()
         pendingStopAndSendItemBySessionID.removeAll()
@@ -5462,7 +6170,7 @@ final class AppModel {
                 .mapValues { CodexTranscriptSnapshotProjection.entries(from: $0) }
         }.value
         for (id, entries) in codexSnapshots {
-            if entries.isEmpty { transcriptSnapshots.removeSoon(for: id) } else { transcriptSnapshots.saveSoon(entries, for: id) }
+            if entries.isEmpty { transcriptSnapshots.remove(for: id) } else { transcriptSnapshots.saveSoon(entries, for: id) }
         }
         await transcriptSnapshots.flushed()
 
@@ -5470,6 +6178,7 @@ final class AppModel {
             await adapter.close(handle)
         }
         await registry.invalidateAll()
+        await conversationArchive.close(within: ConversationArchiveCoordinator.shutdownLimit)
     }
 
     func switchAccount(to connection: ProviderConnection, for session: SessionRecord) async {
@@ -5478,7 +6187,8 @@ final class AppModel {
               current.connection == session.connection, current.providerSessionID == session.providerSessionID,
               current.status != .running, current.status != .waitingForApproval,
               TaskAccountSwitch.binding(for: connection) != current.connection,
-              TaskAccountSwitch.allows(connection, for: current, defaultHome: connections.codexDefaultHome) else { return }
+              TaskAccountSwitch.allows(connection, for: current, defaultHome: connections.codexDefaultHome,
+                                       environment: connections.defaultLoginEnvironment) else { return }
         do { try await changeAccount(of: current, to: connection, .chosen) }
         catch { errorBySessionID[current.id] = error.localizedDescription }
     }
@@ -5492,8 +6202,9 @@ final class AppModel {
         }
         if task.harness == .codex {
             guard change != .automatic, !store.isTemporary(task.id), !isHeld(task, by: [.edit, .conversationChange, .runtimeStarting]),
-                  connection == TaskAccountSwitch.defaultCodex || connections.connections.contains(connection),
-                  TaskAccountSwitch.allows(connection, for: task, defaultHome: connections.codexDefaultHome)
+                  TaskAccountSwitch.isDefault(connection) || connections.connections.contains(connection),
+                  TaskAccountSwitch.allows(connection, for: task, defaultHome: connections.codexDefaultHome,
+                                           environment: connections.defaultLoginEnvironment)
             else { throw ProviderConnectionError.invalidBinding }
         }
         guard connections.duplicateOwners[connection.id] == nil else { throw ProviderConnectionError.invalidBinding }
@@ -5530,7 +6241,9 @@ final class AppModel {
     }
 
     func taskReadyToResume(_ task: SessionRecord, under connection: ProviderConnection) async throws -> SessionRecord {
-        try connection.validate(for: task.harness)
+        guard connection.harness == task.harness else { throw ProviderConnectionError.invalidBinding }
+        let binding = TaskAccountSwitch.binding(for: connection)
+        try binding?.validate(for: task.harness)
         let task = await sessionWithCurrentRuntime(task)
         let runtime = runtime(of: task)
         guard ExecutableLookup.current.isProgram(runtime) else {
@@ -5541,10 +6254,12 @@ final class AppModel {
             return task
         }
         let status = try await AccountCommandRunner.run(executableURL: runtime,
-            arguments: ["auth", "status"], environment: RuntimeProcessEnvironment.accountCommand(for: .claudeCode, connection: connection))
+            arguments: ["auth", "status"],
+            environment: RuntimeProcessEnvironment.accountCommand(for: .claudeCode, connection: binding))
         guard HarnessAccountBroker.commandAccountState(for: .claudeCode, result: status) == .signedIn
         else { throw ProviderConnectionError.signedOut }
-        guard connections.snapshots[connection.id]?.state != .paymentRequired else { throw ProviderConnectionError.paymentRequired }
+        guard connections.snapshot(for: .claudeCode, connection: binding)?.state != .paymentRequired
+        else { throw ProviderConnectionError.paymentRequired }
         return task
     }
 
@@ -5578,7 +6293,8 @@ final class AppModel {
                 && value.environmentScope == current.environmentScope && value.runtimeExecutableURL == current.runtimeExecutableURL
                 && value.workspaceURL == current.workspaceURL && value.status != .running && value.status != .waitingForApproval
         }
-        guard stillIdle(), TaskAccountSwitch.allows(connection, for: current, defaultHome: connections.codexDefaultHome) else {
+        guard stillIdle(), TaskAccountSwitch.allows(connection, for: current, defaultHome: connections.codexDefaultHome,
+                                                    environment: connections.defaultLoginEnvironment) else {
             throw ProviderConnectionError.invalidBinding
         }
         let homes = TaskAccountSwitch.homes(for: current, target: connection, defaultHome: connections.codexDefaultHome)
@@ -5609,6 +6325,7 @@ final class AppModel {
     @discardableResult
     func detachRuntime(of id: UUID, reason: RuntimeDetachReason,
                        finalCodexState: CodexTaskState? = nil) -> Task<Void, Never>? {
+        withdrawApprovalNotifications(for: id)
         let events = eventTasksBySessionID.removeValue(forKey: id)
         if reason != .streamEnded { events?.cancel() }
         codexPresentationTasks.removeValue(forKey: id)?.cancel()
@@ -5620,12 +6337,17 @@ final class AppModel {
                 mergePersistedCodexServerRequests(into: &state, for: id)
                 mergePersistedCodexTimelineItems(into: &state, for: id)
                 CodexTaskReducer().endRuntime(in: &state)
-                codexPresentations[id] = state
+                if codexPresentations.unobservedValue(for: id) != state {
+                    codexPresentations[id] = state
+                    publicationCounts.codexStates += 1
+                    if store.selectedSessionID != id { publicationCounts.backgroundCodexStates += 1 }
+                }
                 persistCodexServerRequests(state, for: id)
                 persistCodexTimelineItems(state, for: id)
-                persistCodexTranscriptSnapshot(state, for: id)
+                codexSnapshotCheckpointTasks.removeValue(forKey: id)?.cancel()
+                if !transcriptSnapshots.holdsSource(of: id) { persistCodexTranscriptSnapshot(state, for: id) }
             }
-            mutateTranscript(for: id, publishImmediately: true) { $0.endRuntime() }
+            endTranscriptRuntime(for: id)
         }
         runtimesWithoutSuggestions.remove(id)
         suggestionRestarts.remove(id)
@@ -5672,7 +6394,9 @@ final class AppModel {
             else { throw ProviderConnectionError.invalidBinding }
         }
         do {
-            try TaskAccountSwitch.binding(for: target)?.validate(for: target.harness)
+            let binding = TaskAccountSwitch.binding(for: target)
+            guard target.harness == source.harness else { throw ProviderConnectionError.invalidBinding }
+            try binding?.validate(for: target.harness)
             guard let runtime = runtimeSelections.selectedURL(for: target.harness) else {
                 throw HarnessAdapterError.capabilityUnavailable(L10n.string("Runtime unavailable"))
             }
@@ -5680,7 +6404,7 @@ final class AppModel {
                 try await confirmCodexLogin(target)
             } else {
                 let status = try await AccountCommandRunner.run(executableURL: runtime, arguments: ["auth", "status"],
-                    environment: RuntimeProcessEnvironment.accountCommand(for: target.harness, connection: target))
+                    environment: RuntimeProcessEnvironment.accountCommand(for: target.harness, connection: binding))
                 guard HarnessAccountBroker.commandAccountState(for: target.harness, result: status) == .signedIn
                 else { throw ProviderConnectionError.signedOut }
                 guard connections.isSameAccount(HarnessAccountBroker.claudeAccountIdentity(from: status.output), as: target)
@@ -5783,6 +6507,7 @@ final class AppModel {
 
     func taskMayHaveSettled(_ id: UUID, urgent: Bool = true) {
         taskWaits.wake(id, urgent: urgent)
+        scheduledTasks.taskMayBeFree(id)
     }
 
     private func watchSessionTools() {
@@ -5845,7 +6570,7 @@ final class AppModel {
         case .queuedMessages: !followUps.queue(for: id).isEmpty
         case .messageOnItsWay: followUps.queue(for: id).contains { $0.state == .sent || followUps.isClaimed($0.id) }
         case .shellOutput: pendingShellDeliveries[id]?.isEmpty == false
-        case .backgroundWork: !BackgroundTasksProjection(entries: transcriptBySessionID[id] ?? []).rows.isEmpty
+        case .backgroundWork: hasBackgroundTasks(id)
         case .sessionJobs: !sessionJobs(of: id).isEmpty
         case .processes: !resourceMonitor.servers(of: id).isEmpty || !resourceMonitor.busyCPU(of: [id]).isEmpty
         case .agents: sessionTools.runs(hostedBy: id).contains { !$0.state.isFinished }
@@ -5880,8 +6605,9 @@ final class AppModel {
     func refreshUsageLimitAccounts(for session: SessionRecord) async {
         let offered = usageLimitAccounts(for: session)
         guard !offered.isEmpty else { return }
-        await connections.check(defaultsOf: offered.contains(TaskAccountSwitch.defaultCodex) ? [session.harness] : [],
-            savedOf: [session.harness], connectionIDs: Set(offered.map(\.id)),
+        let savedIDs = Set(offered.compactMap { TaskAccountSwitch.binding(for: $0)?.id })
+        await connections.check(defaultsOf: offered.contains(where: TaskAccountSwitch.isDefault) ? [session.harness] : [],
+            savedOf: savedIDs.isEmpty ? [] : [session.harness], connectionIDs: savedIDs,
             runtimeSelections: runtimeSelections)
     }
 
@@ -6047,8 +6773,16 @@ final class AppModel {
         }
     }
 
-    private func memorySaverOnScreenIDs() -> Set<UUID> {
-        var onScreen = sessionToolOnScreenIDs().union(remoteWatchedTaskIDs)
+    private func memorySaverOnScreenIDs() -> Set<UUID> { withSideChats(sessionToolOnScreenIDs()) }
+
+    private func memorySaverSeenIDs() -> Set<UUID> {
+        var seen = Set(splitWindows.seenSessionIDs)
+        if let selected = store.selectedSessionID, splitWindows.isSeen(splitWindows.front.id) { seen.insert(selected) }
+        return withSideChats(seen)
+    }
+
+    private func withSideChats(_ shown: Set<UUID>) -> Set<UUID> {
+        var onScreen = shown.union(remoteWatchedTaskIDs)
         for id in onScreen {
             guard let workspace = taskWorkspaces.loadedState(for: id), workspace.panels.trailingSurfaceID == "sideChat",
                   let side = workspace.sideChatSessionID else { continue }
@@ -6059,7 +6793,9 @@ final class AppModel {
 
     func noteMemorySaverScreen(now: Date = Date()) {
         let onScreen = memorySaverOnScreenIDs()
-        for id in onScreen.union(memorySaverOnScreen) { lastOnScreen[id] = now }
+        let seen = memorySaverSeenIDs()
+        for id in seen.union(memorySaverState.seen) { lastOnScreen[id] = now }
+        memorySaverState.seen = seen
         let changed = onScreen.symmetricDifference(memorySaverOnScreen)
         memorySaverOnScreen = onScreen
         for id in changed {
@@ -6074,7 +6810,7 @@ final class AppModel {
     }
 
     func memorySaverKeeps(_ session: SessionRecord) -> String? {
-        memorySaverOnScreenIDs().contains(session.id) ? "on screen" : workKeepingRuntime(of: session)
+        memorySaverSeenIDs().contains(session.id) ? "on screen" : workKeepingRuntime(of: session)
     }
 
     private func workKeepingRuntime(of session: SessionRecord) -> String? {
@@ -6196,7 +6932,10 @@ final class AppModel {
             if isHeldElsewhere(session) { throw ConversationHeldElsewhere() }
         }
         if HarnessCatalog.retired.contains(session.harness) { throw UnsupportedHarnessAdapter.unavailable(session.harness) }
-        let missing = workspaceRecovery == nil ? taskFolderMissing(session) : TaskFolderMissing(workspaceURL: session.workspaceURL)
+        let folder = session.workspaceURL
+        let missing = if workspaceRecovery == nil { await lookForTaskFolder(session) } else {
+            await DiskLook.answer(at: folder) { TaskFolderMissing(workspaceURL: folder) }
+        }
         if let missing { throw missing }
         let session = workspaceRecovery == nil ? await sessionWithCurrentRuntime(session) : session
         if session.harness != .codex, await isSignedOut(session.harness, connection: session.connection) {
@@ -6246,22 +6985,42 @@ final class AppModel {
                 }
                 try await configurable.setSessionForkSource(pendingSource, for: session.id)
             }
-            if session.harness == .claudeCode, session.inheritedContext?.nativeForkSource == nil,
-               let origin = session.inheritedContext?.nativeConversationOrigin,
-               origin.connection == session.connection, origin.environmentScope == session.environmentScope,
-               origin.workspaceURL == session.workspaceURL, let plannedID = session.providerSessionID,
-               plannedID != origin.providerSessionID {
-                guard let configurable = adapter as? any HarnessNewSessionConfiguring else {
-                    throw HarnessAdapterError.capabilityUnavailable("New native session preparation is unavailable")
+            if session.harness == .claudeCode, session.inheritedContext?.nativeForkSource == nil {
+                if let origin = session.inheritedContext?.nativeConversationOrigin,
+                   origin.connection == session.connection, origin.environmentScope == session.environmentScope,
+                   origin.workspaceURL == session.workspaceURL, let plannedID = session.providerSessionID,
+                   plannedID != origin.providerSessionID {
+                    guard let configurable = adapter as? any HarnessNewSessionConfiguring else {
+                        throw HarnessAdapterError.capabilityUnavailable("New native session preparation is unavailable")
+                    }
+                    let reader = claudeSessionReader(for: session)
+                    let exists = try await Task.detached(priority: .utility) {
+                        try reader.hasSavedTranscript(sessionID: plannedID)
+                    }.value
+                    guard matchingSession(session) != nil else {
+                        throw HarnessAdapterError.invalidProviderEvent("Task changed during native session preparation")
+                    }
+                    try await configurable.setNewSessionID(exists ? nil : plannedID, for: session.id)
+                } else if resumesExistingSession, let providerSessionID = session.providerSessionID,
+                          let configurable = adapter as? any HarnessNewSessionConfiguring {
+                    let startsFresh: Bool
+                    if store.isTemporary(session.id) {
+                        startsFresh = UUID(uuidString: providerSessionID) != nil
+                    } else if UUID(uuidString: providerSessionID) != nil, !hasPriorClaudeConversation(for: session) {
+                        let reader = claudeSessionReader(for: session)
+                        let workspaceURL = session.workspaceURL
+                        let state = await Task.detached(priority: .utility) {
+                            reader.transcriptFileState(sessionID: providerSessionID, workspaceURL: workspaceURL)
+                        }.value
+                        guard matchingSession(session) != nil else {
+                            throw HarnessAdapterError.invalidProviderEvent("Task changed during native session preparation")
+                        }
+                        startsFresh = state == .absent
+                    } else {
+                        startsFresh = false
+                    }
+                    try await configurable.setNewSessionID(startsFresh ? providerSessionID : nil, for: session.id)
                 }
-                let reader = claudeSessionReader(for: session)
-                let exists = try await Task.detached(priority: .utility) {
-                    try reader.readSession(sessionID: plannedID) != nil
-                }.value
-                guard matchingSession(session) != nil else {
-                    throw HarnessAdapterError.invalidProviderEvent("Task changed during native session preparation")
-                }
-                try await configurable.setNewSessionID(exists ? nil : plannedID, for: session.id)
             }
             let withoutSuggestions = session.harness == .claudeCode && !asksForSuggestionsAtLaunch(session.id)
             if let launchConfigurable = adapter as? any HarnessLaunchOptionConfiguring {
@@ -6287,12 +7046,37 @@ final class AppModel {
                     let codex = adapter as? CodexAdapter ?? (adapter as? YHPCodexCompatibilityAdapter)?.codexAdapter
                     await codex?.resumeTransferredThread(for: session.id)
                 }
-                handle = try await adapter.resumeSession(
-                    providerSessionID: providerSessionID,
-                    localSessionID: session.id,
-                    workspaceURL: session.workspaceURL
-                )
+                do {
+                    handle = try await adapter.resumeSession(
+                        providerSessionID: providerSessionID,
+                        localSessionID: session.id,
+                        workspaceURL: session.workspaceURL
+                    )
+                } catch where session.harness == .claudeCode
+                    && session.inheritedContext?.nativeForkSource == nil
+                    && session.inheritedContext?.nativeConversationOrigin == nil
+                    && ClaudeSessionNotFound.explains(error)
+                    && (store.isTemporary(session.id) || !hasPriorClaudeConversation(for: session)) {
+                    guard matchingSession(session) != nil else {
+                        throw HarnessAdapterError.invalidProviderEvent(
+                            L10n.string("Task was deleted during harness attach")
+                        )
+                    }
+                    if let configurable = adapter as? any HarnessNewSessionConfiguring {
+                        try await configurable.setNewSessionID(nil, for: session.id)
+                    }
+                    handle = try await adapter.createSession(
+                        CreateHarnessSessionRequest(
+                            localSessionID: session.id,
+                            workspaceURL: session.workspaceURL,
+                            initialPrompt: nil
+                        )
+                    )
+                }
             } else {
+                if session.harness == .claudeCode, let configurable = adapter as? any HarnessNewSessionConfiguring {
+                    try await configurable.setNewSessionID(nil, for: session.id)
+                }
                 handle = try await adapter.createSession(
                     CreateHarnessSessionRequest(
                         localSessionID: session.id,
@@ -6438,6 +7222,25 @@ final class AppModel {
         }
     }
 
+    private func hasPriorClaudeConversation(for session: SessionRecord) -> Bool {
+        if session.inheritedContext?.isDelivered == false,
+           session.inheritedContext?.nativeForkSource == nil,
+           session.inheritedContext?.nativeConversationOrigin == nil {
+            return false
+        }
+        if session.titleOrigin == .provider || session.completionState == .completed
+            || !session.idleCompactions.isEmpty {
+            return true
+        }
+        let entries = transcriptBuilders[session.id]?.entries ?? transcriptBySessionID[session.id] ?? []
+        return entries.contains { entry in
+            switch entry.content {
+            case .user, .error, .usageLimit: false
+            case .assistant, .reasoning, .activity, .permission, .plan, .compaction: true
+            }
+        }
+    }
+
     private func reconcileCodexRequestsAfterAttach(
         _ requests: [CodexPendingServerRequest],
         answerableRequestIDs: Set<String>,
@@ -6503,7 +7306,7 @@ final class AppModel {
             finalState = nil
         }
         await registry.invalidate(adapter)
-        guard !Task.isCancelled, handlesBySessionID[id] == handle,
+        guard !Task.isCancelled, !followUps.isStopping, handlesBySessionID[id] == handle,
               store.sessions.contains(where: { $0.id == id }) else { return }
         let interrupted = session.status == .running || session.status == .waitingForApproval
         let closing = detachRuntime(of: id, reason: .streamEnded, finalCodexState: finalState)
@@ -6574,7 +7377,7 @@ final class AppModel {
     func accept(_ event: HarnessEventEnvelope) async {
         guard store.sessions.contains(where: { $0.id == event.localSessionID }) else { return }
         publicationCounts.events += 1
-        eventsBySessionID[event.localSessionID, default: []].appendKeepingLast(event, limit: 1_000)
+        eventsBySessionID[event.localSessionID, default: []].appendKeepingLast(event, limit: 100)
         if Self.changesTranscript(event.payload) { noteProviderActivity(event.localSessionID, at: event.timestamp) }
         switch event.payload {
         case let .assistantDelta(delta):
@@ -6636,7 +7439,13 @@ final class AppModel {
             }
             idleCompactionTurnStarted(event.localSessionID)
             endBrowserHandoffsAfterTurn(in: event.localSessionID)
-            if !isRunning(event.localSessionID) { continuations.stoppedByPerson.remove(event.localSessionID) }
+            if !isRunning(event.localSessionID) {
+                liftStop(of: event.localSessionID)
+                continuations.stoppedTurns.remove(event.localSessionID)
+                if status == .running, !sessionTools.activePersonTurnSessionIDs.contains(event.localSessionID) {
+                    sessionTools.noteNewTurnStarted(in: event.localSessionID)
+                }
+            }
             composerDrafts.tasks.existingDraft(for: event.localSessionID)?.nextMessageSuggestion = nil
             continuations.stopAskingRestartQuestion(event.localSessionID)
             if continuations.connectionResumes[event.localSessionID]?.isWaiting == true {
@@ -6653,6 +7462,7 @@ final class AppModel {
                 hasUnreadUpdate: shouldMarkUnread ? true : nil,
                 completionState: status == .running ? SessionCompletionState.none : nil
             )
+            if shouldMarkUnread { splitWindows.onUnseenUpdate(event.localSessionID) }
             if status == .waitingForApproval {
                 announceApproval(in: event.localSessionID)
             } else {
@@ -6677,7 +7487,12 @@ final class AppModel {
             continuations.acceptTurnCut(cut, for: event.localSessionID, at: event.timestamp)
         case let .nextMessageSuggestion(text):
             acceptNextMessageSuggestion(text, for: event.localSessionID)
+        case .turnStopped:
+            continuations.stoppedTurns.insert(event.localSessionID)
+            sessionTools.noteStop(of: event.localSessionID)
         case .turnCompleted:
+            let wasStopped = continuations.stoppedTurns.contains(event.localSessionID)
+                || continuations.stoppedByPerson.contains(event.localSessionID)
             continuations.usageLimitAutoContinueHandedOver.removeValue(forKey: event.localSessionID)
             guard idleCompactionRuns[event.localSessionID] == nil else {
                 await reloadAttachedProviderCapabilities(for: event.localSessionID)
@@ -6685,20 +7500,22 @@ final class AppModel {
             }
             let task = store.sessions.first(where: { $0.id == event.localSessionID })
             let failed = task?.status == .failed
+            let stopped = !failed && wasStopped
             if !failed, let task, task.harness == .claudeCode,
                connections.snapshot(for: .claudeCode, connection: task.connection)?.state == .paymentRequired,
-               !continuations.stoppedByPerson.contains(task.id),
+               !stopped,
                event.rawProviderEvent.map({ (try? JSONDecoder().decode(JSONValue.self, from: $0))?["is_error"]?.boolValue == false }) ?? true {
                 connections.recordSubscriptionPayment(required: false, for: task.connection)
             }
-            let shouldMarkUnread = !isSessionVisible(event.localSessionID)
+            let shouldMarkUnread = !stopped && !isSessionVisible(event.localSessionID)
             try? await store.updateSession(
                 id: event.localSessionID,
                 hasUnreadUpdate: shouldMarkUnread ? true : nil,
                 readByParent: shouldMarkUnread && !failed && turnEndReachedParent(event.localSessionID),
-                completionState: failed ? nil : .completed
+                completionState: failed ? nil : stopped ? SessionCompletionState.none : .completed
             )
-            if !failed {
+            if shouldMarkUnread { splitWindows.onUnseenUpdate(event.localSessionID) }
+            if !failed, !stopped {
                 await postBackgroundNotification(
                     for: event.localSessionID,
                     status: .completed
@@ -6743,7 +7560,7 @@ final class AppModel {
     }
 
     func turnEnded(_ id: UUID, as status: SessionStatus, cause: TurnEndCause, at timestamp: Date = Date(),
-                   notificationDetail: String? = nil) async {
+                   notificationDetail: String? = nil, isMessageUnsent: Bool = false) async {
         let follows = cause.followUps
         let isIdleCompaction = idleCompactionRuns[id] != nil
         if isIdleCompaction, status != .running, status != .waitingForApproval { idleCompactionRuns[id]?.ended = true }
@@ -6767,17 +7584,24 @@ final class AppModel {
             readByParent: marksUnread && status == .completed && turnEndReachedParent(id),
             updatesRecency: !isIdleCompaction && (cause != .providerStatus || status != .ready || endsTurn)
         )
+        if marksUnread { splitWindows.onUnseenUpdate(id) }
+        if endsTurn, status == .ready { markStoppedTurn(of: id, at: timestamp) }
+        if !isRunning(id) { conversationArchive.turnEnded(id) }
         sessionTools.reportedToParent.remove(id)
+        sessionTools.activePersonTurnSessionIDs.remove(id)
         sessionTools.refuseApprovals(of: id)
         if follows.contains(.toolChanges), !isInTurn(id) {
             let keepsHandoffs = status == .ready && !continuations.stoppedByPerson.contains(id)
             agentTools?.taskTurnEnded(id, keepsBrowserHandoffs: keepsHandoffs)
         }
+        let wasStopped = continuations.stoppedTurns.remove(id) != nil || continuations.stoppedByPerson.contains(id)
         if endsTurn {
             coordinationLog.record(.init(event: "turn-ended", task: id.uuidString,
                                          harness: store.sessions.first { $0.id == id }?.harness.rawValue,
                                          reason: cause.rawValue, status: status.rawValue))
-            if scheduledTasks.turnEnded(in: id, at: timestamp) {
+            let ending: ScheduledTaskRun.Ending = status == .failed ? .failed
+                : wasStopped ? .stopped : .completed
+            if scheduledTasks.turnEnded(in: id, at: timestamp, as: ending) {
                 taskWorkspaces.browserClient()?.scheduledRunEnded(forSession: id)
             }
         }
@@ -6787,13 +7611,22 @@ final class AppModel {
         }
         if follows.contains(.approvalNotifications) { withdrawAnsweredApprovalNotifications(for: id) }
         if follows.contains(.notification), follows.contains(.unreadMark), !isIdleCompaction {
-            await postBackgroundNotification(for: id, status: status, detail: notificationDetail)
+            await postBackgroundNotification(for: id, status: status, detail: notificationDetail, isMessageUnsent: isMessageUnsent)
         }
-        if follows.contains(.queue), status == .ready { scheduleFollowUpDrain(for: id) }
+        if (follows.contains(.queue) && status == .ready) || (cause == .notStarted && followUps.takeHeldByStart(id)) {
+            scheduleFollowUpDrain(for: id)
+        }
         if follows.contains(.autoFix) { pullRequestDetails.taskBecameIdle(id) }
         if follows.contains(.toolChanges) { simulatorTools.taskTurnEnded(id) }
+        taskMayHaveSettled(id)
+        if cause != .notStarted { retryUndeliveredReplies(to: id) }
+        if let parentID = store.sessions.first(where: { $0.id == id })?.parentTaskID {
+            taskMayHaveSettled(parentID)
+        }
+        if sessionTools.pendingTurnReport(for: id) != nil, !sessionTools.hasTurnEndWatcher(for: id) {
+            watchForTurnEndReport(of: id)
+        }
         if follows.contains(.accountMove) {
-            taskMayHaveSettled(id)
             continuations.switchAccountAfterTurn(id)
             considerAccountMoveAfterTurn(id)
         }
@@ -6810,6 +7643,13 @@ final class AppModel {
         if follows.contains(.idleCompaction), !isIdleCompaction, status == .ready || status == .failed {
             armIdleCompaction(for: id)
         }
+    }
+
+    private func markStoppedTurn(of id: UUID, at date: Date) {
+        guard continuations.stoppedByPerson.contains(id),
+              store.sessions.first(where: { $0.id == id })?.harness != .codex,
+              let last = transcriptBuilders[id]?.entries.last, last.turnStoppedAt == nil else { return }
+        mutateTranscript(for: id, publishImmediately: true) { $0.markTurnStopped(at: date) }
     }
 
     private static func endsProviderRetry(_ payload: HarnessEventPayload) -> Bool {
@@ -6855,17 +7695,28 @@ final class AppModel {
 
     private func clearBackgroundNotificationDeduplication(for sessionID: UUID) {
         let prefix = "\(sessionID.uuidString):"
-        notifiedBackgroundStates = notifiedBackgroundStates.filter { !$0.hasPrefix(prefix) }
-        dockAttention?.forgetApprovals(in: sessionID)
+        let open = Set(sessionToolRequests(in: sessionID).map(\.id))
+        let told = Set(open.map { "\(prefix)\(SessionStatus.waitingForApproval.rawValue):\($0)" })
+        notifiedBackgroundStates = notifiedBackgroundStates.filter { !$0.hasPrefix(prefix) || told.contains($0) }
+        dockAttention?.forgetApprovals(in: sessionID, except: open)
+    }
+
+    func notifyOfHeldRequest(_ requestID: String, in sessionID: UUID) async {
+        guard let session = store.sessions.first(where: { $0.id == sessionID }),
+              pendingApproval(requestID, in: session) != nil else { return }
+        await postBackgroundNotification(for: sessionID, status: .waitingForApproval, asking: requestID)
     }
 
     private func postBackgroundNotification(
         for sessionID: UUID,
         status: SessionStatus,
-        detail: String? = nil
+        detail: String? = nil,
+        isMessageUnsent: Bool = false,
+        asking askedID: String? = nil
     ) async {
         guard let session = store.sessions.first(where: { $0.id == sessionID }) else { return }
-        let request = status == .waitingForApproval ? newestPendingApproval(in: session) : nil
+        let request = status == .waitingForApproval
+            ? askedID.flatMap { pendingApproval($0, in: session) } ?? newestPendingApproval(in: session) : nil
         guard let kind = TaskNotificationKind(status, asksQuestion: request?.asksQuestion == true),
               kind.notifies(whileShown: isSessionVisible(sessionID), in: preferences),
               status != .completed || announcesCompletion(of: session) else { return }
@@ -6873,7 +7724,7 @@ final class AppModel {
         let key = "\(sessionID.uuidString):\(status.rawValue)" + (requestID.map { ":\($0)" } ?? "")
         guard notifiedBackgroundStates.insert(key).inserted else { return }
 
-        let asking = request == nil ? nil : AppModelRemoteBridge.requestSummary(of: session, in: self)
+        let asking = request == nil ? nil : AppModelRemoteBridge.requestSummary(of: session, in: self, requestID: requestID)
             .flatMap(\.summary).map { "\(session.title): \($0)" }
         let title: String
         let body: String
@@ -6887,9 +7738,12 @@ final class AppModel {
         case .completed:
             title = L10n.string("Task completed")
             body = L10n.format("%@ finished.", session.title)
+        case .failed where isMessageUnsent:
+            title = L10n.string("Message not sent")
+            body = detail.map { "\(session.title): \(Self.shownFailure($0))" } ?? session.title
         case .failed:
             title = L10n.string("Task failed")
-            body = detail.map { L10n.format("%@ failed: %@", session.title, $0) }
+            body = detail.map { L10n.format("%@ failed: %@", session.title, Self.shownFailure($0)) }
                 ?? L10n.format("%@ failed.", session.title)
         case .ready, .running:
             return
@@ -6901,7 +7755,7 @@ final class AppModel {
             + (requestID.map { "-\($0)" } ?? "")
         var offersAllowOnce = false
         if status == .waitingForApproval {
-            guard current.status == .waitingForApproval else { return }
+            guard current.status == .waitingForApproval || sessionToolWaitsForPerson(in: sessionID) else { return }
             offersAllowOnce = requestID.flatMap { pendingApproval($0, in: current)?.allowOnce } != nil
             approvalNotificationIDs[sessionID, default: [:]][requestID ?? ""] = identifier
         }
@@ -6929,6 +7783,23 @@ final class AppModel {
         } else {
             scheduleTranscriptPublication(for: sessionID)
         }
+    }
+
+    private func endTranscriptRuntime(for sessionID: UUID) {
+        flushTranscriptDeltas(for: sessionID)
+        transcriptPublicationTasks.removeValue(forKey: sessionID)?.cancel()
+        transcriptBuilders[sessionID]?.endRuntime()
+        guard transcriptBuilders[sessionID]?.hasUnpublishedChange == true else { return }
+        publishTranscript(for: sessionID)
+    }
+
+    func hasBackgroundTasks(_ sessionID: UUID) -> Bool {
+        !backgroundTasks(of: sessionID).isEmpty
+    }
+
+    func backgroundTasks(of sessionID: UUID) -> [BackgroundTasksProjection.Row] {
+        guard let entries = transcripts[sessionID] else { return [] }
+        return BackgroundTasksProjection(entries: transcriptTurns.runningActivities(in: entries, of: sessionID)).rows
     }
 
     private enum PendingTranscriptDelta {
@@ -6994,6 +7865,24 @@ final class AppModel {
         transcriptBuilders[sessionID] = builder
     }
 
+    private func publishWaitingTranscripts() {
+        for id in Set(pendingTranscriptDeltas.keys).union(transcriptPublicationTasks.keys) { publishTranscript(for: id) }
+    }
+
+    func keepStreamedAnswers() {
+        publishWaitingTranscripts()
+        for (id, state) in codexPresentations.dictionary {
+            if codexItemSaveTasks[id] != nil { persistCodexTimelineItems(state, for: id) }
+            if codexSnapshotCheckpointTasks[id] != nil { checkpointCodexTranscript(state, for: id, immediately: true) }
+        }
+    }
+
+    func finishStreamedAnswers() {
+        keepStreamedAnswers()
+        codexTimelineItemRepository.flush()
+        transcriptSnapshots.flush()
+    }
+
     static let transcriptPublicationInterval: Duration = .milliseconds(100)
 
     private func scheduleTranscriptPublication(for sessionID: UUID) {
@@ -7005,7 +7894,7 @@ final class AppModel {
         }
     }
 
-    private func publishTranscript(for sessionID: UUID) {
+    private func publishTranscript(for sessionID: UUID, archivesChange: Bool = true) {
 #if DEBUG
         let eventStart = EventCostLog.start()
         defer { EventCostLog.record(.transcriptPublication, since: eventStart) }
@@ -7014,9 +7903,12 @@ final class AppModel {
         flushTranscriptDeltas(for: sessionID)
         let entries = transcriptBuilders[sessionID]?.entries ?? []
         let hasLiveCodex = codexPresentationBySessionID[sessionID]?.activeTurnID != nil
+        var takenChange: TranscriptChange?
         if !hasLiveCodex {
+            let running = transcriptBuilders[sessionID]?.runningActivityEntries
             if let change = transcriptBuilders[sessionID]?.takeChange() {
-                transcriptTurns.willPublish(change, for: sessionID)
+                takenChange = change
+                transcriptTurns.willPublish(change, runningActivities: running, for: sessionID)
             }
             transcripts[sessionID] = entries
             publicationCounts.transcripts += 1
@@ -7029,6 +7921,9 @@ final class AppModel {
         }
         guard !store.isTemporary(sessionID) else { return }
         transcriptSnapshots.scheduleSave(entries, for: sessionID)
+        if archivesChange {
+            syncTranscriptToArchive(entries, change: takenChange, for: sessionID)
+        }
     }
 
     func conversationSearch() -> ConversationSearchMemo {
@@ -7042,18 +7937,50 @@ final class AppModel {
     }
 
     func transcript(for id: UUID) -> TranscriptTurns {
-        guard let entries = transcripts[id], !entries.isEmpty else { return .empty }
+        guard let entries = transcriptBySessionID[id], !entries.isEmpty else { return .empty }
         return transcriptTurns.turns(entries, of: id)
     }
 
-    private func loadPersistedTranscripts() async {
+    func railEntries(for id: UUID) -> [TranscriptEntry] {
+        transcripts.willRead?(id)
+        _ = transcriptTurns.railChanges[id]
+        guard let entries = transcripts.unobservedValue(for: id), !entries.isEmpty else { return [] }
+        return transcriptTurns.turns(entries, of: id).railEntries
+    }
+
+    private static let transcriptsReadAtOnce = 24
+
+    private func loadPersistedTranscripts(_ ids: [UUID]) async {
+        var next = ids.startIndex
+        while next < ids.endIndex {
+            let end = min(next + Self.transcriptsReadAtOnce, ids.endIndex)
+            let unread = ids[next..<end].filter(transcriptBuilders.isUnread)
+            next = end
+            guard !unread.isEmpty else { continue }
+            let restored = await transcriptSnapshots.restore(unread, transcriptRestoring(unread))
+            for id in unread where transcriptBuilders.isUnread(id) { showPersistedTranscript(restored[id], for: id) }
+        }
+    }
+
+    private func showPersistedTranscript(_ builder: TranscriptBuilder?, for id: UUID) {
+        guard var builder, store.sessions.contains(where: { $0.id == id }) else {
+            transcriptBuilders.fill(id, with: nil)
+            return
+        }
+        _ = builder.takeChange()
+        transcriptBuilders.fill(id, with: builder)
+        transcripts[id] = builder.entries
+    }
+
+    private func transcriptRestoring(_ ids: [UUID]) -> TranscriptSnapshotWriter.Restore<TranscriptBuilder> {
+        let ids = Set(ids)
         var grokSessions: [UUID: (providerSessionID: String, root: URL)] = [:]
-        for session in store.sessions where session.harness == .grokBuild {
+        for session in store.sessions where session.harness == .grokBuild && ids.contains(session.id) {
             guard let providerSessionID = session.providerSessionID else { continue }
             grokSessions[session.id] = (providerSessionID,
                                         ProviderSessionTitlePaths.live().forAccount(session.connection).grokSessionsRoot)
         }
-        let restored = await transcriptSnapshots.restore(store.sessions.map(\.id)) { [grokSessions] id, saved in
+        return { [grokSessions] id, saved in
             var repaired: [TranscriptEntry]?
             if let grok = grokSessions[id] {
                 repaired = GrokTranscriptSnapshotProjection.repairedEntries(
@@ -7062,11 +7989,6 @@ final class AppModel {
             }
             let entries = repaired ?? saved
             return (entries.isEmpty ? nil : TranscriptBuilder(entries: entries), repaired)
-        }
-        for session in store.sessions where transcriptBuilders[session.id] == nil {
-            guard let builder = restored[session.id] else { continue }
-            transcriptBuilders[session.id] = builder
-            transcripts[session.id] = builder.entries
         }
     }
 
@@ -7350,34 +8272,26 @@ final class AppModel {
     private func checkpointCodexTranscript(_ state: CodexTaskState, for id: UUID, immediately: Bool) {
         if immediately || state.activeTurnID == nil {
             codexSnapshotCheckpointTasks.removeValue(forKey: id)?.cancel()
-            persistCodexTranscriptSnapshot(state, for: id, inBackground: true)
+            persistCodexTranscriptSnapshot(state, for: id)
         } else if codexSnapshotCheckpointTasks[id] == nil {
             codexSnapshotCheckpointTasks[id] = Task { [weak self] in
                 try? await Task.sleep(for: Self.codexTranscriptCheckpointInterval)
                 guard !Task.isCancelled, let self else { return }
                 self.codexSnapshotCheckpointTasks.removeValue(forKey: id)
                 if let latest = self.codexPresentationBySessionID[id] {
-                    self.persistCodexTranscriptSnapshot(latest, for: id, inBackground: true)
+                    self.persistCodexTranscriptSnapshot(latest, for: id)
                 }
             }
         }
     }
 
-    private func persistCodexTranscriptSnapshot(_ state: CodexTaskState, for sessionID: UUID, inBackground: Bool = false) {
+    private func persistCodexTranscriptSnapshot(_ state: CodexTaskState, for sessionID: UUID) {
         guard state.thread != nil, !store.isTemporary(sessionID) else { return }
-        if inBackground {
-            transcriptSnapshots.saveSoon(for: sessionID) { CodexTranscriptSnapshotProjection.entries(from: state) }
-            return
-        }
-        let entries = CodexTranscriptSnapshotProjection.entries(from: state)
-        if entries.isEmpty {
-            transcriptSnapshots.remove(for: sessionID)
-        } else {
-            transcriptSnapshots.saveNow(entries, for: sessionID)
-        }
+        transcriptSnapshots.saveSoon(for: sessionID) { CodexTranscriptSnapshotProjection.entries(from: state) }
+        syncCodexStateToArchive(state, for: sessionID)
     }
 
-    private func loadPersistedFollowUps() {
+    func loadPersistedFollowUps() {
         followUps.load(for: store.sessions.filter { FollowUpPolicy(harness: $0.harness) != nil }.map(\.id))
         pendingShellDeliveries = Dictionary(uniqueKeysWithValues: store.sessions.compactMap { session in
             guard session.harness == .claudeCode else { return nil }
@@ -7674,30 +8588,40 @@ extension AppModel {
         scheduleShellDelivery(for: session.id)
     }
 
-    private func submitConversationEdit(_ input: CodexComposerDraft, to source: SessionRecord,
+    private func submitConversationEdit(_ submitted: CodexComposerDraft, to source: SessionRecord,
                                         allowing approval: PlanLimit? = nil) async {
+        var input = submitted
         let draft = composerDrafts.tasks.draft(for: source.id)
         draft.blockedAction = nil
         if let limit = planLimit(for: source), limit != approval {
             draft.notice = limit.message
             return
         }
+        guard !input.isEmpty, let initialEdit = draft.editState, let initialSession = matchingSession(source),
+              initialEdit.matches(initialSession),
+              !isHeld(initialSession, by: TaskBlocker.holdingOffRuntimeUse),
+              initialSession.status != .running, initialSession.status != .waitingForApproval else { return }
+        await settlePendingTurnReportBeforePersonTurn(for: initialSession.id)
         guard !input.isEmpty, var edit = draft.editState, var session = matchingSession(source), edit.matches(session),
               !isHeld(session, by: TaskBlocker.holdingOffRuntimeUse), session.status != .running, session.status != .waitingForApproval,
               beginConversationChange(of: session.id) else { return }
-        defer { endConversationChange(of: session.id) }
+        sessionTools.activePersonTurnSessionIDs.insert(session.id)
+        defer {
+            if !isRunning(session.id) { sessionTools.activePersonTurnSessionIDs.remove(session.id) }
+            endConversationChange(of: session.id)
+        }
         do {
-            guard followUps.queue(for: session.id).isEmpty else {
+            guard followUps.queue(for: session.id).allSatisfy(\.canWaitForEdit) else {
                 throw HarnessAdapterError.capabilityUnavailable("Remove queued messages before editing")
             }
             composerDrafts.persistNow()
             guard composerDrafts.storageFailure == nil else { throw HarnessAdapterError.capabilityUnavailable("The edit draft could not be saved") }
             if session.harness == .claudeCode {
-                guard case let .send(outgoing) = HarnessComposerInputPolicy(harness: .claudeCode).submission(for: input) else {
+                guard case .send = HarnessComposerInputPolicy(harness: .claudeCode).submission(for: input) else {
                     throw HarnessAdapterError.capabilityUnavailable(L10n.string("This edited attachment cannot be sent."))
                 }
-                _ = try outgoing.encodedImages()
             }
+            input = try await withReadyFiles(input, for: session.harness)
             session = await sessionWithCurrentRuntime(session)
             if edit.preparedProviderSessionID == nil, let planned = edit.plannedProviderSessionID,
                session.providerSessionID == planned {
@@ -7757,7 +8681,7 @@ extension AppModel {
                         setProviderSessionID: true, inheritedContext: context, setInheritedContext: true)
                     await detachRuntime(of: session.id, reason: .conversationEdit)?.value
                     transcriptBuilders[session.id] = TranscriptBuilder(entries: point.precedingEntries)
-                    publishTranscript(for: session.id)
+                    publishTranscript(for: session.id, archivesChange: false)
                     edit.preparedProviderSessionID = newID
                     guard let fresh = store.sessions.first(where: { $0.id == session.id }) else { return }
                     session = fresh
@@ -7777,6 +8701,15 @@ extension AppModel {
             let retained = edit.originalEntries
             let boundary = retained.lastIndex { if case .user = $0.content { true } else { false } }
             let preceding = boundary.map { Array(retained[..<$0]) } ?? []
+            let droppedCount = max(0, retained.count - preceding.count)
+            recordConversationArchiveRevision(
+                for: session.id,
+                kind: .edit,
+                affectedItemKey: boundary.map { retained[$0].id.uuidString } ?? edit.targetID,
+                droppedCount: droppedCount > 0 ? droppedCount : nil,
+                detail: "Edited message",
+                rewoundToKey: preceding.last?.id.uuidString ?? ""
+            )
             transcriptBuilders[session.id] = TranscriptBuilder(entries: preceding)
             let projected = HarnessUserInput.projecting(input).input
             let isClaude = session.harness == .claudeCode
@@ -7799,7 +8732,7 @@ extension AppModel {
                 try await adapter.send(outgoing, to: handle)
             }
             guard store.sessions.contains(where: { $0.id == session.id }), draft.editState?.id == edit.id else { return }
-            if draft.submission == input { draft.clear() }
+            if draft.submission == submitted { draft.clear() }
             else { draft.editState = nil }
             composerDrafts.persistNow()
             errorBySessionID.removeValue(forKey: session.id)
@@ -7834,13 +8767,21 @@ extension AppModel {
         session = await sessionWithCurrentRuntime(session)
         if handlesBySessionID[session.id] == nil { try await attach(session, resumesExistingSession: true) }
         guard let adapter = adaptersBySessionID[session.id] as? any HarnessFileRewinding,
-              let handle = handlesBySessionID[session.id] else { throw HarnessAdapterError.capabilityUnavailable("File restore is unavailable") }
+              let handle = handlesBySessionID[session.id] else {
+            throw HarnessAdapterError.capabilityUnavailable(L10n.string("File restore is unavailable."))
+        }
         let result = try await adapter.previewFileRewind(userMessageID: point.id, in: handle)
         guard matchingSession(session) != nil else { throw HarnessAdapterError.invalidProviderEvent("Task changed during file preview") }
-        let hashes = try ClaudeSubagentTranscriptReader.fileFingerprints(result.canRewind ? result.filesChanged ?? [] : [], in: session)
+        let hashes = try await Self.fileFingerprints(result.canRewind ? result.filesChanged ?? [] : [], in: session)
         let preview = FileRewindPreview(id: UUID(), session: session, point: point, result: result, fileFingerprints: hashes)
         reviewedFileRewinds[preview.id] = preview
         return preview
+    }
+
+    private static func fileFingerprints(_ paths: [String], in session: SessionRecord) async throws -> [String: String] {
+        try await Task.detached(priority: .userInitiated) {
+            try ClaudeSubagentTranscriptReader.fileFingerprints(paths, in: session)
+        }.value
     }
 
     func restoreClaudeFiles(_ preview: FileRewindPreview, authorizing: HarnessFileRestoreAuthorization? = nil) async throws -> HarnessFileRewindResult {
@@ -7851,7 +8792,7 @@ extension AppModel {
             throw HarnessAdapterError.capabilityUnavailable(L10n.string("Review the file changes before restoring them."))
         }
         defer { endConversationChange(of: session.id); reviewedFileRewinds.removeValue(forKey: preview.id) }
-        guard try ClaudeSubagentTranscriptReader.fileFingerprints(files, in: session) == preview.fileFingerprints else {
+        guard try await Self.fileFingerprints(files, in: session) == preview.fileFingerprints else {
             throw HarnessAdapterError.capabilityUnavailable(L10n.string("The file changes have changed. Review them again."))
         }
         let points = try await loadClaudeFilePoints(in: session)

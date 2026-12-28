@@ -8,77 +8,69 @@ enum WindowsLinkProtocol {
     private static let commandKey = classKey + "\\shell\\open\\command"
 
     static func link(in arguments: [String]) -> URL? {
-        arguments.dropFirst().lazy.compactMap { URL(string: $0) }
+        guard !WindowsOutsideLink.isStart(arguments) else { return WindowsOutsideLink.link(in: arguments) }
+        return arguments.dropFirst().lazy.compactMap { URL(string: $0) }
             .first { $0.scheme?.lowercased() == scheme }
     }
 
     static func register(executable: URL?, replacing: Bool) -> String {
         guard let executable else { return "links: no executable" }
         let command = "\"\(executable.nativePath)\" \"%1\""
-        let current = read(commandKey)
+        let current = WindowsRegistry.text(commandKey)
         if current == command { return "links: registered" }
         if current != nil, !replacing { return "links: kept another registration" }
-        guard write(classKey, name: nil, value: "URL:\(YardletProduct.name)"),
-              write(classKey, name: "URL Protocol", value: ""),
-              write(commandKey, name: nil, value: command) else { return "links: not registered" }
+        guard WindowsRegistry.set("URL:\(YardletProduct.name)", of: classKey),
+              WindowsRegistry.set("", of: classKey, name: "URL Protocol"),
+              WindowsRegistry.set(command, of: commandKey) else { return "links: not registered" }
         return "links: registered now"
     }
 
     static func remove(executableFolder: URL?) -> String {
-        guard let current = read(commandKey) else { return "links: none" }
-        guard let path = executableFolder?.nativePath, !path.isEmpty else { return "links: left, no folder" }
-        let folder = path.hasSuffix("\\") ? path : path + "\\"
-        guard current.lowercased().hasPrefix(("\"" + folder).lowercased()) else {
-            return "links: left another registration"
-        }
-        let removed = classKey.withCString(encodedAs: UTF16.self) { RegDeleteTreeW(HKEY_CURRENT_USER, $0) }
+        guard let current = WindowsRegistry.text(commandKey) else { return "links: none" }
+        guard WindowsRegistry.runs(current, from: executableFolder) else { return "links: left another registration" }
+        let removed = WindowsRegistry.remove(classKey)
         return removed == ERROR_SUCCESS ? "links: removed" : "links: not removed (\(removed))"
-    }
-
-    private static func read(_ key: String) -> String? {
-        key.withCString(encodedAs: UTF16.self) { key -> String? in
-            var size: DWORD = 0
-            guard RegGetValueW(HKEY_CURRENT_USER, key, nil, DWORD(RRF_RT_REG_SZ), nil, nil, &size) == ERROR_SUCCESS,
-                  size > 0 else { return nil }
-            var buffer = [WCHAR](repeating: 0, count: Int(size) / 2 + 1)
-            guard RegGetValueW(HKEY_CURRENT_USER, key, nil, DWORD(RRF_RT_REG_SZ), nil, &buffer, &size) == ERROR_SUCCESS
-            else { return nil }
-            return String(decoding: buffer.prefix { $0 != 0 }, as: UTF16.self)
-        }
-    }
-
-    private static func write(_ key: String, name: String?, value: String) -> Bool {
-        var words = Array(value.utf16) + [0]
-        let size = DWORD(words.count * 2)
-        let status = key.withCString(encodedAs: UTF16.self) { key -> LSTATUS in
-            words.withUnsafeMutableBytes { bytes -> LSTATUS in
-                guard let name else {
-                    return RegSetKeyValueW(HKEY_CURRENT_USER, key, nil, DWORD(REG_SZ), bytes.baseAddress, size)
-                }
-                return name.withCString(encodedAs: UTF16.self) { name -> LSTATUS in
-                    RegSetKeyValueW(HKEY_CURRENT_USER, key, name, DWORD(REG_SZ), bytes.baseAddress, size)
-                }
-            }
-        }
-        return status == ERROR_SUCCESS
     }
 }
 
 enum WindowsLinkForwarding {
     static let windowClass = "YardletLinkWindow"
     static let copyDataKind: ULONG_PTR = 0x594C_4E4B
+    static let openKind: ULONG_PTR = 0x594C_4F50
+    static let clickKind: ULONG_PTR = 0x594C_434C
+    private static let longest = 64 * 1024
 
-    static func forward(_ link: URL) -> Bool {
-        let messageOnly = HWND(bitPattern: -3)
-        let target = windowClass.withCString(encodedAs: UTF16.self) { FindWindowExW(messageOnly, nil, $0, nil) }
-        guard let target else { return false }
+    static func isListening(key: String) -> Bool { window(key: key) != nil }
+
+    static func title(key: String) -> String { "\(windowClass) \(key)" }
+
+    private static func window(key: String) -> HWND? {
+        windowClass.withCString(encodedAs: UTF16.self) { name in
+            title(key: key).withCString(encodedAs: UTF16.self) { FindWindowExW(HWND(bitPattern: -3), nil, name, $0) }
+        }
+    }
+
+    static func click(_ argument: String) -> SystemNotificationResponse? {
+        SystemNotificationResponse(argument: argument).map { SystemNotificationResponse(target: $0.target, action: .open) }
+    }
+
+    static func words(of data: COPYDATASTRUCT) -> String? {
+        guard let bytes = data.lpData, data.cbData > 0, data.cbData <= longest, data.cbData % 2 == 0 else { return nil }
+        var words = [UInt16](repeating: 0, count: Int(data.cbData) / 2)
+        words.withUnsafeMutableBytes { $0.copyMemory(from: UnsafeRawBufferPointer(start: bytes, count: Int(data.cbData))) }
+        return String(decoding: words, as: UTF16.self)
+    }
+
+    static func forward(_ link: URL?, click: String? = nil, key: String) -> Bool {
+        guard let target = window(key: key) else { return false }
         var processID: DWORD = 0
         GetWindowThreadProcessId(target, &processID)
         if processID != 0 { _ = AllowSetForegroundWindow(processID) }
-        var words = Array(link.absoluteString.utf16)
+        let click = link == nil ? click.flatMap { Self.click($0) == nil ? nil : $0 } : nil
+        var words = Array((link?.absoluteString ?? click ?? YardletProduct.name).utf16)
         let result = words.withUnsafeMutableBytes { bytes -> LRESULT in
             var data = COPYDATASTRUCT()
-            data.dwData = copyDataKind
+            data.dwData = link != nil ? copyDataKind : click != nil ? clickKind : openKind
             data.cbData = DWORD(bytes.count)
             data.lpData = bytes.baseAddress
             var reply: DWORD_PTR = 0
@@ -95,13 +87,19 @@ enum WindowsLinkForwarding {
 @MainActor
 final class WindowsLinkReceiver {
     fileprivate static var current: WindowsLinkReceiver?
+    private let open: @MainActor () -> Void
     private let receive: @MainActor (URL) -> Void
+    private let clicked: @MainActor (SystemNotificationResponse) -> Void
     private var window: HWND?
 
-    init(receive: @escaping @MainActor (URL) -> Void) {
+    init(key: String = WindowsSingleCopy.dataKey, open: @escaping @MainActor () -> Void,
+         receive: @escaping @MainActor (URL) -> Void,
+         clicked: @escaping @MainActor (SystemNotificationResponse) -> Void = { _ in }) {
+        self.open = open
         self.receive = receive
+        self.clicked = clicked
         Self.current = self
-        window = Self.makeWindow()
+        window = Self.makeWindow(title: WindowsLinkForwarding.title(key: key))
         QAEventLog.shared.write(window == nil ? "links: no window" : "links: listening")
     }
 
@@ -111,7 +109,7 @@ final class WindowsLinkReceiver {
         if Self.current === self { Self.current = nil }
     }
 
-    private static func makeWindow() -> HWND? {
+    private static func makeWindow(title: String) -> HWND? {
         let instance = GetModuleHandleW(nil)
         return WindowsLinkForwarding.windowClass.withCString(encodedAs: UTF16.self) { name -> HWND? in
             var windowClass = WNDCLASSEXW()
@@ -120,20 +118,31 @@ final class WindowsLinkReceiver {
             windowClass.hInstance = instance
             windowClass.lpszClassName = name
             _ = RegisterClassExW(&windowClass)
-            return CreateWindowExW(0, name, name, 0, 0, 0, 0, 0, HWND(bitPattern: -3), nil, instance, nil)
+            return title.withCString(encodedAs: UTF16.self) {
+                CreateWindowExW(0, name, $0, 0, 0, 0, 0, 0, HWND(bitPattern: -3), nil, instance, nil)
+            }
         }
     }
 
     fileprivate func handle(_ lParam: LPARAM) -> Bool {
         guard let pointer = UnsafePointer<COPYDATASTRUCT>(bitPattern: Int(lParam)) else { return false }
         let data = pointer.pointee
-        guard data.dwData == WindowsLinkForwarding.copyDataKind, let bytes = data.lpData, data.cbData > 0,
-              data.cbData <= 64 * 1024, data.cbData % 2 == 0 else { return false }
-        var words = [UInt16](repeating: 0, count: Int(data.cbData) / 2)
-        words.withUnsafeMutableBytes { $0.copyMemory(from: UnsafeRawBufferPointer(start: bytes, count: Int(data.cbData))) }
-        guard let link = URL(string: String(decoding: words, as: UTF16.self)),
-              link.scheme?.lowercased() == WindowsLinkProtocol.scheme else { return false }
-        QAEventLog.shared.write("links: received \(link.host ?? "")")
+        if data.dwData == WindowsLinkForwarding.openKind {
+            QAEventLog.shared.write("links: opened again")
+            Task { @MainActor [weak self] in self?.open() }
+            return true
+        }
+        if data.dwData == WindowsLinkForwarding.clickKind {
+            guard let click = WindowsLinkForwarding.words(of: data).flatMap(WindowsLinkForwarding.click) else { return false }
+            QAEventLog.shared.write("links: received a click on a notification")
+            Task { @MainActor [weak self] in self?.clicked(click) }
+            return true
+        }
+        guard data.dwData == WindowsLinkForwarding.copyDataKind,
+              let link = WindowsLinkForwarding.words(of: data).flatMap({ URL(string: $0) }) else { return false }
+        let isOutside = WindowsOutsideLink.accepts(link)
+        guard isOutside || link.scheme?.lowercased() == WindowsLinkProtocol.scheme else { return false }
+        QAEventLog.shared.write("links: received \(isOutside ? "a page" : link.host ?? "")")
         Task { @MainActor [weak self] in self?.receive(link) }
         return true
     }

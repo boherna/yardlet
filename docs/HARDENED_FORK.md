@@ -45,10 +45,22 @@ its own with no inherited descriptors, so ending the app's process group cannot 
 minutes if the app never quits. `RestartResume.Trigger.update` stays only so that records written by upstream builds
 still read. To change versions, build from source and replace the app.
 
+The Windows app's own updater (`WindowsUpdater`) is upstream's and unchanged; it and its setting are built only on
+Windows. The fork is neither built nor checked there.
+
 ## No usage counts
 
 Upstream's anonymous active counts (`ActiveCounter`, sent to `yardlet.app/_p`) and their setting are removed. The app
 sends no usage data.
+
+## No conversation archive
+
+Upstream keeps a second, searchable copy of every conversation started or opened in Yardlet in
+`conversation-archive.sqlite3`. The fork keeps none (`ConversationArchiveCoordinator.isKept` is false): the app gets no
+archive store (`ConversationArchiveCoordinator.savedStore`), and a coordinator without a store takes in nothing, in
+memory or on disk. The note that closes a conversation handed to another agent does not point to an archive
+(`ContextBundleConfiguration.defaultLocalArchiveSearchNote`). Conversations are read from the agents' own files and
+the read cache, as before.
 
 ## Claude app sessions by repository
 

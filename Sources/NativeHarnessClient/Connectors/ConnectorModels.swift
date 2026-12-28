@@ -37,11 +37,17 @@ struct ConnectorRecord: Codable, Equatable, Identifiable, Sendable {
     var googleMailboxSignIn: Bool?
     var hasGoogleUISignIn: Bool {
         get { googleUISignIn == true }
-        set { googleUISignIn = newValue }
+        set {
+            googleUISignIn = newValue
+            if newValue { googleUISignInEnded = nil }
+        }
     }
+    var googleUISignInEnded: Bool?
+    var googleMailboxSignInEnded: Bool?
     var googleAgentDisabled: Bool?
     var serverIcons: [MCPServerIcon]?
     var tokenHeader: String?
+    var tokenPrefix: String?
     var program: ConnectorProgram?
     var mailServer: MailServerSettings?
     var approvedSignIn: ApprovedSignIn?
@@ -97,8 +103,8 @@ struct ConnectorRecord: Codable, Equatable, Identifiable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, name, slug, serverURL, authorization, status, tools, toolsUpdatedAt, presetID, oauthClientID, scope
-        case authorizationParameters, tokenQueryParameter, localService, account, serverIcons, tokenHeader, program, mailServer
-        case googleOAuthClientID, googleAgentDisabled, googleMailboxSignIn
+        case authorizationParameters, tokenQueryParameter, localService, account, serverIcons, tokenHeader, tokenPrefix, program, mailServer
+        case googleOAuthClientID, googleAgentDisabled, googleMailboxSignIn, googleUISignInEnded, googleMailboxSignInEnded
         case googleUISignIn = "hasGoogleUISignIn"
         case workspaceToolEndpoints
         case approvedSignIn
@@ -123,13 +129,18 @@ struct ConnectorRecord: Codable, Equatable, Identifiable, Sendable {
 
     var signsInPerAccount: Bool { localService?.accountProvider != nil }
 
+    var needsItsSignInAgain: Bool { status == .signInRequired && toolsUpdatedAt != nil }
+
     var needsWorkspaceToolDiscovery: Bool {
         localService?.usesWorkspaceMCP == true && workspaceToolEndpoints?.isEmpty != false
     }
 
     var offeredTools: [ToolJSON] { localService?.tools ?? tools }
 
-    var displayName: String { account.map { "\(name) · \($0)" } ?? name }
+    var displayName: String {
+        guard let account, account.caseInsensitiveCompare(name) != .orderedSame else { return name }
+        return "\(name) · \(account)"
+    }
 
     var usesRegisteredClient: Bool { oauthClientID?.isEmpty == false }
 

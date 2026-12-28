@@ -1,5 +1,19 @@
 import Foundation
 
+struct ScheduleAccountOption: Equatable, Identifiable {
+    var id: String
+    var title: String
+}
+
+extension ProviderConnectionStore {
+    func scheduleAccounts(for harness: HarnessKind, saved: String?) -> [ScheduleAccountOption] {
+        let offered = choices(for: [harness]).filter(\.canSelect).map { ScheduleAccountOption(id: $0.id, title: $0.title) }
+        guard let saved = saved ?? selection[harness], !offered.contains(where: { $0.id == saved }) else { return offered }
+        let known = choices(for: [harness], includingMoving: true).first { $0.id == saved }?.title
+        return [ScheduleAccountOption(id: saved, title: known ?? L10n.string("Account unavailable"))] + offered
+    }
+}
+
 struct ScheduleDraft: Equatable {
     enum Kind: String, CaseIterable, Identifiable {
         case daily, weekly, interval, once
@@ -44,6 +58,19 @@ struct ScheduleDraft: Equatable {
     var place = Place.chat
     var startsInNewWorktree = false
     var parentTaskID: UUID?
+    var browserProfile: String?
+
+    func isWritten(over start: ScheduleDraft) -> Bool {
+        var typed = self
+        typed.harness = start.harness
+        typed.accountID = start.accountID
+        typed.modelChoice = start.modelChoice
+        typed.startsInNewWorktree = start.startsInNewWorktree
+        typed.browserProfile = start.browserProfile
+        if timeRows.map(\.time) == start.timeRows.map(\.time) { typed.timeRows = start.timeRows }
+        typed.nextTimeRowID = start.nextTimeRowID
+        return typed != start
+    }
 
     init(now: Date, calendar: Calendar = .autoupdatingCurrent, place: Place = .chat, harness: HarnessKind? = nil,
          accountID: String? = nil, modelChoice: NewTaskModelChoice? = nil, startsInNewWorktree: Bool = false) {
@@ -92,6 +119,7 @@ struct ScheduleDraft: Equatable {
         }
         startsInNewWorktree = destination.startsInNewWorktree
         parentTaskID = destination.parentTaskID
+        browserProfile = destination.browserProfile
     }
 
     var times: [ScheduleTime] {
@@ -168,6 +196,16 @@ struct ScheduleDraft: Equatable {
         trigger(now: now, calendar: calendar).nextSlot(after: now, calendar: calendar)
     }
 
+    static func projects(_ all: [Project], for existing: ScheduledTask?) -> [Project] {
+        all.filter { !$0.isHidden || $0.id == existing?.destination.projectID }
+    }
+
+    private static func keptPath(of existing: ScheduledTask?, in id: UUID, project: Project?) -> String? {
+        guard let destination = existing?.destination, destination.projectID == id, let folder = destination.workspaceURL,
+              project?.roots.contains(where: { PathRules.current.isInside(folder, folder: $0) }) != false else { return nil }
+        return destination.workspacePath
+    }
+
     func schedule(projects: [Project], existing: ScheduledTask?, now: Date,
                   calendar: Calendar = .autoupdatingCurrent, targetHarness: HarnessKind? = nil) -> ScheduledTask {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -184,13 +222,15 @@ struct ScheduleDraft: Equatable {
             case let .project(id):
                 let project = projects.first { $0.id == id }
                 destination.projectID = id
-                destination.workspacePath = project.map { ProjectSidebarPresentation.normalizedPath(for: $0.primaryRoot) }
+                destination.workspacePath = Self.keptPath(of: existing, in: id, project: project)
+                    ?? project.map { ProjectSidebarPresentation.normalizedPath(for: $0.primaryRoot) }
             case let .folder(path):
                 destination.workspacePath = path
             case .chat:
                 break
             }
             destination.startsInNewWorktree = destination.workspacePath != nil && startsInNewWorktree
+            destination.browserProfile = browserProfile
         }
         var schedule = existing ?? ScheduledTask(name: "", prompt: "", trigger: trigger(now: now, calendar: calendar),
                                                  destination: destination, createdAt: now)

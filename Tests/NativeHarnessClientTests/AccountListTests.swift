@@ -76,6 +76,25 @@ import YardletRemote
         XCTAssertEqual(options.others, [fixture.b, fixture.c, fixture.signedOut])
         XCTAssertTrue(options.store === store)
         XCTAssertEqual(options.session.id, fixture.task.id)
+
+        store.defaultLoginEnvironment = ["CLAUDE_CONFIG_DIR": fixture.root.appending(path: "shared").path]
+        store.publishDefaults([signedIn("default@example.test", left: 0.9)])
+        for mode in [AccountListMode.switchTask(fixture.task), .continueAfterLimit(fixture.task)] {
+            let choices = AccountListProjection.choices(mode, store: store)
+            XCTAssertEqual(choices.map(\.id),
+                [AccountChoice.nativeID(for: .claudeCode), fixture.b.id, fixture.c.id, fixture.a.id, fixture.signedOut.id])
+            let native = try XCTUnwrap(choices.first)
+            XCTAssertNil(native.connection)
+            XCTAssertEqual(native.switchTarget, TaskAccountSwitch.defaultClaudeCode)
+            XCTAssertTrue(AccountListProjection.canChoose(native, mode: mode))
+            XCTAssertFalse(AccountListProjection.isSelected(native, mode: mode, store: store))
+            let scope = AccountListProjection.checkScope(mode, choices: choices)
+            XCTAssertEqual(scope.defaults, [.claudeCode])
+            XCTAssertEqual(scope.saved, [.claudeCode])
+            XCTAssertEqual(scope.connectionIDs, Set([fixture.a, fixture.b, fixture.c, fixture.signedOut].map(\.id)))
+        }
+        XCTAssertEqual(fixture.model.usageLimitAccounts(for: fixture.task),
+                       [TaskAccountSwitch.defaultClaudeCode, fixture.b, fixture.c, fixture.signedOut])
     }
 
     func testATaskWithNoOtherAccountSaysSo() throws {
@@ -119,6 +138,8 @@ import YardletRemote
         let none = AccountListProjection.choices(.manage, store: store, manageHarnesses: harnesses, search: "nobody")
         XCTAssertEqual(AccountListProjection.emptyText(.manage, choices: none, search: "nobody"),
             L10n.string("No matching accounts."))
+        XCTAssertNil(AccountListProjection.emptyText(.manage, choices: none, search: "nobody", findsAddable: true),
+            "An account to add below matches")
         XCTAssertEqual(AccountListProjection.emptyText(.manage, choices: [], search: ""),
             L10n.string("Connect a harness to use an account."))
 
@@ -400,6 +421,31 @@ import YardletRemote
         let fiveHour = MenuBarMenuProjection.LimitWindowKind.fiveHour.title
         XCTAssertEqual(MenuBarMenuProjection.nearlySpentWindows(choices: [choice(.codex, codexUsage(general: 95))]).map(\.window),
                        [fiveHour, "GPT-5.3-Codex-Spark \(fiveHour)"])
+    }
+
+    func testRemovingAnAccountSaysWhatHappensToItsTasks() throws {
+        let fixture = try makeFixture()
+        func words(_ kind: AccountRemoval, tasks: Int) -> AccountConfirmation {
+            .removal(kind, of: fixture.b, tasks: tasks, store: fixture.store)
+        }
+        XCTAssertEqual(words(.fromList, tasks: 0).message, L10n.string("The login and its folder stay."))
+        XCTAssertTrue(words(.fromList, tasks: 3).message.contains("3"))
+        XCTAssertEqual(words(.fromList, tasks: 3).action, L10n.string("Remove from List"))
+        XCTAssertEqual(words(.signOutAndDelete, tasks: 0).action, L10n.string("Sign Out and Delete"))
+        XCTAssertEqual(words(.signOutAndDelete, tasks: 2).action, L10n.string("Remove from List"),
+            "An account whose folder tasks still use only leaves the list")
+        XCTAssertEqual(AccountConfirmation.performed(.signOutAndDelete, tasks: 2), .fromList)
+        XCTAssertEqual(AccountConfirmation.performed(.signOutAndDelete, tasks: 0), .signOutAndDelete)
+        XCTAssertEqual(AccountConfirmation.performed(.fromList, tasks: 0), .fromList)
+    }
+
+    func testSigningOutSaysWhetherASignInFollows() {
+        let account = AccountConfirmation.signOut(of: .claudeCode, signsInAfter: false)
+        XCTAssertEqual(account.title, L10n.string("Sign out?"))
+        XCTAssertEqual(AccountConfirmation.signOut(of: .claudeCode, signsInAfter: true).title,
+            L10n.string("Sign in with another account?"))
+        XCTAssertEqual(AccountConfirmation.signOut(of: .openCode, signsInAfter: false).title,
+            L10n.string("Disconnect provider?"))
     }
 
     func testSortingByTheLimitLeftKeepsTiesAndPutsUncheckedLast() {

@@ -59,6 +59,15 @@ final class RemoteNewTaskForm {
         options?.harnesses?.first { $0.harness == (harness ?? options?.harness) }
     }
 
+    var offersCommands: Bool {
+        model.composerExtensions && chosenHarness?.harness == HarnessKind.claudeCode.rawValue
+    }
+
+    var commandRows: [ProviderComposerCommand] {
+        commands.map { ProviderComposerCommand(name: $0.name, description: $0.description ?? "",
+            argumentHint: $0.argumentHint ?? "", title: $0.title, group: $0.group) }
+    }
+
     var harnessID: String? { harness ?? options?.harness ?? model.newTask?.harness }
 
     var harnessName: String? { chosenHarness?.harnessName ?? model.newTask?.harnessName }
@@ -171,15 +180,18 @@ final class RemoteNewTaskForm {
     }
 
     func loadCommands() async {
-        let key = commandKey
-        guard !loadingCommands, commandContext != key else { return }
+        guard !loadingCommands else { return }
         loadingCommands = true
         defer { loadingCommands = false }
-        let reply = await model.response(to: .newTaskOptions(projectID: projectID, harness: harness ?? options?.harness,
-            settings: picks, accountID: accountID, composer: true, readCommands: true))
-        guard key == commandKey, reply.ok else { return }
-        commands = reply.commands ?? []
-        commandContext = key
+        while commandContext != commandKey {
+            let key = commandKey
+            let reply = await model.response(to: .newTaskOptions(projectID: projectID, harness: harness ?? options?.harness,
+                settings: picks, accountID: accountID, composer: true, readCommands: true))
+            guard key == commandKey else { continue }
+            guard reply.ok else { return }
+            commands = reply.commands ?? []
+            commandContext = key
+        }
     }
 
     func start() {

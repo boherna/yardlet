@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import YardletRemote
 
 extension AppModel {
     enum NotificationOpenOutcome: Equatable {
@@ -20,6 +21,10 @@ extension AppModel {
             withdrawRemoteTaskNotification(hostID: remote.hostID, taskID: remote.taskID)
             applicationAttention?.bringForward()
             return openRemoteTask?(remote.hostID, remote.taskID) ?? ()
+        }
+        if response.target.opensRemoteSettings {
+            applicationAttention?.bringForward()
+            return remoteControl?.openSettings?() ?? ()
         }
         guard !isRestoringIndex else {
             pendingNotificationResponses.append(response)
@@ -46,6 +51,7 @@ extension AppModel {
 
     @discardableResult
     func openTask(from target: SystemNotificationTarget) async -> NotificationOpenOutcome {
+        if let sessionID = target.sessionID { splitWindows.useWindow(showing: sessionID) }
         applicationAttention?.bringForward()
         guard let sessionID = target.sessionID else { return .missing }
         if store.sessions.contains(where: { $0.id == sessionID }) {
@@ -66,18 +72,27 @@ extension AppModel {
     func allowOnce(_ target: SystemNotificationTarget) async -> Bool {
         guard let requestID = target.requestID,
               let session = store.sessions.first(where: { $0.id == target.sessionID }),
-              session.status == .waitingForApproval,
-              isAttached(session.id),
               let route = pendingApproval(requestID, in: session)?.allowOnce else { return false }
+        if session.status == .waitingForApproval {
+            guard isAttached(session.id) || isHeldBySessionTools(requestID, in: session.id) else { return false }
+            await store.markRead(id: session.id)
+        } else {
+            guard isHeldBySessionTools(requestID, in: session.id) else { return false }
+        }
         return await answer(requestID, with: route, in: session)
     }
 
     func answerOldestApproval(in sessionID: UUID, allowing: Bool) -> Bool {
-        guard let session = store.sessions.first(where: { $0.id == sessionID }), isAttached(session.id),
+        guard let session = store.sessions.first(where: { $0.id == sessionID }),
               let oldest = pendingApprovals(in: session).first,
+              isAttached(session.id) || isHeldBySessionTools(oldest.id, in: session.id),
               let route = allowing ? oldest.allowOnce : oldest.deny else { return false }
         Task { await answer(oldest.id, with: route, in: session) }
         return true
+    }
+
+    private func isHeldBySessionTools(_ requestID: String, in sessionID: UUID) -> Bool {
+        sessionToolRequests(in: sessionID).contains { $0.id == requestID }
     }
 
     func waitsForPersonsMessage(_ text: String, in sessionID: UUID) -> [NotificationApprovalProjection.PendingRequest]? {
@@ -161,7 +176,10 @@ extension AppModel {
     }
 
     func newestPendingApproval(in session: SessionRecord) -> NotificationApprovalProjection.PendingRequest? {
-        if let newest = pendingApprovals(in: session).last { return newest }
+        let pending = pendingApprovals(in: session)
+        if let newest = sessionTools.newestRequest(among: pending.map(\.id), in: session.id) {
+            return pending.last { $0.id == newest }
+        }
         guard session.harness == .codex else { return nil }
         let transcriptRequest = (transcriptBySessionID[session.id] ?? []).last { entry in
             if case .permission(_, .pending) = entry.content { true } else { false }
@@ -171,9 +189,10 @@ extension AppModel {
             id: request.id, allowOnce: nil, asksQuestion: NotificationApprovalProjection.asksQuestion(request))
     }
 
-    func announceApproval(in sessionID: UUID) {
+    func announceApproval(in sessionID: UUID, requestID: String? = nil) {
         guard let dockAttention, let session = store.sessions.first(where: { $0.id == sessionID }) else { return }
-        dockAttention.announceApproval(newestPendingApproval(in: session)?.id ?? "", in: sessionID)
+        if let requestID, pendingApproval(requestID, in: session) == nil { return }
+        dockAttention.announceApproval(requestID ?? newestPendingApproval(in: session)?.id ?? "", in: sessionID)
     }
 
     func withdrawAnsweredApprovalNotifications(for sessionID: UUID) {
@@ -181,6 +200,8 @@ extension AppModel {
         var waiting = Set<String>()
         if let session = store.sessions.first(where: { $0.id == sessionID }), session.status == .waitingForApproval {
             waiting = Set(pendingApprovals(in: session).map(\.id))
+        } else {
+            waiting = Set(sessionToolRequests(in: sessionID).map(\.id))
         }
         let answered = delivered.filter { $0.key.isEmpty || !waiting.contains($0.key) }
         guard !answered.isEmpty else { return }
@@ -195,9 +216,36 @@ extension AppModel {
         dockAttention?.forgetApprovals(in: sessionID)
     }
 
+    static func shownFailure(_ detail: String) -> String {
+        var read = detail.prefix(4000)
+        if read.endIndex != detail.endIndex, let space = read.lastIndex(where: \.isWhitespace) { read = read[..<space] }
+        let masked = RemoteSummary.masked(String(read))
+        return masked.count > 1000 ? String(masked.prefix(999)) + "…" : masked
+    }
+
+    func withdrawQuestionsOfLastRun() async {
+        let asked = await systemNotificationCenter.deliveredIdentifiers().filter(Self.asksInThisRunOnly)
+        let current = Set(approvalNotificationIDs.values.flatMap(\.values)).union(BrowserHandoffNotices.pending)
+            .union(browserWaits.values.map(Self.notice)).union(simulatorTools.handoffs.byTask.values.map(\.notice))
+        let left = asked.filter { !current.contains($0) }
+        if !left.isEmpty { systemNotificationCenter.removeNotifications(identifiers: left) }
+    }
+
+    static func asksInThisRunOnly(_ identifier: String) -> Bool {
+        if identifier.hasPrefix("yardlet-session-") {
+            return identifier.dropFirst("yardlet-session-".count + 36).hasPrefix("-\(SessionStatus.waitingForApproval.rawValue)")
+        }
+        return ["yardlet-handoff-", "yardlet-browser-wait-", "yardlet-simulator-handoff-"].contains(where: identifier.hasPrefix)
+    }
+
     var sidebarSessions: [SessionRecord] {
         let listed = store.listedSessions
         return projects.visibleGroups(sessions: listed).flatMap(\.sessions) + projects.chats(sessions: listed)
+    }
+
+    var recentSidebarSessions: [SessionRecord] {
+        let shown = Set(sidebarSessions.map(\.id))
+        return store.listedSessions.filter { shown.contains($0.id) }
     }
 
     var attentionBadgeCount: Int {

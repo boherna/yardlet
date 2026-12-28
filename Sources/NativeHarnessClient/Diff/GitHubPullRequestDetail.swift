@@ -136,7 +136,7 @@ struct PullRequestDetail: Equatable, Sendable {
         case .behind: return L10n.string("Behind the base branch")
         case .dirty: return L10n.string("Merge conflicts")
         case .unstable: return L10n.string("Checks that aren't required failed")
-        case .draft: return L10n.string("Draft")
+        case .draft: return L10n.string("Pull request state draft")
         case .unknown: return nil
         }
     }
@@ -275,7 +275,7 @@ enum PullRequestCLIProblem: Error, Equatable, Sendable {
 
     var message: String {
         switch self {
-        case .notInstalled: L10n.string("Sign in with gh to see checks and reviews.")
+        case .notInstalled: L10n.string("Install GitHub CLI (gh) to see checks and reviews.")
         case .signedOut: L10n.string("Sign in with gh to see checks and reviews.")
         case .rateLimited: L10n.string("GitHub rate limit reached.")
         case .timedOut: L10n.string("GitHub didn't answer in time.")
@@ -290,6 +290,7 @@ enum PullRequestCLIProblem: Error, Equatable, Sendable {
             return .signedOut
         }
         if lowered.contains("rate limit") { return .rateLimited }
+        if !lowered.contains("graphql: "), let words = ConnectionWords.of(text) { return .failed(words) }
         let first = text.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
         return .failed(first.isEmpty ? L10n.format("gh exited with status %lld.", Int64(output.status)) : first)
     }
@@ -354,15 +355,29 @@ struct GitHubPullRequestDetailClient: Sendable {
         return PullRequestMergeMethods.parse(data)
     }
 
-    func failedLog(runID: String, in folder: URL) async -> Result<String, PullRequestCLIProblem> {
-        switch await run(["run", "view", runID, "--log-failed"], in: folder) {
+    static func failedLogArguments(runID: String, of pullRequest: URL) -> [String] {
+        ["run", "view", runID, "--log-failed"] + repositoryArguments(of: pullRequest)
+    }
+
+    static func rerunArguments(runID: String, of pullRequest: URL) -> [String] {
+        ["run", "rerun", runID, "--failed"] + repositoryArguments(of: pullRequest)
+    }
+
+    private static func repositoryArguments(of pullRequest: URL) -> [String] {
+        guard let host = pullRequest.host(percentEncoded: false),
+              let repository = TaskPullRequest.repository(in: pullRequest) else { return [] }
+        return ["--repo", "\(host)/\(repository)"]
+    }
+
+    func failedLog(runID: String, of pullRequest: URL, in folder: URL) async -> Result<String, PullRequestCLIProblem> {
+        switch await run(Self.failedLogArguments(runID: runID, of: pullRequest), in: folder) {
         case let .success(data): .success(Self.tail(String(decoding: data, as: UTF8.self)))
         case let .failure(problem): .failure(problem)
         }
     }
 
-    func rerunFailedJobs(runID: String, in folder: URL) async -> Result<Void, PullRequestCLIProblem> {
-        await run(["run", "rerun", runID, "--failed"], in: folder).map { _ in () }
+    func rerunFailedJobs(runID: String, of pullRequest: URL, in folder: URL) async -> Result<Void, PullRequestCLIProblem> {
+        await run(Self.rerunArguments(runID: runID, of: pullRequest), in: folder).map { _ in () }
     }
 
     func merge(_ request: PullRequestMergeRequest, in folder: URL) async -> Result<Void, PullRequestCLIProblem> {

@@ -108,6 +108,8 @@ protocol HarnessTaskTitleSuggesting: Actor {
     func suggestTaskTitle(fromRecentConversation excerpt: String) async throws -> String
 }
 
+struct HarnessRequestAlreadyAnswered: Error {}
+
 enum HarnessAdapterError: Error, Equatable, Sendable {
     case runtimeNotFound(URL?)
     case unsupportedRuntime(version: String)
@@ -123,10 +125,13 @@ extension HarnessAdapterError: LocalizedError {
         case let .runtimeNotFound(url):
             return L10n.format(
                 "Runtime executable was not found: %@",
-                url?.path(percentEncoded: false) ?? L10n.string("Unknown path")
+                url?.programPath ?? L10n.string("Unknown path")
             )
         case let .unsupportedRuntime(version):
-            return L10n.format("Unsupported runtime version: %@", version)
+            return L10n.format(
+                "Yardlet doesn't work with this version: %@. Look for an update in Settings › CLI Updates, or update Yardlet.",
+                version
+            )
         case let .capabilityUnavailable(message), let .invalidProviderEvent(message):
             return message
         case let .processExited(code, message):
@@ -135,7 +140,7 @@ extension HarnessAdapterError: LocalizedError {
         case let .attachmentUnreadable(url):
             return L10n.format(
                 "Attachment could not be read: %@",
-                url.path(percentEncoded: false)
+                url.programPath
             )
         }
     }

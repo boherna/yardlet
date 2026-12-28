@@ -5,11 +5,17 @@ import YardletRemote
 extension AppModelRemoteBridge {
     typealias HostUsageRows = [String: [String: [RemoteHostSettings.Usage.Row]]]
 
-    private static let excludedRemoteSettingIDs: Set<String> = [
-        YardletSetting.language.id,
-        YardletSetting.launchAtLogin.id,
-        YardletSetting.sendShortcut.id
-    ]
+    private static var excludedRemoteSettingIDs: Set<String> {
+        var ids: Set<String> = [
+            YardletSetting.language.id,
+            YardletSetting.launchAtLogin.id,
+            YardletSetting.sendShortcut.id
+        ]
+#if os(Windows)
+        ids.insert(YardletSetting.checkForUpdates.id)
+#endif
+        return ids
+    }
 
     static func isRemoteHostSetting(_ setting: YardletSetting) -> Bool {
         switch setting.section {
@@ -52,7 +58,7 @@ extension AppModelRemoteBridge {
         }
         let context = model.settingsContext
         guard entry.isShown(in: context) else {
-            return .failure(RemoteError(.notAllowed, "That setting is not offered on this Mac."))
+            return .failure(RemoteError(.notAllowed, "That setting is not offered on this \(HostWords.kind)."))
         }
         guard entry.choices.contains(where: { $0.value == value }) else {
             return .failure(RemoteError(.badRequest, "Invalid setting value"))
@@ -62,10 +68,10 @@ extension AppModelRemoteBridge {
         }
         if entry.id == YardletSetting.hideKeysAndTokens.id {
             if value == YardletSetting.off {
-                return .failure(RemoteError(.notAllowed, L10n.string("Turn off “Hide keys and tokens” on the Mac itself.")))
+                return .failure(RemoteError(.notAllowed, HostWords.keepsKeysHidden))
             }
             guard context.vault?.isAllowedBuild == true else {
-                return .failure(RemoteError(.notAllowed, L10n.string("Always on in a build that is not team-signed.")))
+                return .failure(RemoteError(.notAllowed, HostWords.keyHidingFixed))
             }
         }
         if entry.id == YardletSetting.keepWorkingWithLidClosed.id, value == YardletSetting.on {
@@ -98,7 +104,7 @@ extension AppModelRemoteBridge {
             return .failure(RemoteError(.tooLarge, "Instructions are too large."))
         }
         guard let store = model.yardletInstructions else {
-            return .failure(RemoteError(.unavailable, "Yardlet instructions are not available on this Mac."))
+            return .failure(RemoteError(.unavailable, "Yardlet instructions are not available on this \(HostWords.kind)."))
         }
         store.text = text
         let page = buildHostSettings(in: model)
@@ -108,7 +114,7 @@ extension AppModelRemoteBridge {
 
     func hostCLIUpdate(action: String, harness: String?) async -> Result<RemoteHostSettings, RemoteError> {
         guard let model, let center = model.cliUpdates else {
-            return .failure(RemoteError(.unavailable, "CLI updates are not available on this Mac."))
+            return .failure(RemoteError(.unavailable, "CLI updates are not available on this \(HostWords.kind)."))
         }
         switch action {
         case "check":

@@ -103,9 +103,19 @@ enum ConnectorOAuth {
         http: any ConnectorHTTPTransport
     ) async throws -> OAuthPlan {
         var resourceMetadata: ToolJSON?
+        var failure: (any Error)?
+        func read(_ url: URL) async -> ToolJSON? {
+            do {
+                return try await fetchJSON(url, http: http)
+            } catch {
+                failure = failure ?? error
+                return nil
+            }
+        }
         for url in protectedResourceMetadataURLs(serverURL: serverURL, challenge: challenge) {
-            if let metadata = await fetchJSON(url, http: http), metadata["authorization_servers"] != nil || metadata["resource"] != nil {
+            if let metadata = await read(url), metadata["authorization_servers"] != nil || metadata["resource"] != nil {
                 resourceMetadata = metadata
+                failure = nil
                 break
             }
         }
@@ -116,8 +126,8 @@ enum ConnectorOAuth {
         let issuers = resourceMetadata?["authorization_servers"]?.arrayValue?.compactMap(\.stringValue)
             .compactMap(URL.init(string:)) ?? []
         let issuer = issuers.first ?? origin(of: serverURL)
-        guard let issuer, let server = await authorizationServer(issuer: issuer, http: http) else {
-            throw ConnectorOAuthError.noAuthorizationServer
+        guard let issuer, let server = await authorizationServer(issuer: issuer, read: read) else {
+            throw failure ?? ConnectorOAuthError.noAuthorizationServer
         }
         let scopes = resourceMetadata?["scopes_supported"]?.arrayValue?.compactMap(\.stringValue) ?? []
         let scope = challenge?.scope ?? (scopes.isEmpty ? nil : scopes.joined(separator: " "))
@@ -205,9 +215,9 @@ enum ConnectorOAuth {
         return strings.compactMap(URL.init(string:))
     }
 
-    private static func authorizationServer(issuer: URL, http: any ConnectorHTTPTransport) async -> OAuthAuthorizationServer? {
+    private static func authorizationServer(issuer: URL, read: (URL) async -> ToolJSON?) async -> OAuthAuthorizationServer? {
         for url in authorizationServerMetadataURLs(issuer: issuer) {
-            guard let metadata = await fetchJSON(url, http: http),
+            guard let metadata = await read(url),
                   let authorization = metadata["authorization_endpoint"]?.stringValue.flatMap(URL.init(string:)),
                   isSignInPage(authorization),
                   let token = metadata["token_endpoint"]?.stringValue.flatMap(URL.init(string:))
@@ -396,7 +406,7 @@ enum ConnectorOAuth {
               let accessToken = body["access_token"]?.stringValue, !accessToken.isEmpty
         else {
             let code = (try? JSONDecoder().decode(ToolJSON.self, from: data))?["error"]?.stringValue
-            if response.statusCode == 400, code == "invalid_grant" {
+            if refusesGrant(status: response.statusCode, code: code) {
                 throw ConnectorOAuthError.invalidGrant(oauthErrorText(data, status: response.statusCode))
             }
             if isTemporary(status: response.statusCode, code: code) {
@@ -460,11 +470,12 @@ enum ConnectorOAuth {
         value.addingPercentEncoding(withAllowedCharacters: formAllowed) ?? value
     }
 
-    private static func fetchJSON(_ url: URL, http: any ConnectorHTTPTransport) async -> ToolJSON? {
+    private static func fetchJSON(_ url: URL, http: any ConnectorHTTPTransport) async throws -> ToolJSON? {
         var request = URLRequest(url: url, timeoutInterval: 20)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue(MCPHTTPClient.protocolVersion, forHTTPHeaderField: "MCP-Protocol-Version")
-        guard let (data, response) = try? await http.send(request), response.statusCode == 200,
+        let (data, response) = try await http.send(request)
+        guard response.statusCode == 200,
               let json = try? JSONDecoder().decode(ToolJSON.self, from: data), json.objectValue != nil
         else { return nil }
         return json
@@ -477,6 +488,15 @@ enum ConnectorOAuth {
         }
         let excerpt = MCPHTTPClient.excerpt(data)
         return excerpt.isEmpty ? "HTTP \(status)" : "HTTP \(status): \(excerpt)"
+    }
+
+    private static let grantRefusalCodes: Set<String> = [
+        "invalid_grant", "invalid_refresh_token", "token_revoked", "token_expired", "invalid_auth", "account_inactive"
+    ]
+
+    private static func refusesGrant(status: Int, code: String?) -> Bool {
+        guard let code, grantRefusalCodes.contains(code) else { return false }
+        return (200..<300).contains(status) || ((400..<500).contains(status) && status != 408 && status != 429)
     }
 
     private static func isTemporary(status: Int, code: String?) -> Bool {

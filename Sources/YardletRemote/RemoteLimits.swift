@@ -3,6 +3,24 @@ import Foundation
 import Network
 #endif
 
+public enum SteadyTime {
+    private static let began = (date: Date(), instant: SuspendingClock.now)
+
+    public static var now: Date {
+        began.date.addingTimeInterval(began.instant.duration(to: .now) / .seconds(1))
+    }
+}
+
+struct RemoteMoment: Sendable {
+    private let awake = SuspendingClock.now
+    private let real = ContinuousClock.now
+
+    var secondsAwake: TimeInterval { awake.duration(to: .now) / .seconds(1) }
+    var seconds: TimeInterval { real.duration(to: .now) / .seconds(1) }
+
+    func isBefore(_ other: RemoteMoment) -> Bool { awake < other.awake }
+}
+
 public struct RemoteRateBucket: Sendable {
     public let capacity: Double
     public let perSecond: Double
@@ -146,14 +164,15 @@ public final class RemoteAuditLog: @unchecked Sendable {
             encoder.outputFormatting = [.sortedKeys]
             guard var line = try? encoder.encode(entry) else { return }
             line.append(0x0A)
-            if !FileManager.default.fileExists(atPath: fileURL.path) {
+            if !KeptFile.exists(fileURL) {
                 try? RemotePrivateFile.write(Data(), to: fileURL)
             }
-            guard let handle = try? FileHandle(forWritingTo: fileURL) else { return }
-            defer { try? handle.close() }
+            guard let handle = try? KeptFile.patiently({ try FileHandle(forWritingTo: fileURL) }) else { return }
             _ = try? handle.seekToEnd()
             try? handle.write(contentsOf: line)
-            if let size = try? handle.offset(), size > max(UInt64(keptLines * 200), nextTrimCheck),
+            let size = try? handle.offset()
+            try? handle.close()
+            if let size, size > max(UInt64(keptLines * 200), nextTrimCheck),
                let data = try? Data(contentsOf: fileURL) {
                 let lines = data.split(separator: 0x0A, omittingEmptySubsequences: true)
                 if lines.count > keptLines + keptLines / 4 {

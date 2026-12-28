@@ -69,7 +69,7 @@ struct HarnessUserInput: Equatable, Sendable {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let files = mentions + media.map(\.url)
         guard !files.isEmpty else { return trimmed }
-        let lines = files.map { "@\($0.path(percentEncoded: false))" }
+        let lines = files.map { "@\($0.programPath)" }
         return ([trimmed].filter { !$0.isEmpty } + lines).joined(separator: "\n")
     }
 
@@ -85,11 +85,21 @@ struct HarnessUserInput: Equatable, Sendable {
                 }
                 return image
             }
+            let name = attachment.url.lastPathComponent
+            guard let size = AttachmentFile(attachment.url)?.size else {
+                throw HarnessAdapterError.attachmentUnreadable(attachment.url)
+            }
+            guard size > 0 else { throw AttachmentRefusal.empty(name) }
+            guard size <= AttachmentCheck.largestImage else {
+                throw AttachmentRefusal.tooLarge(name, megabytes: AttachmentCheck.largestImage / 1_048_576)
+            }
             guard let data = try? Data(contentsOf: attachment.url) else {
                 throw HarnessAdapterError.attachmentUnreadable(attachment.url)
             }
+            let kind = ImageFileKind(head: data)
+            guard kind == nil || kind?.sentType != nil else { throw AttachmentRefusal.unsupported(name) }
             return EncodedImage(
-                mimeType: attachment.mimeType,
+                mimeType: kind?.sentType ?? attachment.mimeType,
                 base64Data: data.base64EncodedString()
             )
         }
@@ -104,6 +114,7 @@ struct HarnessUserInput: Equatable, Sendable {
         case "heic": "image/heic"
         case "heif": "image/heif"
         case "tif", "tiff": "image/tiff"
+        case "bmp": "image/bmp"
         default: nil
         }
     }

@@ -45,6 +45,7 @@ final class PersonalAgentWatch {
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored var preparing: Task<Void, Never>?
+    @ObservationIgnored var uploads: (any ConnectorHTTPTransport)?
     @ObservationIgnored private var agents: [String: PersonalAgent] = [:]
     @ObservationIgnored private var rooms: [String: Room] = [:]
     @ObservationIgnored private var shown: [ObjectIdentifier: PersonalAgentIdentity] = [:]
@@ -103,7 +104,14 @@ final class PersonalAgentWatch {
     func setShown(_ identity: PersonalAgentIdentity?, by reporter: ObjectIdentifier) {
         guard shown[reporter] != identity else { return }
         shown[reporter] = identity
-        guard let identity else { return }
+        if let identity { markSeen(identity) }
+    }
+
+    func windowCameForward(of reporter: ObjectIdentifier) {
+        if let identity = shown[reporter] { markSeen(identity) }
+    }
+
+    private func markSeen(_ identity: PersonalAgentIdentity) {
         for isRequest in [false, true] {
             pending.removeValue(forKey: PersonalAgentAnnouncement.identifier(room: identity, isRequest: isRequest))?
                 .task.cancel()
@@ -216,7 +224,8 @@ final class PersonalAgentWatch {
         let room = agent.id.roomKey
         var state = rooms[room] ?? Room()
         let fresh = state.isBaselined ? messages.filter { message in
-            guard message.author == .agent, !message.isDeleted, !state.seen.contains(message.id) else { return false }
+            guard message.author == .agent, !message.isDeleted, !message.isUnfinished,
+                  !state.seen.contains(message.id) else { return false }
             guard let newest = state.newest, let created = message.createdAt else { return true }
             return created > newest
         } : []

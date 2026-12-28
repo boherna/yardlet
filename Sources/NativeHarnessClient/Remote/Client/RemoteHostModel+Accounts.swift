@@ -115,6 +115,9 @@ extension RemoteHostModel {
         center.onRemoteSetConnectorEnabled = { [weak self] connectorID, isOn in
             self?.setHostConnector(connectorID.uuidString, enabled: isOn)
         }
+        center.onRemoteConnectorAction = { [weak self] connectorID, action in
+            self?.performHostConnectorAction(action, on: connectorID.uuidString)
+        }
         return center
     }
 
@@ -136,7 +139,7 @@ extension RemoteHostModel {
         let watching = watchingHostAccountsCount > 0
         let answer = await response(to: .hostAccounts(watching: watching, refreshHarnesses: refreshHarnesses))
         guard answer.ok, let state = answer.hostAccountsState else {
-            if !answer.ok { commandError = Self.message(for: answer.error, host: name) }
+            if !answer.ok, answer.error != Self.notConnected { commandError = Self.message(for: answer.error, host: name) }
             return
         }
         applyHostAccountsState(state)
@@ -199,6 +202,17 @@ extension RemoteHostModel {
             await performHostAccountMutation(.setHostConnector(
                 id: id,
                 enabled: enabled
+            ))
+        }
+    }
+
+    func performHostConnectorAction(_ action: RemoteConnectorAction, on id: String) {
+        guard offersHostAccounts else { return }
+        Task {
+            await performHostAccountMutation(.hostConnectorAction(
+                id: id,
+                action: action,
+                confirmed: action == .remove
             ))
         }
     }

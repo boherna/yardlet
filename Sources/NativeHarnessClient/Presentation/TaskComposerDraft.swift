@@ -8,14 +8,22 @@ final class TaskComposerDraft {
         didSet {
             if !text.utf16.elementsEqual(oldValue.utf16) { savedSelection = nil }
             guard text != oldValue else { return }
+            unansweredMessageID = nil
             if !text.isEmpty { nextMessageSuggestion = nil }
             onChange?()
         }
     }
-    var hostMentions: [WorkspaceFileMatch] = []
-    var attachments: [CodexUserInput] = [] { didSet { if attachments != oldValue { onChange?() } } }
+    var hostMentions: [WorkspaceFileMatch] = [] { didSet { if hostMentions != oldValue { unansweredMessageID = nil } } }
+    var attachments: [CodexUserInput] = [] {
+        didSet {
+            guard attachments != oldValue else { return }
+            unansweredMessageID = nil
+            onChange?()
+        }
+    }
     var notice: String?
     var blockedAction: CodexComposerAction?
+    private(set) var isCheckingFiles = false
     var editState: ConversationEditState? { didSet { if editState != oldValue { onChange?() } } }
     var isBashMode = false { didSet { if isBashMode != oldValue { onChange?() } } }
     var diffComments: [DiffComment] = [] { didSet { if diffComments != oldValue { onChange?() } } }
@@ -23,6 +31,13 @@ final class TaskComposerDraft {
     var nextMessageSuggestion: String?
     @ObservationIgnored var onChange: (() -> Void)?
     @ObservationIgnored private var savedSelection: NSRange?
+    @ObservationIgnored private var unansweredMessageID: String?
+
+    func messageID() -> String {
+        let id = unansweredMessageID ?? UUID().uuidString
+        unansweredMessageID = id
+        return id
+    }
 
     var selection: Range<String.Index>? {
         savedSelection.flatMap { Range($0, in: text) }
@@ -81,6 +96,43 @@ final class TaskComposerDraft {
         guard let suggestion = shownNextMessageSuggestion(isEnabled: isEnabled, isRunning: isRunning) else { return nil }
         text = suggestion
         return suggestion
+    }
+
+    func takeWhenReady(for policy: HarnessComposerInputPolicy, _ take: () -> ComposerSend?) async -> ComposerSend? {
+        guard !isCheckingFiles else { return nil }
+        isCheckingFiles = true
+        defer { isCheckingFiles = false }
+        let submitted = snapshot
+        var ready = submitted
+        do {
+            let checked = try await AttachmentCheck.ready(submission.inputs, for: policy)
+            ready.attachments = Array(checked.filter { if case .text = $0 { false } else { true } }.prefix(submitted.attachments.count))
+        } catch {
+            notice = error.localizedDescription
+            return nil
+        }
+        let typed = snapshot
+        guard typed != submitted else {
+            if attachments != ready.attachments { attachments = ready.attachments }
+            return take()
+        }
+        guard typed.editState == submitted.editState, typed.isBashMode == submitted.isBashMode else { return nil }
+        apply(ready)
+        let sentComments = sendsComments
+        let message = take()
+        let why = notice
+        if message == nil || snapshot == ready {
+            apply(typed)
+        } else {
+            if typed.text != submitted.text { text = typed.text }
+            attachments = typed.attachments.filter { !submitted.attachments.contains($0) }
+            diffComments = (typed.diffComments ?? []).filter { !sentComments || submitted.diffComments?.contains($0) != true }
+            browserComments = (typed.browserComments ?? []).filter {
+                !sentComments || submitted.browserComments?.contains($0) != true
+            }
+        }
+        notice = why
+        return message
     }
 
     var isMessageEmpty: Bool {
@@ -149,6 +201,14 @@ final class TaskComposerDraft {
         request.inputs.removeAll { input in CodexComposerDraft.imageURL(of: input).map(captures.contains) ?? false }
         restore(request)
         keepComments(sent.comments, sent.browserComments)
+    }
+
+    func takeBack(_ message: CodexComposerDraft) -> Bool {
+        if text.trimmingCharacters(in: .whitespacesAndNewlines) == message.text,
+           editState != nil || (!message.isEmpty && submission == message) { return true }
+        guard isMessageEmpty, editState == nil, !isBashMode else { return false }
+        restoreUnsent(message)
+        return true
     }
 
     func keepDiffComments(sentIn text: String, images: [URL] = []) {

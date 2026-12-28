@@ -28,10 +28,7 @@ final class TokenUsageStore {
 
     init(url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        guard sqlite3_open(url.path, &database) == SQLITE_OK else {
-            defer { sqlite3_close(database) }
-            throw Self.error(database)
-        }
+        guard sqlite3_open(url.path, &database) == SQLITE_OK else { throw Self.error(database) }
         try execute("""
             PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, inode INTEGER NOT NULL, offset INTEGER NOT NULL,
@@ -91,6 +88,37 @@ final class TokenUsageStore {
         return rows
     }
 
+    func replaceFiles(with files: [String: FileState]) throws {
+        try execute("BEGIN")
+        do {
+            try execute("DELETE FROM files")
+            try write(files)
+            try execute("COMMIT")
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
+    }
+
+    private func write(_ files: [String: FileState]) throws {
+        try prepared("INSERT OR REPLACE INTO files VALUES(?, ?, ?, ?)") { statement in
+            for (path, state) in files {
+                sqlite3_reset(statement)
+                sqlite3_bind_text(statement, 1, path, -1, Self.transient)
+                sqlite3_bind_int64(statement, 2, Int64(bitPattern: state.inode))
+                sqlite3_bind_int64(statement, 3, Int64(bitPattern: state.offset))
+                if let carry = state.carry {
+                    _ = carry.withUnsafeBytes { buffer in
+                        sqlite3_bind_blob(statement, 4, buffer.baseAddress, Int32(buffer.count), Self.transient)
+                    }
+                } else {
+                    sqlite3_bind_null(statement, 4)
+                }
+                try step(statement)
+            }
+        }
+    }
+
     func apply(rows: [Row], scheduleRows: [ScheduleRow], seen: [(hash: Int64, output: Int64, day: Int)],
                files: [String: FileState]) throws {
         try execute("BEGIN")
@@ -130,22 +158,7 @@ final class TokenUsageStore {
                     try step(statement)
                 }
             }
-            try prepared("INSERT OR REPLACE INTO files VALUES(?, ?, ?, ?)") { statement in
-                for (path, state) in files {
-                    sqlite3_reset(statement)
-                    sqlite3_bind_text(statement, 1, path, -1, Self.transient)
-                    sqlite3_bind_int64(statement, 2, Int64(bitPattern: state.inode))
-                    sqlite3_bind_int64(statement, 3, Int64(bitPattern: state.offset))
-                    if let carry = state.carry {
-                        _ = carry.withUnsafeBytes { buffer in
-                            sqlite3_bind_blob(statement, 4, buffer.baseAddress, Int32(buffer.count), Self.transient)
-                        }
-                    } else {
-                        sqlite3_bind_null(statement, 4)
-                    }
-                    try step(statement)
-                }
-            }
+            try write(files)
             try execute("COMMIT")
         } catch {
             try? execute("ROLLBACK")
@@ -233,8 +246,15 @@ final class TokenUsageStore {
         sqlite3_column_text(statement, column).map { String(cString: $0) } ?? ""
     }
 
+    static func isDamage(_ error: any Error) -> Bool {
+        let error = error as NSError
+        return error.domain == errorDomain && [SQLITE_CORRUPT, SQLITE_NOTADB].contains(Int32(error.code & 0xFF))
+    }
+
+    private static let errorDomain = "TokenUsageStore"
+
     private static func error(_ database: OpaquePointer?) -> NSError {
-        NSError(domain: "TokenUsageStore", code: Int(sqlite3_errcode(database)),
+        NSError(domain: errorDomain, code: Int(sqlite3_errcode(database)),
                 userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(database))])
     }
 }

@@ -38,40 +38,51 @@ final class SurfaceParityLintTests: XCTestCase {
         "Views/Remote/RemoteTaskRail.swift",
         "Views/Remote/RemoteTerminalPane.swift",
         "Views/Remote/RemoteUsageReset.swift",
+        "WinUI/RemoteBrowserPage.swift",
+        "WinUI/RemoteBrowserPane.swift",
         "WinUI/RemoteConnectionBanner.swift",
+        "WinUI/RemoteConnectorDialog.swift",
+        "WinUI/RemoteHostArchivePane.swift",
         "WinUI/RemoteHostDetail.swift",
         "WinUI/RemoteHostFooter.swift",
+        "WinUI/RemoteHostPresence.swift",
+        "WinUI/RemoteHostRail.swift",
+        "WinUI/RemoteHostSettingsPane.swift",
+        "WinUI/RemoteHostTabBar.swift",
+        "WinUI/RemotePageKeys.swift",
+        "WinUI/RemoteRailFeed.swift",
+        "WinUI/RemoteScheduleDesk.swift",
         "WinUI/RemoteSettingsPane.swift"
     ]
 
     private static let desktopProjections = Set([
         "AccountListProjection",
         "BackgroundTasksProjection",
+        "ConnectorSettingsProjection",
         "ComposerSessionOptionsProjection",
         "ConversationFileChangeProjection",
         "NewTaskHomeListsProjection",
         "NotificationApprovalProjection",
         "PermissionRequestPreviewProjection",
+        "RemoteHostSettingsProjection",
+        "RemoteRailProjection",
         "RemoteTaskProjection",
+        "RemoteTaskSettingsProjection",
         "RemoteTurnProjection",
+        "ScheduledTaskDetailProjection",
+        "SessionTitleProjection",
+        "SettingsSectionNavigationProjection",
         "SidebarProjection",
         "SidebarTaskIndicatorProjection",
+        "SidebarWorktreeProjection",
         "TaskAttentionProjection",
         "TaskNavigationProjection",
+        "TaskSurfaceNavigationProjection",
         "TranscriptRecoveryProjection"
     ]).union(windowsPendingProjections)
 
     private static let windowsPendingProjections: Set<String> = [
-        "DeskProjection",
-        "NewTaskModelProjection",
-        "RemoteHostSettingsProjection",
-        "RemoteRailProjection",
-        "RemoteTaskSettingsProjection",
-        "SessionTitleProjection",
-        "SettingsSectionNavigationProjection",
-        "SidebarWorktreeProjection",
-        "TaskSurfaceNavigationProjection",
-        "WindowTabProjection"
+        "NewTaskModelProjection"
     ]
 
     func testNoNewParallelRemoteScreens() throws {
@@ -116,7 +127,11 @@ final class SurfaceParityLintTests: XCTestCase {
 
     private static let windowsCapabilityReads: [DesktopSurface: String] = [
         .sidePanelFiles: "offersFilesPanel",
-        .sidePanelReview: "offersReviewPanel"
+        .sidePanelReview: "offersReviewPanel",
+        .sidePanelTerminal: "offersTerminals",
+        .sidePanelBrowser: "offersBrowserPanel",
+        .schedules: "offersSchedules",
+        .settings: "offersHostSettings"
     ]
 
     func testWindowsRemoteSurfacesReadTheirCapability() throws {

@@ -220,7 +220,7 @@ function Without-Items([string] $link, [string[]] $names) {
 function Copy-PairingLink([string] $previous, [switch] $showing) {
     if (-not $showing) {
         $settingsShown = @(Read-Events | Where-Object { $_ -eq 'showing settings' }).Count
-        if (-not (Wait-For { Select-Item $main 'Settings' } 15)) { Finish 'no Settings item' }
+        if (-not (Wait-For { Invoke-Button $main 'Settings' } 15)) { Finish 'no Settings item' }
         if (-not (Wait-For { @(Read-Events | Where-Object { $_ -eq 'showing settings' }).Count -gt $settingsShown } 10)) { Finish 'settings not shown' }
     }
     if (-not (Wait-For { Select-Section $main 'Remote' } 10)) { Finish 'no Remote section' }
@@ -284,6 +284,7 @@ $summary = [ordered]@{ name = $Name }
 $client = $null
 $eventLog = Join-Path $OutDirectory "$Name-events.log"
 $env:YARDLET_QA_EVENT_LOG = $eventLog
+$env:YARDLET_QA_LOG_CONTENTS = '1'
 $process = Start-Process -FilePath $Executable -WorkingDirectory (Split-Path $Executable) -PassThru `
     -RedirectStandardError (Join-Path $OutDirectory "$Name-stderr.txt") -RedirectStandardOutput (Join-Path $OutDirectory "$Name-stdout.txt")
 $shown = Wait-For { $process.Refresh(); $process.HasExited -or $process.MainWindowHandle -ne [IntPtr]::Zero } 90
@@ -300,7 +301,7 @@ if ($summary.listeningWhileOff) { Finish 'the remote listened while off' }
 $summary.firewall = (Get-NetFirewallProfile | ForEach-Object { "$($_.Name): $($_.Enabled), inbound $($_.DefaultInboundAction)" }) -join '; '
 $summary.networks = (Get-NetConnectionProfile | ForEach-Object { "$($_.InterfaceAlias): $($_.NetworkCategory)" }) -join '; '
 
-if (-not (Wait-For { Select-Item $main 'Settings' } 15)) { Finish 'no Settings item' }
+if (-not (Wait-For { Invoke-Button $main 'Settings' } 15)) { Finish 'no Settings item' }
 if (-not (Wait-For { (Read-Events) -contains 'showing settings' } 10)) { Finish 'settings not shown' }
 if (-not (Wait-For { Select-Section $main 'Remote' } 10)) { Finish 'no Remote section' }
 if (-not (Wait-For { Find-Toggle } 10)) { Finish 'no remote switch' }
@@ -349,7 +350,7 @@ $relayed = Run-Phone 'relay' (Without-Items $relayLink @('h')) $RelayMessage
 if ($relayed -notlike '*Phone: connected through relay*') { Finish 'the phone did not connect through the relay' }
 
 $shownBefore = @(Read-Events | Where-Object { $_ -eq 'showing settings' }).Count
-if (-not (Wait-For { Select-Item $main 'Settings' } 15)) { Finish 'no Settings item' }
+if (-not (Wait-For { Invoke-Button $main 'Settings' } 15)) { Finish 'no Settings item' }
 if (-not (Wait-For { @(Read-Events | Where-Object { $_ -eq 'showing settings' }).Count -gt $shownBefore } 10)) { Finish 'settings not shown again' }
 if (-not (Wait-For { Select-Section $main 'Remote' } 10)) { Finish 'no Remote section' }
 $devices = Wait-For { Read-Events | Where-Object { $_ -like 'remote host devices: *Fixture phone*Fixture phone*' } | Select-Object -Last 1 } 15

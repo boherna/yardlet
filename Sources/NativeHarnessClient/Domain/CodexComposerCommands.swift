@@ -146,10 +146,13 @@ enum CodexComposerCommands {
             return context.skills.first { $0.enabled && Self.skillName($0) == skillName }
                 .map { .skill(name: skillName, path: $0.path) }
         }
-        let fixed: [CodexComposerCommand] = [.compact, .codeReview, .fork, .newChat, .rename, .pin, .archive,
-                                             .model, .reasoning, .planMode, .initialize, .sideChat, .status]
         return fixed.first { $0.name == name }
     }
+
+    private static let fixed: [CodexComposerCommand] = [.compact, .codeReview, .fork, .newChat, .rename, .pin, .archive,
+                                                        .model, .reasoning, .planMode, .initialize, .sideChat, .status]
+
+    static let neverText = Set(fixed.map(\.name)).subtracting([CodexComposerCommand.compact.name])
 
     static func skillName(_ skill: CodexSkillSummary) -> String {
         String(skill.name.map { $0.isWhitespace || $0 == "/" ? "-" : $0 })
@@ -161,14 +164,12 @@ enum CodexComposerCommands {
     }
 
     static func isInsideGitRepository(_ url: URL) -> Bool {
-        var current = url.standardizedFileURL
-        for _ in 0..<64 {
+        var folder: URL? = url.standardizedFileURL
+        while let current = folder {
             if FileManager.default.fileExists(atPath: current.appending(path: ".git").path(percentEncoded: false)) {
                 return true
             }
-            let parent = current.deletingLastPathComponent()
-            if parent.path(percentEncoded: false) == current.path(percentEncoded: false) { return false }
-            current = parent
+            folder = current.parentFolder
         }
         return false
     }

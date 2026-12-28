@@ -4,6 +4,27 @@ import YardletRemote
 
 enum MailAttachmentDownload {
     static let maximumBytes = 25 * 1024 * 1024
+    private static let folderPrefix = "yardlet-mail-"
+
+    static func folderName(taskID: UUID, id: UUID = UUID()) -> String { "\(folderPrefix)\(taskID.uuidString)-\(id.uuidString)" }
+
+    static func isFolderName(_ name: String) -> Bool {
+        guard name.hasPrefix(folderPrefix) else { return false }
+        let ids = name.dropFirst(folderPrefix.count)
+        guard let task = UUID(uuidString: String(ids.prefix(36))), let id = UUID(uuidString: String(ids.suffix(36))) else {
+            return false
+        }
+        return name == folderName(taskID: task, id: id)
+    }
+
+    static func safeName(_ filename: String) -> String {
+        let leaf = filename.split { $0 == "/" || $0 == "\\" }.last.map(String.init) ?? ""
+        let cleaned = leaf.components(separatedBy: CharacterSet(charactersIn: ":*?\"<>|")).joined(separator: "_")
+        var name = RemoteFileDownload.safeName(cleaned).trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        if name.isEmpty { name = "attachment" }
+        if PathRules.isReadAsAnotherNameOnWindows(name) { name = "attachment-" + name }
+        return name
+    }
 
     static func save(_ data: Data, filename: String, mimeType: String, taskID: UUID) throws -> ToolJSON {
         guard data.count <= maximumBytes else {
@@ -11,22 +32,19 @@ enum MailAttachmentDownload {
         }
         try Task.checkCancellation()
         let manager = FileManager.default
-        let folder = manager.temporaryDirectory.appending(component: "yardlet-mail-\(taskID.uuidString)-\(UUID().uuidString)",
-                                                          directoryHint: .isDirectory)
+        let folder = manager.temporaryDirectory.appending(component: folderName(taskID: taskID), directoryHint: .isDirectory)
         #if os(Windows)
         try manager.createDirectory(at: folder, withIntermediateDirectories: false)
         #else
         try manager.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         #endif
         do {
-            let leaf = filename.split { $0 == "/" || $0 == "\\" }.last.map(String.init) ?? ""
-            let cleaned = leaf.components(separatedBy: CharacterSet(charactersIn: ":*?\"<>|")).joined(separator: "_")
-            var name = RemoteFileDownload.safeName(cleaned).trimmingCharacters(in: CharacterSet(charactersIn: ". "))
-            if name.isEmpty { name = "attachment" }
-            if PathRules.isReadAsAnotherNameOnWindows(name) { name = "attachment-" + name }
+            let name = safeName(filename)
             let url = folder.appending(component: name, directoryHint: .notDirectory)
             try data.write(to: url, options: .withoutOverwriting)
-            #if !os(Windows)
+            #if os(Windows)
+            DownloadMark.set(on: url)
+            #else
             try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.nativePath)
             #endif
             return .object(["path": .string(url.nativePath), "filename": .string(name), "size": .integer(Int64(data.count)),

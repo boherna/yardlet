@@ -13,6 +13,7 @@ extension AppModel {
                 self.followTokenUsage(defaults: watched)
             }
         }
+        connections.onAccountsChange = { [weak self] in self?.followTokenUsage(defaults: watched) }
         followTokenUsage(defaults: defaults)
     }
 
@@ -24,17 +25,17 @@ extension AppModel {
 
     func tokenUsageRoots() -> TokenUsageLedger.Roots {
         let home = FileManager.default.homeDirectoryForCurrentUser
-        func folders(_ harness: HarnessKind, _ defaultHome: String, _ child: String) -> [URL] {
-            ([home.appending(path: defaultHome)] + connections.connections(for: harness).compactMap {
+        let openCode = home.appending(path: ".local/share/opencode", directoryHint: .isDirectory)
+        func folders(_ harness: HarnessKind, _ defaultHome: URL, _ child: String) -> [URL] {
+            ([defaultHome] + connections.connections(for: harness).compactMap {
                 $0.homePath.map { URL(filePath: $0, directoryHint: .isDirectory) }
             }).map { $0.appending(path: child, directoryHint: .isDirectory) }
         }
-        return TokenUsageLedger.Roots(claude: folders(.claudeCode, ".claude", "projects"),
-                                      codex: folders(.codex, ".codex", "sessions"),
+        return TokenUsageLedger.Roots(claude: folders(.claudeCode, connections.claudeDefaultHome, "projects"),
+                                      codex: folders(.codex, connections.codexDefaultHome, "sessions"),
                                       antigravity: [AntigravityConversationStore.live.root.appending(path: "brain", directoryHint: .isDirectory)],
-                                      openCode: [home.appending(path: ".local/share/opencode", directoryHint: .isDirectory)]
-                                          + folders(.openCode, ".local/share/opencode", "data/opencode").dropFirst(),
-                                      grok: folders(.grokBuild, ".grok", "logs"))
+                                      openCode: [openCode] + folders(.openCode, openCode, "data/opencode").dropFirst(),
+                                      grok: folders(.grokBuild, home.appending(path: ".grok"), "logs"))
     }
 
     func tokenUsageAttribution(for sessions: Set<String>) -> TokenUsageLedger.Attribution {
@@ -77,6 +78,11 @@ extension AppModel {
             return TokenUsageLimitLine(id: account.id, account: account.name, address: account.address,
                                        harness: account.harness, windows: account.metrics, runsOutAt: runsOutAt)
         }
+    }
+
+    var tokenUsageLimitsCheckedAt: Date? {
+        MenuBarMenuProjection.limitAccounts(choices: connections.menuBarUsageChoices(for: HarnessCatalog.builtIns.map(\.id)))
+            .compactMap(\.checkedAt).max()
     }
 
     func tokenUsage(ofSchedule id: UUID) -> TokenUsageAmount? {
@@ -166,10 +172,9 @@ final class TokenUsageNames {
         if let known = folderProjects[folder] { return known }
         var project: Project?
         if !folder.isEmpty {
-            let url = URL(filePath: folder, directoryHint: .isDirectory).standardizedFileURL
-            if url.path != "/" {
-                project = ProjectProjection.project(containingRoot: url, in: projects)
-                    ?? self.project(containing: url.deletingLastPathComponent().path)
+            let url = URL(filePath: folder, directoryHint: .isDirectory)
+            if let parent = url.parentFolder {
+                project = ProjectProjection.project(containingRoot: url, in: projects) ?? self.project(containing: parent.path)
             }
         }
         folderProjects[folder] = .some(project)

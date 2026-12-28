@@ -41,7 +41,8 @@ public final class RemoteClientSocket: @unchecked Sendable {
     private var onClose: (@Sendable (Closing) -> Void)?
     private var early: [Data] = []
     private var earlyClose: Closing?
-    private var received = Date()
+    private var received = RemoteMoment()
+    private var progressed = RemoteMoment()
 
     private init(task: RemoteClientWebSocket, sender: RemoteNoiseCipher, receiver: RemoteNoiseCipher) {
         self.task = task
@@ -95,7 +96,7 @@ public final class RemoteClientSocket: @unchecked Sendable {
         } catch let failure as Failure {
             throw failure
         } catch {
-            let code = task.closeCode == .invalid ? nil : task.closeCode.rawValue
+            let code = task.closeNumber
             task.cancel(with: .normalClosure, reason: nil)
             throw Failure(error.localizedDescription, closeCode: code)
         }
@@ -112,7 +113,11 @@ public final class RemoteClientSocket: @unchecked Sendable {
         if let close { onClose(close) }
     }
 
-    public var lastReceived: Date { lock.withLock { received } }
+    var lastReceived: RemoteMoment { lock.withLock { received } }
+
+    func isGettingThrough(within seconds: TimeInterval) -> Bool {
+        lock.withLock { isSending && progressed.secondsAwake < seconds }
+    }
 
     public func send(_ message: Data) {
         let start = lock.withLock { () -> Bool in
@@ -122,6 +127,7 @@ public final class RemoteClientSocket: @unchecked Sendable {
             outbox += frames
             guard !isSending else { return false }
             isSending = true
+            progressed = RemoteMoment()
             return true
         }
         if start { sendNext() }
@@ -151,6 +157,7 @@ public final class RemoteClientSocket: @unchecked Sendable {
             if let error {
                 self.end(reason: error.localizedDescription)
             } else {
+                self.lock.withLock { self.progressed = RemoteMoment() }
                 self.sendNext()
             }
         }
@@ -165,7 +172,7 @@ public final class RemoteClientSocket: @unchecked Sendable {
                 let outcome: RemoteFramePieces.Outcome
                 do {
                     outcome = try self.lock.withLock { () throws -> RemoteFramePieces.Outcome in
-                        self.received = Date()
+                        self.received = RemoteMoment()
                         return try self.pieces.add(piece) { frame in
                             var receiver = self.receiver
                             do {
@@ -215,7 +222,7 @@ public final class RemoteClientSocket: @unchecked Sendable {
             closed = true
             outbox = []
         }
-        let code = task.closeCode == .invalid ? nil : task.closeCode.rawValue
+        let code = task.closeNumber
         finish(Closing(code: code, reason: reason))
     }
 

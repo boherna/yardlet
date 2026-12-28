@@ -44,26 +44,33 @@ enum CodexUserInput: Codable, Equatable, Sendable {
             )
         case "localImage":
             self = .localImage(
-                try Self.decode(URL.self, from: object["path"]),
+                try Self.decodePlace(from: object["path"]),
                 detail: try Self.decodeIfPresent(CodexImageDetail.self, from: object["detail"])
             )
         case "audio":
             self = .audio(try Self.decode(URL.self, from: object["url"]))
         case "localAudio":
-            self = .localAudio(try Self.decode(URL.self, from: object["path"]))
+            self = .localAudio(try Self.decodePlace(from: object["path"]))
         case "skill":
             self = .skill(
                 name: try Self.decode(String.self, from: object["name"]),
-                path: try Self.decode(URL.self, from: object["path"])
+                path: try Self.decodePlace(from: object["path"])
             )
         case "mention":
             self = .mention(
                 name: try Self.decode(String.self, from: object["name"]),
-                path: try Self.decode(URL.self, from: object["path"])
+                path: try Self.decodePlace(from: object["path"])
             )
         default:
             self = .unknown(raw)
         }
+    }
+
+    private static func decodePlace(from value: JSONValue?) throws -> URL {
+        if PathRules.current.isWindows, let path = value?.stringValue, PathRules.current.isAbsolute(path) {
+            return URL(filePath: path)
+        }
+        return try decode(URL.self, from: value)
     }
 
     private static func decode<T: Decodable>(_ type: T.Type, from value: JSONValue?) throws -> T {
@@ -144,18 +151,18 @@ enum CodexUserInput: Codable, Equatable, Sendable {
         case let .audio(url):
             return .object(["type": .string("audio"), "url": .string(url.absoluteString)])
         case let .localAudio(url):
-            return .object(["type": .string("localAudio"), "path": .string(url.path(percentEncoded: false))])
+            return .object(["type": .string("localAudio"), "path": .string(url.programPath)])
         case let .skill(name, path):
             return .object([
                 "type": .string("skill"),
                 "name": .string(name),
-                "path": .string(path.path(percentEncoded: false))
+                "path": .string(path.programPath)
             ])
         case let .mention(name, path):
             return .object([
                 "type": .string("mention"),
                 "name": .string(name),
-                "path": .string(path.path(percentEncoded: false))
+                "path": .string(path.programPath)
             ])
         case let .unknown(raw):
             return raw
@@ -172,7 +179,7 @@ enum CodexUserInput: Codable, Equatable, Sendable {
             "type": .string(type),
             urlKey: .string(
                 type == "localImage"
-                    ? url.path(percentEncoded: false)
+                    ? url.programPath
                     : url.absoluteString
             )
         ]
@@ -254,7 +261,7 @@ enum CodexRemoteAttachmentKind: Equatable, Sendable {
 extension CodexUserInput {
     static func localAttachmentKind(for url: URL) -> CodexLocalAttachmentKind {
         switch url.pathExtension.lowercased() {
-        case "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "tif", "tiff":
+        case "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "tif", "tiff", "bmp":
             return .image
         case "wav", "mp3", "m4a", "aac", "flac", "ogg":
             return .audio
@@ -278,7 +285,7 @@ extension CodexUserInput {
         let standardizedURL = url.standardizedFileURL
         guard standardizedURL.isFileURL else { return nil }
         let name = standardizedURL.lastPathComponent.isEmpty
-            ? standardizedURL.path(percentEncoded: false)
+            ? standardizedURL.programPath
             : standardizedURL.lastPathComponent
         guard !name.isEmpty else { return nil }
         return .mention(name: name, path: standardizedURL)
@@ -512,6 +519,11 @@ struct UserDefaultsCodexTimelineItemRepository: CodexTimelineItemRepository {
 
 struct FileCodexTimelineItemRepository: CodexTimelineItemRepository {
     let directoryURL: URL
+    private let encoded = CodexEncodedCards()
+
+    init(directoryURL: URL) {
+        self.directoryURL = directoryURL
+    }
 
     static func live(
         homeURL: URL = FileManager.default.homeDirectoryForCurrentUser
@@ -522,19 +534,19 @@ struct FileCodexTimelineItemRepository: CodexTimelineItemRepository {
     }
 
     func load(for sessionID: UUID) -> [CodexPersistedTimelineItem] {
-        guard let data = try? Data(contentsOf: fileURL(for: sessionID)) else { return [] }
-        return (try? JSONDecoder().decode([CodexPersistedTimelineItem].self, from: data)) ?? []
+        (try? StateFile.readOrSetAside(fileURL(for: sessionID)) {
+            try JSONDecoder().decode([CodexPersistedTimelineItem].self, from: $0)
+        }) ?? []
     }
 
     func save(_ items: [CodexPersistedTimelineItem], for sessionID: UUID) {
-        guard let data = try? JSONEncoder().encode(items) else { return }
+        guard let data = try? encoded.file(of: items, for: sessionID) else { return }
         write(data, for: sessionID)
     }
 
     func remove(for sessionID: UUID) {
-        let url = fileURL(for: sessionID)
-        guard FileManager.default.fileExists(atPath: url.path(percentEncoded: false)) else { return }
-        try? FileManager.default.removeItem(at: url)
+        encoded.forget(sessionID)
+        try? StateFile.remove(fileURL(for: sessionID))
     }
 
     func moveCards(from legacy: UserDefaultsCodexTimelineItemRepository) {
@@ -550,13 +562,7 @@ struct FileCodexTimelineItemRepository: CodexTimelineItemRepository {
 
     @discardableResult
     private func write(_ data: Data, for sessionID: UUID) -> Bool {
-        do {
-            try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
-            try data.write(to: fileURL(for: sessionID), options: .atomic)
-            return true
-        } catch {
-            return false
-        }
+        (try? StateFile.write(data, to: fileURL(for: sessionID))) != nil
     }
 
     private func fileURL(for sessionID: UUID) -> URL {

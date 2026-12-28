@@ -5,6 +5,31 @@ struct ClaudeRawFrame: Equatable, Sendable {
     let data: Data
 }
 
+struct ClaudeSessionNotFound: LocalizedError, Equatable, Sendable {
+    let providerSessionID: String
+    let providerMessage: String
+
+    static var notice: String {
+        L10n.string(
+            "Claude Code could not find this saved conversation, so it cannot continue here. Start a new task to continue."
+        )
+    }
+
+    var errorDescription: String? {
+        providerMessage.isEmpty ? Self.notice : "\(Self.notice)\n\n\(providerMessage)"
+    }
+
+    static func explains(_ message: String) -> Bool {
+        message.contains("No conversation found with session ID")
+    }
+
+    static func explains(_ error: any Error) -> Bool {
+        if error is Self { return true }
+        let message = error.localizedDescription
+        return explains(message) || message.contains(Self.notice)
+    }
+}
+
 struct ClaudeLaunchConfiguration: Equatable, Sendable {
     let providerSessionID: String
     let workspaceURL: URL
@@ -690,7 +715,7 @@ enum ClaudeProtocol {
             guard let path = input["file_path"]?.stringValue,
                   let content = input["content"]?.stringValue else { return nil }
             return .write(path: path, content: PermissionPreviewText(bounding: content))
-        case "Bash":
+        case "Bash", "PowerShell":
             guard let command = input["command"]?.stringValue, !command.isEmpty else { return nil }
             let description = input["description"]?.stringValue
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -964,11 +989,7 @@ struct ClaudeEventProjector: Sendable {
     }
 
     static func unsigned(_ value: JSONValue?) -> UInt64? {
-        guard let number = value?.doubleValue,
-              number.isFinite,
-              number >= 0,
-              number <= Double(UInt64.max) else { return nil }
-        return UInt64(number)
+        value?.unsignedCount.map { min($0, 1 << 50) }
     }
 
     static func rateLimit(from info: JSONValue?) -> HarnessRateLimit? {
@@ -1125,6 +1146,7 @@ struct ClaudeEventProjector: Sendable {
 
     static let toolInputFields: [String: [String]] = [
         "Bash": ["command", "description", "timeout", "run_in_background"],
+        "PowerShell": ["command", "description", "timeout", "run_in_background"],
         "Read": ["file_path", "offset", "limit", "pages"],
         "Write": ["file_path", "content"],
         "Edit": ["file_path", "old_string", "new_string", "replace_all"],

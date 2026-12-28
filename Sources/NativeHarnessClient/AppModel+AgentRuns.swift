@@ -17,6 +17,10 @@ extension AppModel {
         case let .success(value): harness = value
         case let .failure(error): return error.result("Not started")
         }
+        let stops = sessionTools.stops(of: caller.hostTaskID)
+        guard mayStartAgentRun(for: caller, stops: stops) else {
+            return .failure("Not started: the task that asked for it was stopped or is gone.", .refused, retry: .no)
+        }
         guard case let .bool(clean) = arguments["clean"] ?? .bool(false) else {
             return .failure("Not started: clean must be a boolean.", .invalidArguments, retry: .withChanges)
         }
@@ -75,6 +79,9 @@ extension AppModel {
         case let .success(value): account = value
         case let .failure(error): return error.result("Not started")
         }
+        guard mayStartAgentRun(for: caller, stops: stops) else {
+            return .failure("Not started: the task that asked for it was stopped or is gone.", .refused, retry: .no)
+        }
         let model = arguments["model"]?.stringValue?.trimmingCharacters(in: .whitespaces)
         let run = AgentRun(callerID: caller.id, hostTaskID: caller.hostTaskID, harness: harness,
                            model: model?.isEmpty == false ? model : nil, prompt: prompt, workspaceURL: folder,
@@ -87,6 +94,7 @@ extension AppModel {
         defer { run.waitingCalls -= 1 }
         run.state = .queued
         sessionTools.add(run)
+        sessionTools.noteRunning(run)
         sessionTools.noteStarted(run.id, by: caller.id)
         guard admitSessionToolStart(run.id, callerID: caller.id) else {
             sessionTools.enqueue(SessionToolCenter.QueuedStart(id: run.id, callerID: caller.id, firstMessage: nil) {
@@ -99,8 +107,8 @@ extension AppModel {
                 }
             })
             if background {
-                return .text("Queued agent \(run.id.uuidString) on \(harness.displayName); it starts when there is "
-                    + "room. wait_tasks with this id waits for it.\n" + account.toolLines)
+                return .text(ConversationAgentRunProjection.queuedLabel + "\(run.id.uuidString) on \(harness.displayName); "
+                    + "it starts when there is room. wait_tasks with this id waits for it.\n" + account.toolLines)
             }
             return .text(await agentRunAnswer(run, caller: caller))
         }
@@ -112,10 +120,17 @@ extension AppModel {
             return .error("Not started: \(error.localizedDescription)")
         }
         if background, !run.state.isFinished {
-            return .text("Started agent \(run.id.uuidString) on \(harness.displayName). wait_tasks with this id "
-                + "returns its answer.\n" + account.toolLines)
+            return .text(ConversationAgentRunProjection.startedLabel + "\(run.id.uuidString) on \(harness.displayName). "
+                + "wait_tasks with this id returns its answer.\n" + account.toolLines)
         }
         return .text(await agentRunAnswer(run, caller: caller))
+    }
+
+    private func mayStartAgentRun(for caller: SessionToolCaller, stops: Int) -> Bool {
+        let host = caller.hostTaskID
+        guard store.sessions.contains(where: { $0.id == host }), sessionTools.run(caller.id)?.state.isFinished != true,
+              sessionTools.stops(of: host) == stops else { return false }
+        return !continuations.stoppedByPerson.contains(host) || (caller.id != host && !isRunning(host))
     }
 
     private func agentRunAnswer(_ run: AgentRun, caller: SessionToolCaller) async -> String {
@@ -163,15 +178,7 @@ extension AppModel {
         guard let value = value?.trimmingCharacters(in: .whitespaces), !value.isEmpty else {
             return .success(caller.workspaceURL)
         }
-        let expanded = NSString(string: value).expandingTildeInPath
-        let folder = PathRules.current.url(for: expanded, in: caller.workspaceURL, directoryHint: .isDirectory)
-            .standardizedFileURL
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: folder.path(percentEncoded: false), isDirectory: &isDirectory),
-              isDirectory.boolValue else {
-            return .failure(SessionToolError(message: "no folder at \(value)."))
-        }
-        return .success(folder)
+        return sessionToolFolder(value, caller: caller)
     }
 
     static func folder(_ folder: URL, isInside root: URL) -> Bool {
@@ -191,7 +198,9 @@ extension AppModel {
         try connection?.validate(for: run.harness)
         let adapter = await registry.adapter(for: run.harness, executableURL: runtime,
                                              environmentScope: .native, connection: connection)
+        guard run.state == .starting else { return }
         _ = try await adapter.probeRuntime()
+        guard run.state == .starting else { return }
         if let launch = adapter as? any HarnessLaunchOptionConfiguring {
             var launchOptions = options
             if run.harness == .claudeCode { launchOptions[ClaudeLaunchOption.nextMessageSuggestions] = ClaudeLaunchOption.off }
@@ -202,6 +211,7 @@ extension AppModel {
             let scope = await connectorScope(for: SessionRecord(
                 id: run.id, harness: run.harness, workspaceURL: run.workspaceURL, runtimeExecutableURL: runtime,
                 title: run.label, connection: connection))
+            guard run.state == .starting else { return }
             let server = agentTools?.agentToolServer(for: run.id, workspaceRoots: [run.workspaceURL],
                                                      connectorScope: scope)
             await configurable.setAgentToolServer(server, for: run.id)
@@ -223,8 +233,10 @@ extension AppModel {
                 throw SessionToolError(message: "\(run.harness.displayName) cannot start a clean session.")
             }
         }
+        guard run.state == .starting else { return }
         let handle = try await adapter.createSession(
             CreateHarnessSessionRequest(localSessionID: run.id, workspaceURL: run.workspaceURL, initialPrompt: nil))
+        guard run.state == .starting else { return await adapter.close(handle) }
         run.adapter = adapter
         run.handle = handle
         if run.harness == .antigravityCLI { sessionTools.noteAntigravityConversation(handle.providerSessionID, of: run) }
@@ -243,6 +255,7 @@ extension AppModel {
             _ = try await provider.selectModel(selection, for: handle)
         } else if !options.isEmpty, run.harness != .claudeCode, let provider = adapter as? any ProviderCapabilityProviding {
             for (key, value) in options.sorted(by: { $0.key < $1.key }) {
+                guard run.state == .starting else { return }
                 do {
                     _ = try await provider.setProviderOption(id: key, value: value, in: handle)
                 } catch where key == ClaudeLaunchOption.model {
@@ -250,7 +263,9 @@ extension AppModel {
                 }
             }
         }
+        guard run.state == .starting else { return }
         let events = await adapter.events(for: handle)
+        guard run.state == .starting else { return }
         run.consumers.append(Task { [weak self, weak run] in
             for await envelope in events {
                 guard let self, let run else { return }
@@ -261,6 +276,7 @@ extension AppModel {
         })
         if let codex = adapter as? any CodexPresentationProviding {
             let states = try await codex.presentationStates(for: handle)
+            guard run.state == .starting else { return }
             run.consumers.append(Task { [weak self, weak run] in
                 for await state in states {
                     guard let self, let run else { return }
@@ -456,6 +472,7 @@ extension AppModel {
         run.codexTurnBaseline = run.harness == .codex ? run.codexState?.thread?.turns.count ?? 0 : nil
         run.awaitsNextTranscriptTurn = run.harness != .codex
         run.state = .queued
+        sessionTools.noteRunning(run)
         guard admitSessionToolStart(run.id, callerID: run.callerID) else {
             sessionTools.enqueue(SessionToolCenter.QueuedStart(id: run.id, callerID: run.callerID, firstMessage: nil) {
                 [weak self, weak run] _ in
@@ -643,6 +660,7 @@ extension AppModel {
             }
             run.builder.resolvePermission(id: requestID, decision: decision)
             if run.state == .waitingForApproval, run.pendingRequests.isEmpty { run.state = .running }
+        } catch is HarnessRequestAlreadyAnswered {
         } catch {
             run.lastError = error.localizedDescription
         }
@@ -659,6 +677,7 @@ extension AppModel {
                CodexTaskReducer().resolveServerRequest(id: requestID, response: result, in: &state) {
                 run.codexState = state
             }
+        } catch is HarnessRequestAlreadyAnswered {
         } catch {
             run.lastError = error.localizedDescription
         }
@@ -669,7 +688,9 @@ extension AppModel {
     func stopAgentRun(_ run: AgentRun) async {
         closeIdleAgentRun(run)
         guard !run.state.isFinished else { return }
-        if let adapter = run.adapter, let handle = run.handle { try? await adapter.interrupt(handle) }
+        if run.state == .running || run.state == .waitingForApproval, let adapter = run.adapter, let handle = run.handle {
+            try? await adapter.interrupt(handle)
+        }
         finishAgentRun(run, state: .stopped)
     }
 
@@ -686,6 +707,8 @@ extension AppModel {
         let state = refusal.map { AgentRun.State.failed(Self.heldMessagesRefusal($0.reason)) } ?? proposed
         let staysOpen = canStayOpen && refusal?.closes != true
         let continues = staysOpen && !held.isEmpty && refusal == nil
+        let willNotify = !continues && run.notifiesCaller && run.waitingCalls == 0 && state != .interrupted
+        if willNotify { sessionTools.beginAgentRunDelivery(run.id, forHost: run.hostTaskID) }
         run.state = state
         run.answer = run.latestAnswer ?? run.lastWords ?? run.answer
         run.finishTranscript(run.entries)
@@ -693,8 +716,11 @@ extension AppModel {
         run.stopAwaitingSteeredTurn()
         run.steerTakenAtTurnEnd = false
         run.isStartingTurn = false
+        agentTools?.taskTurnEnded(run.id, keepsBrowserHandoffs: false)
+        takeBackBrowserTabs(of: run)
         if !staysOpen { closeAgentRunSession(run) }
         if !run.isEvaluationJudge {
+            sessionTools.noteEnded(run.id)
             sessionTools.keep(run)
             if started, !run.recordedForEvaluation {
                 run.recordedForEvaluation = true
@@ -709,12 +735,20 @@ extension AppModel {
             return
         }
         if staysOpen { keepAgentRunIdle(run) }
-        notifyAgentRunCaller(run)
+        notifyAgentRunCaller(run, reservedDelivery: willNotify)
     }
 
-    private func notifyAgentRunCaller(_ run: AgentRun) {
-        guard run.notifiesCaller, run.waitingCalls == 0, run.state != .interrupted else { return }
-        Task { await notifyCaller(of: run.id, hostTaskID: run.hostTaskID) }
+    private func notifyAgentRunCaller(_ run: AgentRun, reservedDelivery: Bool = false) {
+        let shouldNotify = reservedDelivery || (run.notifiesCaller && run.waitingCalls == 0 && run.state != .interrupted)
+        guard shouldNotify else { return }
+        if !reservedDelivery { sessionTools.beginAgentRunDelivery(run.id, forHost: run.hostTaskID) }
+        Task {
+            defer {
+                sessionTools.endAgentRunDelivery(run.id, forHost: run.hostTaskID)
+                taskMayHaveSettled(run.hostTaskID)
+            }
+            await notifyCaller(of: run.id, hostTaskID: run.hostTaskID)
+        }
     }
 
     private func closeAgentRunSession(_ run: AgentRun) {
@@ -724,11 +758,13 @@ extension AppModel {
         for consumer in run.consumers { consumer.cancel() }
         run.consumers = []
         agentTools?.releaseAgentTools(for: run.id)
+        if taskWorkspaces.loadedState(for: run.id) != nil { taskWorkspaces.remove(for: run.id) }
         if let adapter = run.adapter, let handle = run.handle {
             Task { await adapter.close(handle) }
         }
         run.adapter = nil
         run.handle = nil
+        Task { sessionTools.letGo(of: run) }
     }
 
     private func keepAgentRunIdle(_ run: AgentRun) {
@@ -768,7 +804,8 @@ extension AppModel {
         for interrupted in sessionTools.takeInterrupted() {
             guard sessionTools.run(interrupted.id) == nil,
                   store.sessions.contains(where: { $0.id == interrupted.hostTaskID }),
-                  let kept = sessionTools.keptRun(interrupted.id, hostTaskID: interrupted.hostTaskID) else { continue }
+                  let kept = sessionTools.keptRun(interrupted.id, hostTaskID: interrupted.hostTaskID),
+                  kept.wasCutOff else { continue }
             let run = AgentRun(id: kept.id, callerID: kept.callerID, hostTaskID: interrupted.hostTaskID,
                                harness: HarnessKind(rawValue: kept.harness), model: kept.model, prompt: kept.prompt,
                                workspaceURL: URL(filePath: kept.workspacePath, directoryHint: .isDirectory),
@@ -777,8 +814,14 @@ extension AppModel {
             run.answer = kept.answer
             run.finishTranscript(kept.entries)
             sessionTools.add(run)
+            if kept.state != run.state.word {
+                sessionTools.keep(run, codexTurns: kept.codexTurns)
+            } else if sessionTools.letsGoOfFinishedRuns {
+                run.letGoOfTranscript()
+            }
             if interrupted.tellsCaller { waitedFor.append(interrupted) }
         }
+        sessionTools.noteInterrupted(waitedFor)
         return waitedFor
     }
 

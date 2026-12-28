@@ -40,6 +40,11 @@ struct BrowserAgentKeyPress: Equatable {
         key.text.map { $0 != "\r" } ?? false || macEditingCommands.contains { $0.hasPrefix("paste") }
     }
 
+    func pastes(usesMacEditingCommands: Bool) -> Bool {
+        guard !usesMacEditingCommands else { return macEditingCommands.contains { $0.hasPrefix("paste") } }
+        return modifiers.contains(.control) && key.code == "KeyV" || modifiers.contains(.shift) && key.code == "Insert"
+    }
+
     private static let aliases: [String: String] = [
         "Esc": "Escape", "Return": "Enter", "Up": "ArrowUp", "Down": "ArrowDown", "Left": "ArrowLeft",
         "Right": "ArrowRight", "Del": "Delete", "Spacebar": "Space"
@@ -84,7 +89,7 @@ struct BrowserAgentKeyPress: Equatable {
         ")": ("Digit0", 48, true)
     ]
 
-    static func parse(_ text: String) -> BrowserAgentKeyPress? {
+    static func parse(_ text: String, usesMacEditingCommands: Bool = true) -> BrowserAgentKeyPress? {
         guard !text.isEmpty else { return nil }
         var parts = text.count > 1 && text.hasSuffix("++")
             ? text.dropLast(2).split(separator: "+", omittingEmptySubsequences: false).map(String.init) + ["+"]
@@ -93,7 +98,7 @@ struct BrowserAgentKeyPress: Equatable {
         guard let keyName = parts.popLast(), !keyName.isEmpty else { return nil }
         var modifiers: [Modifier] = []
         for part in parts {
-            let name = part.lowercased() == "controlormeta" ? "meta" : part.lowercased()
+            let name = part.lowercased() == "controlormeta" ? (usesMacEditingCommands ? "meta" : "control") : part.lowercased()
             guard let modifier = modifierNames[name] else { return nil }
             if !modifiers.contains(modifier) { modifiers.append(modifier) }
         }
@@ -172,6 +177,7 @@ struct BrowserAgentKeyPress: Equatable {
         "Backspace": ["deleteBackward"],
         "Delete": ["deleteForward"],
         "Alt+Backspace": ["deleteWordBackward"],
+        "Alt+Delete": ["deleteWordForward"],
         "Meta+Backspace": ["deleteToBeginningOfLine"],
         "ArrowLeft": ["moveLeft"],
         "ArrowRight": ["moveRight"],
@@ -187,6 +193,12 @@ struct BrowserAgentKeyPress: Equatable {
         "Meta+ArrowRight": ["moveToRightEndOfLine"],
         "Meta+ArrowUp": ["moveToBeginningOfDocument"],
         "Meta+ArrowDown": ["moveToEndOfDocument"],
+        "Shift+Alt+ArrowLeft": ["moveWordLeftAndModifySelection"],
+        "Shift+Alt+ArrowRight": ["moveWordRightAndModifySelection"],
+        "Shift+Meta+ArrowLeft": ["moveToLeftEndOfLineAndModifySelection"],
+        "Shift+Meta+ArrowRight": ["moveToRightEndOfLineAndModifySelection"],
+        "Shift+Meta+ArrowUp": ["moveToBeginningOfDocumentAndModifySelection"],
+        "Shift+Meta+ArrowDown": ["moveToEndOfDocumentAndModifySelection"],
         "Home": ["scrollToBeginningOfDocument"],
         "End": ["scrollToEndOfDocument"],
         "PageUp": ["scrollPageUp"],

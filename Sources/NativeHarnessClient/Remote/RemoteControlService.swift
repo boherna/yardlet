@@ -71,8 +71,10 @@ final class RemoteControlService {
     @ObservationIgnored private var secureListener: (any RemoteDirectListening)?
     @ObservationIgnored private var relayClient: RemoteRelayClient?
     @ObservationIgnored private var accountGeneration = UUID()
+    @ObservationIgnored private var missedAccount = false
     @ObservationIgnored private let accountToken: any RemoteSecretStoring
     @ObservationIgnored private let openInBrowser: @MainActor (URL) -> Bool
+    @ObservationIgnored var openSettings: (() -> Void)?
     @ObservationIgnored private var browserSignIn: BrowserSignIn?
     @ObservationIgnored private var stopWatchingNetwork: (() -> Void)?
     @ObservationIgnored private var started = false
@@ -84,6 +86,9 @@ final class RemoteControlService {
     @ObservationIgnored private let isOnPower: @MainActor () -> Bool
     @ObservationIgnored private var releaseAwake: (() -> Void)?
     @ObservationIgnored private var powerCheck: Timer?
+    @ObservationIgnored private var reachCheck: Task<Void, Never>?
+    @ObservationIgnored private var reachNotices = 0
+    private static let reachSettling: Duration = .milliseconds(500)
 
     init(
         bridge: any RemoteBridge,
@@ -128,12 +133,14 @@ final class RemoteControlService {
     }
 
     private var accountClient: RemoteAccountClient? {
-        relayURL.map { RemoteAccountClient(baseURL: $0) }
+        relayURL.map { url in
+            platform.loadAccount.map { RemoteAccountClient(baseURL: url, load: $0) } ?? RemoteAccountClient(baseURL: url)
+        }
     }
 
     func refreshAccount() async {
         guard isEnabled, !isSigningIn, let client = accountClient else { return }
-        let generation = accountGeneration
+        let generation = accountGeneration, wasRelayOpen = relayState == .connected
         await readAccountProviders(client)
         let saved = await withAccountToken { $0.load() }
         guard generation == accountGeneration else { return }
@@ -149,6 +156,11 @@ final class RemoteControlService {
             try await client.registerMac(token: token, identity: identity, name: macName, accountID: current.id)
             guard generation == accountGeneration else { return }
             keep(account: current)
+            if missedAccount {
+                missedAccount = false
+                accountError = nil
+                accountErrorCode = nil
+            }
             await acceptAccountLinks(for: current.id)
         } catch let failure as RemoteAccountClient.Failure where failure.isUnauthorized {
             guard generation == accountGeneration else { return }
@@ -156,8 +168,17 @@ final class RemoteControlService {
             keep(account: nil)
             await server.setAcceptsLinks(false)
         } catch {
+            guard generation == accountGeneration else { return }
+            missedAccount = true
             failAccount(error, step: "refresh")
+            if !wasRelayOpen, relayState == .connected { await refreshAccount() }
         }
+    }
+
+    func relayChanged(_ state: RemoteRelayClient.State) {
+        relayState = state
+        publishDirectory()
+        if state == .connected, missedAccount { Task { await refreshAccount() } }
     }
 
     func refreshAccountPage() async {
@@ -431,11 +452,11 @@ final class RemoteControlService {
 
     var isKeepingAwake: Bool { releaseAwake != nil }
 
-    private func refreshAwake() {
+    func refreshAwake() {
         let wanted = started && isEnabled && keepsAwakeOnPower
         let holds = wanted && isOnPower()
         if holds, releaseAwake == nil {
-            releaseAwake = platform.holdAwake("Remote connections are allowed and this Mac stays awake on power")
+            releaseAwake = platform.holdAwake("Remote connections are allowed and this computer stays awake on power")
         } else if !holds, let releaseAwake {
             releaseAwake()
             self.releaseAwake = nil
@@ -639,8 +660,21 @@ final class RemoteControlService {
         await previousActivation?.value
         await deactivation?.value
         await server.shutdown(reason: "quitting")
-        secureListener?.stop()
         relayClient?.stop()
+        if let secureListener { await Self.stop(secureListener, waitingAtMost: .seconds(1)) }
+    }
+
+    private static func stop(_ listener: any RemoteDirectListening, waitingAtMost limit: Duration) async {
+        let (ended, end) = AsyncStream<Void>.makeStream()
+        Task.detached(priority: .userInitiated) {
+            listener.stop()
+            end.finish()
+        }
+        Task.detached {
+            try? await Task.sleep(for: limit)
+            end.finish()
+        }
+        for await _ in ended {}
     }
 
     func reloadDevices() async {
@@ -702,11 +736,36 @@ final class RemoteControlService {
         }
         guard stopWatchingNetwork == nil else { return }
         stopWatchingNetwork = platform.watchNetwork { [weak self] in
-            Task { @MainActor in
-                self?.refreshAddresses()
-                self?.relayClient?.reconnectSoon()
-            }
+            Task { @MainActor in self?.networkChanged() }
         }
+    }
+
+    private func networkChanged() {
+        guard !platform.asksOpenRelay else { return checkReach() }
+        refreshAddresses()
+        relayClient?.reconnectSoon()
+    }
+
+    func checkReach() {
+        reachNotices += 1
+        guard reachCheck == nil else { return }
+        reachCheck = Task { [weak self] in
+            for _ in 0..<6 {
+                let known = self?.reachNotices
+                try? await Task.sleep(for: Self.reachSettling)
+                if self?.reachNotices == known { break }
+            }
+            guard let self else { return }
+            reachCheck = nil
+            guard started, isEnabled else { return }
+            refreshAddresses()
+            relayClient?.reconnectSoon(asksOpenRoom: true)
+        }
+    }
+
+    func computerWoke() {
+        refreshAwake()
+        checkReach()
     }
 
     private func forgetPairedDevice() {
@@ -726,7 +785,7 @@ final class RemoteControlService {
         stopWatchingNetwork?()
         stopWatchingNetwork = nil
         pairing = nil
-        secureListener?.stop()
+        let stopping = secureListener.map { listener in Task.detached(priority: .userInitiated) { listener.stop() } }
         secureListener = nil
         secureState = .stopped
         stopRelay()
@@ -734,6 +793,7 @@ final class RemoteControlService {
         deactivation = Task {
             await previous?.value
             await previousActivation?.value
+            await stopping?.value
             await server.shutdown(reason: reason)
             pendingDeactivations -= 1
             pairingGeneration += 1
@@ -748,10 +808,7 @@ final class RemoteControlService {
         }
         let client = RemoteRelayClient(server: server, identity: identity, baseURL: url, alternateURL: relayAlternateURL)
         client.onStateChange = { [weak self] state in
-            Task { @MainActor in
-                self?.relayState = state
-                self?.publishDirectory()
-            }
+            Task { @MainActor in self?.relayChanged(state) }
         }
         relayClient = client
         client.start()
@@ -874,6 +931,8 @@ struct RemoteHostPlatform {
     var computerName: () -> String
     var builtInRelay: () -> (url: String, alternate: String?)?
     var advertisesPublicAddresses = false
+    var asksOpenRelay = false
+    var loadAccount: RemoteAccountClient.Load?
 }
 
 extension RemoteHostPlatform {

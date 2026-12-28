@@ -5,6 +5,15 @@ enum ComposerSend: Equatable {
     case input(HarnessUserInput, CodexComposerAction)
 }
 
+enum UnsentMessagePlace {
+    case conversation
+    case composer
+    case queue
+    case sender
+
+    var isPersons: Bool { self == .composer || self == .queue }
+}
+
 extension TaskComposerDraft {
     func takeMessage(options: ComposerSessionOptions, action: CodexComposerAction, submitsCodexDraft: Bool,
                      submitsFollowUp: Bool) -> ComposerSend? {

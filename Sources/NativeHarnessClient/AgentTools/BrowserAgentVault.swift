@@ -76,7 +76,7 @@ struct VaultScrubList {
         return end(0, start)
     }
 
-    private static func hexDigit(_ byte: UInt8) -> UInt8? {
+    static func hexDigit(_ byte: UInt8) -> UInt8? {
         switch byte {
         case 0x30...0x39: byte - 0x30
         case 0x41...0x46: byte - 0x41 + 10
@@ -1416,52 +1416,6 @@ enum VaultPageScripts {
         return found["result"]?["value"]?.boolValue == true
     }
 
-    static func holdsSignInField(_ cdp: any BrowserAgentCDP, timeout: Duration = .seconds(10)) async -> Bool {
-        let sessions = cdp.frameSessions
-        let remote = Set(sessions.map(\.frameID))
-        let frameTimeout = min(timeout, .seconds(5))
-        let order: [String?] = [nil] + sessions.map { $0.id }
-        for session in order {
-            guard let top = try? await cdp.send("Page.getFrameTree", [:], session: session,
-                                                timeout: session == nil ? timeout : frameTimeout)["frameTree"],
-                  let topID = top["frame"]?["id"]?.stringValue else {
-                if session == nil { return true }
-                continue
-            }
-            var frames = [topID]
-            var pending = top["childFrames"]?.arrayValue ?? []
-            while let child = pending.popLast() {
-                guard let id = child["frame"]?["id"]?.stringValue, !remote.contains(id) else { continue }
-                frames.append(id)
-                pending += child["childFrames"]?.arrayValue ?? []
-            }
-            for frame in frames {
-                let main = session == nil && frame == topID
-                let wait = main ? timeout : frameTimeout
-                guard let context = try? await vaultWorld(cdp, frame: frame, session: session, timeout: wait),
-                      let found = try? await cdp.send("Runtime.evaluate", [
-                          "expression": .string(signInFieldScript), "contextId": .integer(context), "returnByValue": .bool(true)
-                      ], session: session, timeout: wait),
-                      let holds = found["result"]?["value"]?.boolValue else {
-                    if main { return true }
-                    continue
-                }
-                if holds { return true }
-            }
-        }
-        return false
-    }
-
-    private static let signInFieldScript = """
-        (() => {
-          \(passwordFieldTests)
-          const holds = root => Array.from(root.querySelectorAll('input')).some(e => isPasswordField(e)
-              || (looksLikeCodeField(e) && e.getBoundingClientRect().width > 0))
-            || Array.from(root.querySelectorAll('*')).some(e => e.shadowRoot && holds(e.shadowRoot));
-          return holds(document);
-        })()
-        """
-
     static func focusMayBePassword(_ cdp: any BrowserAgentCDP, timeout: Duration = .seconds(10)) async -> Bool {
         guard let frame = try? await mainFrame(cdp, timeout: timeout),
               let context = try? await vaultWorld(cdp, frame: frame.id, timeout: timeout),
@@ -1558,12 +1512,6 @@ extension BrowserAgentTools {
         let field = try await vaultField(ref, element, on: page)
         let frame = field.frame
         let objectID = field.objectID
-        if kind == .newPassword || vault.items(for: frame.frame.origin).contains(where: {
-            VaultSite.matches($0.sites, origins: [frame.frame.origin] + frame.framedBy)
-        }) {
-            try await takeOwnProfile(sessionID, on: page, how: "password manager fill", undone: "nothing was filled",
-                                     again: "call browser_fill_credential again")
-        }
         if kind == .newPassword {
             return try await fillNewPassword(vault, itemName: itemName, ref: ref, objectID: objectID, frame: frame,
                                              submit: arguments["submit"]?.boolValue, on: page, sessionID: sessionID)
@@ -1574,7 +1522,7 @@ extension BrowserAgentTools {
         request.framedBy = frame.framedBy
         request.afterAgentScript = page.scriptMayReach(frame.pageLoaderID)
         var kept = ""
-        if kind == .oneTimeCode, let setup = await setupShown(on: page, objectID: objectID, in: frame) {
+        if kind == .oneTimeCode, let setup = await setupShown(on: page, objectID: objectID, in: frame, sessionID: sessionID) {
             let item = try await askToKeep(setup, origin: frame.frame.origin, on: page, sessionID: sessionID)
             request.itemID = item.id
             kept = "The person saved the page's two-factor setup in “\(item.name)”. "
@@ -1671,7 +1619,8 @@ extension BrowserAgentTools {
             + (submitted ? " and submitted it." : ".") + " The values are not shown to you." + chosen)
     }
 
-    private func setupShown(on page: BrowserAgentPage, objectID: String, in frame: VaultFillFrame) async -> OneTimeCodeSetup? {
+    private func setupShown(on page: BrowserAgentPage, objectID: String, in frame: VaultFillFrame,
+                            sessionID: UUID) async -> OneTimeCodeSetup? {
         guard let vault, vault.isAllowedBuild, vault.isEnabled else { return nil }
         if !frame.isMain {
             guard let site = VaultSite.suggestion(for: frame.frame.origin, suffixes: vault.suffixes),
@@ -1690,7 +1639,10 @@ extension BrowserAgentTools {
         spellings.forEach { vaultScrub.add($0) }
         await VaultPageScripts.noteSecretsShown(spellings, on: page.cdp, fills: page.vaultFills, in: frame.recordedPlace)
         var new: [OneTimeCodeSetup] = []
-        for setup in setups where await !vault.holds(setup.secret) { new.append(setup) }
+        await vault.openForCodes(on: frame.frame.origin, sessionID: sessionID)
+        for setup in setups {
+            if vault.isClosed { new.append(setup) } else if await !vault.holds(setup.secret) { new.append(setup) }
+        }
         return new.count == 1 ? new[0] : nil
     }
 
@@ -1982,17 +1934,6 @@ extension BrowserAgentTools {
         })()
         """
 
-    func takeOwnProfile(_ sessionID: UUID?, on page: BrowserAgentPage, what: String = "the sign-in it makes here",
-                        how: String, undone: String, again: String) async throws {
-        guard let sessionID, let takesOwnProfile else { return }
-        let origin = try await mainFrame(of: page).origin
-        guard takesOwnProfile(sessionID, VaultSite.host(of: origin), how) else { return }
-        throw BrowserAgentToolError("This task now has a browser profile of its own, so \(what) leaves the "
-            + "person's sign-ins in other tasks as they are. Its tabs opened again in that profile, which starts with the "
-            + "person's cookies, and \(undone). Call browser_snapshot for new refs, then \(again).",
-            AgentToolFailure(.refused, retry: .withChanges))
-    }
-
     private func mainFrame(of page: BrowserAgentPage) async throws -> (id: String, loaderID: String, origin: String) {
         let tree = try await send(page, "Page.getFrameTree")
         let frame = tree["frameTree"]?["frame"]
@@ -2020,18 +1961,12 @@ extension BrowserAgentTools {
             }
             let place = VaultFillFrame(frame: frame, framedBy: around, pageLoaderID: main.loaderID)
             do {
-                let world = try await send(page, "Page.createIsolatedWorld", [
-                    "frameId": .string(frame.id), "worldName": .string(Self.vaultWorldName)
-                ], session: frame.session)
-                guard let contextID = world["executionContextId"]?.integerValue else {
-                    throw BrowserAgentToolError("The browser did not open a context to fill the page in.")
-                }
-                let resolved = try await send(page, "DOM.resolveNode", [
-                    "backendNodeId": .integer(Int64(element.node)), "executionContextId": .integer(contextID)
-                ], session: frame.session, ref: ref)
-                guard let objectID = resolved["object"]?["objectId"]?.stringValue,
-                      try await callInVaultWorld(page, objectID, own, session: frame.session, ref: ref).boolValue == true
+                guard let asked = try await vaultObject(ref, element, in: frame, world: Self.vaultWorldName + "-" + frame.id, on: page),
+                      try await callInVaultWorld(page, asked, own, session: frame.session, ref: ref).boolValue == true
                 else { continue }
+                guard let objectID = try await vaultObject(ref, element, in: frame, world: Self.vaultWorldName, on: page) else {
+                    throw refusal
+                }
                 return (place, objectID)
             } catch let error as BrowserAgentDialogOpened {
                 throw error
@@ -2042,6 +1977,20 @@ extension BrowserAgentTools {
         }
         if let childError { throw childError }
         throw refusal
+    }
+
+    private func vaultObject(_ ref: String, _ element: BrowserAgentSnapshot.Ref, in frame: VaultFrame, world: String,
+                             on page: BrowserAgentPage) async throws -> String? {
+        let made = try await send(page, "Page.createIsolatedWorld", [
+            "frameId": .string(frame.id), "worldName": .string(world)
+        ], session: frame.session)
+        guard let contextID = made["executionContextId"]?.integerValue else {
+            throw BrowserAgentToolError("The browser did not open a context to fill the page in.")
+        }
+        let resolved = try await send(page, "DOM.resolveNode", [
+            "backendNodeId": .integer(Int64(element.node)), "executionContextId": .integer(contextID)
+        ], session: frame.session, ref: ref)
+        return resolved["object"]?["objectId"]?.stringValue
     }
 
     private func callInVaultWorld(_ page: BrowserAgentPage, _ objectID: String, _ function: String, session: String? = nil,

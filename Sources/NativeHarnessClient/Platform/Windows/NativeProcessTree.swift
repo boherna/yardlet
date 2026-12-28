@@ -12,9 +12,12 @@ enum NativeProcessTree {
             process.executableURL = launch.executable
             process.arguments = launch.arguments
         }
-        try process.run()
+        process.arguments = process.arguments.map(WindowsCommandLine.keepingEmptyValues)
+        try EndedProcesses.shared.run(process)
         ProcessJobs.shared.contain(process.processIdentifier)
     }
+
+    static var contained: [Int32: [Int32]] { ProcessJobs.shared.members() }
 
     static func interrupt(process: Process) {
         terminate(process: process)
@@ -31,6 +34,59 @@ enum NativeProcessTree {
             Thread.sleep(forTimeInterval: 0.01)
         }
         return process.isRunning ? -1 : process.terminationStatus
+    }
+}
+
+private final class EndedProcesses: @unchecked Sendable {
+    static let shared = EndedProcesses()
+    private static let shortPause: TimeInterval = 1, longPause: TimeInterval = 5
+
+    private struct Held {
+        let process: Process
+        var hasEnded = false
+    }
+
+    private let lock = NSLock()
+    private let news = DispatchSemaphore(value: 0)
+    private var held: [Held] = []
+
+    private init() {
+        let thread = Thread { [self] in watch() }
+        thread.name = "Yardlet ended processes"
+        thread.qualityOfService = .utility
+        thread.start()
+    }
+
+    func run(_ process: Process) throws {
+        try process.runChild()
+        EndWatch.start(for: process) { [self] _ in letGoOnceEnded(process) }
+    }
+
+    private func letGoOnceEnded(_ process: Process) {
+        lock.withLock { held.append(Held(process: process)) }
+        news.signal()
+    }
+
+    private func watch() {
+        while true {
+            news.wait()
+            var pause = Self.shortPause
+            while lock.withLock({ !held.isEmpty }) {
+                Thread.sleep(forTimeInterval: pause)
+                let ended = endedBefore()
+                for process in ended { process.waitUntilExit() }
+                pause = ended.isEmpty ? min(pause * 2, Self.longPause) : Self.shortPause
+            }
+        }
+    }
+
+    private func endedBefore() -> [Process] {
+        lock.withLock {
+            let ended = held.filter(\.hasEnded).map(\.process)
+            held.removeAll(where: \.hasEnded)
+            for index in held.indices { held[index].hasEnded = !held[index].process.isRunning }
+            return ended
+        }
     }
 }
 
@@ -103,6 +159,32 @@ private final class ProcessJobs: @unchecked Sendable {
         TerminateJobObject(job.raw, Self.terminatedExitCode)
         CloseHandle(job.raw)
         return true
+    }
+
+    func members() -> [Int32: [Int32]] {
+        lock.withLock {
+            var members: [Int32: [Int32]] = [:]
+            for job in jobs.values { members[job.processID, default: []] += Self.processes(in: job.handle.raw) }
+            return members
+        }
+    }
+
+    private static func processes(in job: HANDLE) -> [Int32] {
+        let listed = MemoryLayout<DWORD>.stride, first = 2 * MemoryLayout<DWORD>.stride, stride = MemoryLayout<ULONG_PTR>.stride
+        var capacity = 64
+        while capacity <= 16_384 {
+            var buffer = [UInt8](repeating: 0, count: first + capacity * stride)
+            if QueryInformationJobObject(job, JobObjectBasicProcessIdList, &buffer, DWORD(buffer.count), nil) {
+                return buffer.withUnsafeBytes { bytes in
+                    (0..<min(Int(bytes.loadUnaligned(fromByteOffset: listed, as: DWORD.self)), capacity)).map {
+                        Int32(truncatingIfNeeded: bytes.loadUnaligned(fromByteOffset: first + $0 * stride, as: ULONG_PTR.self))
+                    }
+                }
+            }
+            guard GetLastError() == DWORD(ERROR_MORE_DATA) else { return [] }
+            capacity *= 4
+        }
+        return []
     }
 
     private func release(_ key: UInt) {

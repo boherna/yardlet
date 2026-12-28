@@ -2,16 +2,94 @@ import Foundation
 import WinSDK
 
 enum WindowsFileExplorer {
-    @discardableResult
-    static func reveal(_ url: URL) -> Bool {
-        let selection = "/select,\"\(url.nativePath)\""
-        let result = "open".withCString(encodedAs: UTF16.self) { verb in
-            "explorer.exe".withCString(encodedAs: UTF16.self) { program in
-                selection.withCString(encodedAs: UTF16.self) { parameters in
-                    ShellExecuteW(nil, verb, program, parameters, nil, SW_SHOWNORMAL)
-                }
-            }
+    private static let textKinds: Set<String> = [
+        "log", "json", "jsonl", "xml", "yaml", "yml", "toml", "ini", "diff", "patch", "css", "scss", "less", "swift", "c", "h", "cc",
+        "cpp", "cxx", "hh", "hpp", "m", "mm", "cs", "java", "kt", "go", "rs", "ts", "tsx", "jsx", "vue", "sql", "proto", "graphql"
+    ]
+
+    static func runs(_ url: URL) -> Bool {
+        let kind = url.pathExtension.lowercased()
+        let isKnown = SessionRailContent.documentExtensions.contains(kind) || textKinds.contains(kind)
+            || FileTypes.mediaKind(forExtension: kind) != nil
+        guard !isKnown || ("." + kind).withCString(encodedAs: UTF16.self, { AssocIsDangerous($0) }) else { return false }
+        return !DiskLook.isQuick(url) || !DiskLook.holdsFolder(url)
+    }
+
+    static func openOrReveal(_ url: URL, refused: @escaping @MainActor @Sendable () -> Void = { WindowsBeep.refuse() }) {
+        if runs(url) { reveal(url) } else { open(url, refused: refused) }
+    }
+
+    static var program: String {
+        var folder = [WCHAR](repeating: 0, count: Int(MAX_PATH) + 1)
+        let length = GetWindowsDirectoryW(&folder, UINT(folder.count))
+        guard length > 0, Int(length) < folder.count else { return "C:\\Windows\\explorer.exe" }
+        return String(decoding: folder.prefix(Int(length)), as: UTF16.self) + "\\explorer.exe"
+    }
+
+    static func reveal(_ url: URL) {
+        guard !QABackground.holds("showing \(url.lastPathComponent) in File Explorer") else { return }
+        guard let selection = selection(of: url) else {
+            Task { @MainActor in WindowsBeep.refuse() }
+            return
         }
-        return Int(bitPattern: result) > 32
+        WindowsShellOpening.start(program, parameters: selection)
+    }
+
+    static func selection(of url: URL) -> String? {
+        let path = url.nativePath
+        return path.utf8.contains(UInt8(ascii: "\"")) ? nil : "/select,\"\(path)\""
+    }
+
+    static func open(_ url: URL, refused: @escaping @MainActor @Sendable () -> Void = { WindowsBeep.refuse() }) {
+        guard !QABackground.holds("opening \(url.lastPathComponent)") else { return }
+        WindowsShellOpening.run {
+            let isOpen = switch answer(to: launch(url), runs: runs(url)) {
+            case .opened: true
+            case .needsProgram: offerPrograms(for: url)
+            case .refused: false
+            }
+            if !isOpen { Task { @MainActor in refused() } }
+        }
+    }
+
+    enum Answer {
+        case opened, needsProgram, refused
+    }
+
+    static func answer(to error: DWORD, runs: Bool) -> Answer {
+        switch Int32(bitPattern: error) {
+        case ERROR_SUCCESS, ERROR_CANCELLED: .opened
+        case ERROR_NO_ASSOCIATION where !runs: .needsProgram
+        default: .refused
+        }
+    }
+
+    private static func offerPrograms(for url: URL) -> Bool {
+        let cancelled = HRESULT(bitPattern: 0x8007_0000 | UInt32(ERROR_CANCELLED))
+        return url.nativePath.withCString(encodedAs: UTF16.self) { path in
+            var asked = OPENASINFO()
+            asked.pcszFile = path
+            asked.oaifInFlags = OPEN_AS_INFO_FLAGS(OAIF_ALLOW_REGISTRATION.rawValue | OAIF_EXEC.rawValue)
+            let answer = SHOpenWithDialog(nil, &asked)
+            return answer >= 0 || answer == cancelled
+        }
+    }
+
+    private static func launch(_ url: URL) -> DWORD {
+        guard let item = item(at: url) else { return DWORD(ERROR_FILE_NOT_FOUND) }
+        defer { ILFree(item) }
+        return "open".withCString(encodedAs: UTF16.self) { verb in
+            var opening = SHELLEXECUTEINFOW()
+            opening.cbSize = DWORD(MemoryLayout<SHELLEXECUTEINFOW>.size)
+            opening.fMask = ULONG(SEE_MASK_IDLIST | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC)
+            opening.lpVerb = verb
+            opening.lpIDList = UnsafeMutableRawPointer(item)
+            opening.nShow = SW_SHOWNORMAL
+            return ShellExecuteExW(&opening) ? DWORD(ERROR_SUCCESS) : GetLastError()
+        }
+    }
+
+    static func item(at url: URL) -> LPITEMIDLIST? {
+        url.nativePath.withCString(encodedAs: UTF16.self) { ILCreateFromPathW($0) }
     }
 }

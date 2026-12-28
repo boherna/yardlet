@@ -8,7 +8,7 @@ enum CodexTurnProgressProjection {
     }
 
     static func elapsedSeconds(startedAt: Date, now: Date) -> Int64 {
-        max(0, Int64(now.timeIntervalSince(startedAt).rounded(.down)))
+        max(0, Int64(saturating: now.timeIntervalSince(startedAt).rounded(.down)))
     }
 
     static func finishedTitle(status: CodexTurnStatus, duration: CompletedDuration?) -> String {
@@ -16,16 +16,16 @@ enum CodexTurnProgressProjection {
         switch duration {
         case let .seconds(value)?:
             return stopped
-                ? L10n.format("You stopped after %lld seconds", value)
-                : L10n.format("Worked for %lld seconds", value)
+                ? L10n.counted(Int(value), "You stopped after %lld second", "You stopped after %lld seconds")
+                : L10n.counted(Int(value), "Worked for %lld second", "Worked for %lld seconds")
         case let .minutes(value)?:
             return stopped
-                ? L10n.format("You stopped after %lld minutes", value)
-                : L10n.format("Worked for %lld minutes", value)
+                ? L10n.counted(Int(value), "You stopped after %lld minute", "You stopped after %lld minutes")
+                : L10n.counted(Int(value), "Worked for %lld minute", "Worked for %lld minutes")
         case let .hours(value)?:
             return stopped
-                ? L10n.format("You stopped after %lld hours", value)
-                : L10n.format("Worked for %lld hours", value)
+                ? L10n.counted(Int(value), "You stopped after %lld hour", "You stopped after %lld hours")
+                : L10n.counted(Int(value), "Worked for %lld hour", "Worked for %lld hours")
         case nil:
             switch status {
             case .inProgress: return L10n.string("In progress")
@@ -51,7 +51,7 @@ enum CodexTurnProgressProjection {
         if let durationMilliseconds, durationMilliseconds >= 0 {
             milliseconds = durationMilliseconds
         } else if let startedAt, let completedAt, completedAt >= startedAt {
-            milliseconds = Int64(completedAt.timeIntervalSince(startedAt) * 1_000)
+            milliseconds = Int64(saturating: completedAt.timeIntervalSince(startedAt) * 1_000)
         } else {
             milliseconds = nil
         }

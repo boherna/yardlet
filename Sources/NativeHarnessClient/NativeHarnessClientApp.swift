@@ -3,79 +3,79 @@ import SwiftUI
 import YardletAgentTools
 import YardletRemote
 
-private struct YardletSettingsPresentedKey: FocusedValueKey {
-    typealias Value = Binding<Bool>
+private struct YardletPresentSettingsKey: FocusedValueKey {
+    typealias Value = WindowCommand
 }
 
-private struct YardletCommandPalettePresentedKey: FocusedValueKey {
-    typealias Value = Binding<Bool>
+private struct YardletPresentCommandPaletteKey: FocusedValueKey {
+    typealias Value = WindowCommand
 }
 
-private struct YardletImportPresentedKey: FocusedValueKey {
-    typealias Value = Binding<Bool>
+private struct YardletPresentImportKey: FocusedValueKey {
+    typealias Value = WindowCommand
 }
 
 private struct YardletRefreshFromOtherAppsKey: FocusedValueKey {
-    typealias Value = @MainActor () -> Void
+    typealias Value = WindowCommand
 }
 
-private struct YardletOtherAppImportPresentedKey: FocusedValueKey {
-    typealias Value = Binding<Bool>
+private struct YardletPresentOtherAppImportKey: FocusedValueKey {
+    typealias Value = WindowCommand
 }
 
 extension FocusedValues {
-    var yardletCommandPalettePresented: Binding<Bool>? {
-        get { self[YardletCommandPalettePresentedKey.self] }
-        set { self[YardletCommandPalettePresentedKey.self] = newValue }
+    var yardletPresentCommandPalette: WindowCommand? {
+        get { self[YardletPresentCommandPaletteKey.self] }
+        set { self[YardletPresentCommandPaletteKey.self] = newValue }
     }
-    var yardletImportPresented: Binding<Bool>? {
-        get { self[YardletImportPresentedKey.self] }
-        set { self[YardletImportPresentedKey.self] = newValue }
+    var yardletPresentImport: WindowCommand? {
+        get { self[YardletPresentImportKey.self] }
+        set { self[YardletPresentImportKey.self] = newValue }
     }
-    var yardletOtherAppImportPresented: Binding<Bool>? {
-        get { self[YardletOtherAppImportPresentedKey.self] }
-        set { self[YardletOtherAppImportPresentedKey.self] = newValue }
+    var yardletPresentOtherAppImport: WindowCommand? {
+        get { self[YardletPresentOtherAppImportKey.self] }
+        set { self[YardletPresentOtherAppImportKey.self] = newValue }
     }
 
-    var yardletRefreshFromOtherApps: (@MainActor () -> Void)? {
+    var yardletRefreshFromOtherApps: WindowCommand? {
         get { self[YardletRefreshFromOtherAppsKey.self] }
         set { self[YardletRefreshFromOtherAppsKey.self] = newValue }
     }
-    var yardletSettingsPresented: Binding<Bool>? {
-        get { self[YardletSettingsPresentedKey.self] }
-        set { self[YardletSettingsPresentedKey.self] = newValue }
+    var yardletPresentSettings: WindowCommand? {
+        get { self[YardletPresentSettingsKey.self] }
+        set { self[YardletPresentSettingsKey.self] = newValue }
     }
 }
 
 private struct YardletSettingsCommands: Commands {
-    @FocusedBinding(\.yardletSettingsPresented) private var isPresentingSettings
-    @FocusedBinding(\.yardletCommandPalettePresented) private var isPresentingCommandPalette
-    @FocusedBinding(\.yardletImportPresented) private var isPresentingImport
-    @FocusedBinding(\.yardletOtherAppImportPresented) private var isPresentingOtherAppImport
+    @FocusedValue(\.yardletPresentSettings) private var presentSettings
+    @FocusedValue(\.yardletPresentCommandPalette) private var presentCommandPalette
+    @FocusedValue(\.yardletPresentImport) private var presentImport
+    @FocusedValue(\.yardletPresentOtherAppImport) private var presentOtherAppImport
     @FocusedValue(\.yardletRefreshFromOtherApps) private var refreshFromOtherApps
 
     var body: some Commands {
         CommandGroup(replacing: .appSettings) {
             Button(L10n.string("Settings…")) {
-                isPresentingSettings = true
+                presentSettings?()
             }
             .keyboardShortcut(MacShortcut.settings.menuBinding)
-            .disabled(isPresentingSettings == nil)
+            .disabled(presentSettings == nil)
         }
         CommandGroup(after: .newItem) {
             Button(L10n.string("Search tasks and commands")) {
-                isPresentingCommandPalette = true
+                presentCommandPalette?()
             }
             .keyboardShortcut(MacShortcut.palette.menuBinding)
-            .disabled(isPresentingCommandPalette == nil)
+            .disabled(presentCommandPalette == nil)
             Button(L10n.string("Import conversation…")) {
-                isPresentingImport = true
+                presentImport?()
             }
-            .disabled(isPresentingImport == nil)
+            .disabled(presentImport == nil)
             Button(L10n.string("Import Conversations from Other Apps…")) {
-                isPresentingOtherAppImport = true
+                presentOtherAppImport?()
             }
-            .disabled(isPresentingOtherAppImport == nil)
+            .disabled(presentOtherAppImport == nil)
             Button(L10n.string("Refresh from the Claude App and Codex")) {
                 refreshFromOtherApps?()
             }
@@ -133,6 +133,7 @@ final class NativeHarnessClientAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        AttachmentCheck.redrawsPictures(with: AttachmentPictures.redraw)
         WindowTooltipRelease.start()
         InterfaceZoomCommands.watchAlternateZoomInKey()
 #if DEBUG
@@ -150,10 +151,16 @@ final class NativeHarnessClientAppDelegate: NSObject, NSApplicationDelegate {
         guard remoteHosts != nil else { return }
         sleepObservers = [
             center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.remoteHosts?.pauseAutoConnect() }
+                MainActor.assumeIsolated {
+                    self?.remoteHosts?.pauseAutoConnect()
+                    self?.model?.scheduledTasks.computerSleeps()
+                }
             },
             center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.remoteHosts?.wakeAutoConnect() }
+                MainActor.assumeIsolated {
+                    self?.remoteHosts?.wakeAutoConnect()
+                    self?.model?.scheduledTasks.computerWoke()
+                }
             },
         ]
     }
@@ -191,6 +198,7 @@ final class NativeHarnessClientAppDelegate: NSObject, NSApplicationDelegate {
         model?.composerDrafts.persistNow()
         model?.taskWorkspaces.persistNow()
         model?.splits.persistNow()
+        model?.mailbox.putWritingAside()
         remoteHosts?.persistNow()
         StateFileWriter.shared.flush()
         model?.sessionTools.keptRunWriter.flush()
@@ -206,11 +214,12 @@ final class NativeHarnessClientAppDelegate: NSObject, NSApplicationDelegate {
         if isShuttingDown { return .terminateLater }
         if isPromptingForTermination { return .terminateCancel }
         let activeSessions = model.usesVisualFixture ? [] : model.activeLocalSessions
-        if !activeSessions.isEmpty {
+        let background = model.usesVisualFixture ? [] : model.backgroundWorkQuitEnds
+        if !activeSessions.isEmpty || !background.isEmpty {
             let shouldTerminate = promptingForTermination {
                 terminationPrompt?(activeSessions) ?? {
                     QuitConfirmation(active: activeSessions, continuing: model.tasksContinuingAfterRestart(),
-                                     enabledSchedules: model.scheduledTasks.enabledCount)
+                                     background: background, enabledSchedules: model.scheduledTasks.enabledCount)
                         .alert().runModal() == .alertFirstButtonReturn
                 }()
             }
@@ -221,6 +230,7 @@ final class NativeHarnessClientAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         isShuttingDown = true
+        model.followUps.stopForQuit()
         model.recordWorkForRestart(trigger: .quit)
         Task { @MainActor in
             NativeSurfaceResourceRegistry.shared.stopAll()
@@ -314,6 +324,7 @@ struct NativeHarnessClientApp: App {
                         appDelegate.remoteHosts = remoteHosts
                         model.followRemoteHosts(remoteHosts)
                         remoteHosts.startAutoConnect()
+                        remoteHosts.followNetwork(RemoteHostPlatform.current.watchNetwork)
                     }
                     if !model.usesVisualFixture, appDelegate.workActivity.lidHelper == nil {
                         let lidHelper = LidSleepHelper.live()
@@ -374,8 +385,12 @@ struct NativeHarnessClientApp: App {
                     if model.connectorCenter == nil { model.connectorCenter = MacAgentToolService.shared.connectors }
                     model.connectorCenter?.googleWorkspaceResponder = { [weak model] in model?.googleWorkspaceResponder(for: $0) }
                     if !model.usesVisualFixture {
+                        model.scheduledTasks.browserProfiles = MacBrowserHost.shared.profiles
                         MacBrowserHost.shared.profiles.parentOf = { [weak model] id in
-                            model?.store.sessions.first(where: { $0.id == id })?.startedFromTaskID
+                            if let parent = model?.store.sessions.first(where: { $0.id == id })?.startedFromTaskID {
+                                return parent
+                            }
+                            return model?.sessionTools.runs[id]?.hostTaskID
                         }
                         MacBrowserHost.shared.keptTasks = { [weak model] in
                             guard let model, model.hasRestoredIndex else { return nil }
@@ -406,11 +421,16 @@ struct NativeHarnessClientApp: App {
                     }
 #endif
                     let newestRuntimes = Task { await model.runtimeSelections.findNewest() }
-                    await model.restoreIndex()
+                    await model.restoreIndex(waitsForTitles: false)
                     if !model.usesVisualFixture, model.hasRestoredIndex {
                         MacBrowserHost.shared.startProfileMaintenance()
-                        Task {
+                        let usableRuntimes = Task {
                             await newestRuntimes.value
+                            if model.cliUpdates == nil { model.cliUpdates = CLIUpdateCenter.live(model: model) }
+                            await model.cliUpdates?.checkCutOffUpdates()
+                        }
+                        Task {
+                            await usableRuntimes.value
                             await model.continueWorkInterruptedByRestart()
                         }
                         model.startHarnessMemorySaver()
@@ -422,7 +442,7 @@ struct NativeHarnessClientApp: App {
                         model.pullRequests.setApplicationActive(NSApp.isActive)
                         model.startPullRequestLookups()
                         Task {
-                            await newestRuntimes.value
+                            await usableRuntimes.value
                             model.startScheduledTasks()
                             model.startAccountMoves()
                         }
@@ -448,11 +468,8 @@ struct NativeHarnessClientApp: App {
                             model.remoteControl = remote
                             await remote.start()
                         }
-                        if model.cliUpdates == nil {
-                            let updates = CLIUpdateCenter.live(model: model)
-                            model.cliUpdates = updates
-                            updates.start()
-                        }
+                        await usableRuntimes.value
+                        model.cliUpdates?.start()
                     }
 #if DEBUG
                     if model.usesVisualFixture,

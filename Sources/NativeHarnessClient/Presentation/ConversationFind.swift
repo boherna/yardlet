@@ -141,6 +141,15 @@ enum ConversationFindEngine {
         return ranges
     }
 
+    static func position(of range: NSRange, in text: NSString, byLine: Bool = false) -> Double {
+        guard text.length > 0 else { return 0.5 }
+        guard byLine else { return (Double(range.location) + Double(range.length) / 2) / Double(text.length) }
+        let before = text.substring(to: range.location)
+        let line = before.reduce(0) { $1.isNewline ? $0 + 1 : $0 }
+        let lines = (text as String).reduce(1) { $1.isNewline ? $0 + 1 : $0 }
+        return (Double(line) + 0.5) / Double(lines)
+    }
+
     static func segments(for body: ConversationFindUnit.Body) -> [ConversationFindSegment] {
         switch body {
         case let .plain(text): [ConversationFindSegment(key: .text, text: text)]
@@ -161,7 +170,7 @@ enum ConversationFindEngine {
                 case let .blockQuote(quoted):
                     visit(quoted, path: path)
                 case let .code(_, text), let .mermaid(text):
-                    segments.append(.init(key: .block(path), text: TranscriptCodeWindow(text).text))
+                    segments.append(.init(key: .block(path), text: PathRules.current.isWindows ? text : TranscriptCodeWindow(text).text))
                 case let .table(headers, rows, _):
                     for (column, header) in headers.enumerated() {
                         segments.append(.init(key: .cell(path, row: nil, column: column), text: header.plainText))
@@ -257,6 +266,7 @@ final class ConversationFindModel {
 
     @ObservationIgnored var debounce: Duration = .milliseconds(150)
     @ObservationIgnored private var source: ConversationFindSource?
+    @ObservationIgnored private var hasLetSourceGo = false
     @ObservationIgnored private var cache = ConversationFindSegmentCache()
     @ObservationIgnored private var slots: [ConversationFindSlot.Key: ConversationFindSlot] = [:]
     @ObservationIgnored private var markedUnits: Set<String> = []
@@ -282,6 +292,16 @@ final class ConversationFindModel {
 
     var hasMatches: Bool { !(result?.matches.isEmpty ?? true) }
 
+    var statusText: String {
+        guard let result = currentResult else { return "" }
+        guard !result.matches.isEmpty else { return L10n.string("0 results") }
+        let active = Int64((activeIndex ?? 0) + 1)
+        let count = Int64(result.matches.count)
+        return result.isCapped
+            ? L10n.format("%lld / %lld+ results", active, count)
+            : L10n.format(count == 1 ? "%lld / %lld result" : "%lld / %lld results", active, count)
+    }
+
     func open(selection: String? = nil, returnFocus: (@MainActor () -> Bool)? = nil) {
         if !isPresented {
             isPresented = true
@@ -305,6 +325,7 @@ final class ConversationFindModel {
         activeIndex = nil
         scrollRequest = nil
         source = nil
+        hasLetSourceGo = false
         cache = ConversationFindSegmentCache()
         updateMarks()
         for slot in slots.values where slot.revealToken != 0 { slot.revealToken = 0 }
@@ -327,10 +348,19 @@ final class ConversationFindModel {
     }
 
     func updateSource(_ source: ConversationFindSource) {
-        let isFirst = self.source == nil
+        let isFirst = self.source == nil && !hasLetSourceGo
+        hasLetSourceGo = false
         self.source = source
         guard isPresented, !normalizedQuery.isEmpty else { return }
         scheduleSearch(isFirst || currentResult == nil ? .typing : .contentChanged)
+    }
+
+    func letSourceGo() {
+        guard source != nil else { return }
+        cancelSearch()
+        source = nil
+        hasLetSourceGo = true
+        cache = ConversationFindSegmentCache()
     }
 
     func claimCentering(_ token: Int) -> Bool {

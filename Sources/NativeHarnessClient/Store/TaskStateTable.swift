@@ -7,13 +7,16 @@ final class TaskStateTable<Value> {
     final class Cell: Observable {
         private let registrar = ObservationRegistrar()
         private var storage: Value?
+        private(set) var isRead = false
 
         var value: Value? {
             get {
+                isRead = true
                 registrar.access(self, keyPath: \.value)
                 return storage
             }
             set {
+                isRead = false
                 registrar.withMutation(of: self, keyPath: \.value) { storage = newValue }
             }
         }
@@ -41,6 +44,7 @@ final class TaskStateTable<Value> {
     private var presentIDs = Set<UUID>()
     private let membership = Membership()
     var didSet: ((UUID) -> Void)?
+    var willRead: ((UUID) -> Void)?
 
     init(_ values: [UUID: Value] = [:]) {
         for (id, value) in values { self[id] = value }
@@ -51,6 +55,7 @@ final class TaskStateTable<Value> {
         set {
             let cell = cell(for: id)
             cell.value = newValue
+            if newValue == nil, !cell.isRead { cells[id] = nil }
             defer { didSet?(id) }
             let isPresent = newValue != nil
             guard isPresent != presentIDs.contains(id) else { return }
@@ -58,6 +63,13 @@ final class TaskStateTable<Value> {
             membership.version &+= 1
         }
     }
+
+    subscript(id: UUID, default standard: @autoclosure () -> Value) -> Value {
+        get { self[id] ?? standard() }
+        set { self[id] = newValue }
+    }
+
+    var cellCount: Int { cells.count }
 
     func unobservedValue(for id: UUID) -> Value? {
         cells[id]?.unobservedValue
@@ -104,7 +116,10 @@ final class TaskStateTable<Value> {
 struct TaskStateReader<Value> {
     fileprivate let table: TaskStateTable<Value>
 
-    subscript(id: UUID) -> Value? { table[id] }
+    subscript(id: UUID) -> Value? {
+        table.willRead?(id)
+        return table[id]
+    }
     var isEmpty: Bool { table.isEmpty }
     var dictionary: [UUID: Value] { table.dictionary }
 }

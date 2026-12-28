@@ -33,6 +33,7 @@ final class RemoteHostModel: Identifiable {
     private(set) var connection: Connection = .stopped
     private(set) var closingReason: String?
     private(set) var hasSnapshot = false
+    private(set) var isListCurrent = false
     @ObservationIgnored private(set) var snapshotRequests = 0
     @ObservationIgnored private(set) var snapshotRefusal: RemoteError?
     @ObservationIgnored private(set) var connectionFailure: String?
@@ -51,6 +52,7 @@ final class RemoteHostModel: Identifiable {
     private(set) var offersTaskRail = false
     var taskRailFacts: [String: RemoteRailFacts] = [:]
     var runningRailActions: Set<String> = []
+    @ObservationIgnored var askedMergeHeads: [String: String] = [:]
     @ObservationIgnored var readingTaskRails: Set<String> = []
     @ObservationIgnored var dirtyTaskRails: Set<String> = []
     var showsSchedules = false
@@ -69,6 +71,7 @@ final class RemoteHostModel: Identifiable {
     var archiveProjectNames: [UUID: String] = [:]
     var archiveCursor: String?
     var readingArchive = false
+    @ObservationIgnored var dirtyArchive = false
     var restoringArchived: Set<UUID> = []
     var showsArchive = false
     var renameTask: SessionRecord?
@@ -83,6 +86,16 @@ final class RemoteHostModel: Identifiable {
     @ObservationIgnored var readingHostSettings = false
     @ObservationIgnored var dirtyHostSettings = false
     @ObservationIgnored var instructionsSaveTask: Task<Void, Never>?
+    @ObservationIgnored var unsavedInstructions: String? {
+        didSet {
+            guard unsavedInstructions == nil else { return }
+            instructionsOnHost = []
+            checksHostInstructions = false
+        }
+    }
+    @ObservationIgnored var instructionsOnHost: Set<String> = []
+    @ObservationIgnored var checksHostInstructions = false
+    @ObservationIgnored var changedHostInstructions: String?
     @ObservationIgnored var hostSummaryFollowers = 0
     @ObservationIgnored var hostSummaryRead: Task<Void, Never>?
     @ObservationIgnored var hostSummaryFollowTask: Task<Void, Never>?
@@ -103,6 +116,7 @@ final class RemoteHostModel: Identifiable {
     @ObservationIgnored lazy var remoteAccountCenterModel: AccountCenterModel = AccountCenterModel(connections: remoteConnections)
     private(set) var offersHostCalendar = false
     var mailCalendarState: RemoteMailCalendarState?
+    @ObservationIgnored var mailCalendarReads = 0
     let calendar = CalendarCenter(defaults: nil)
     private(set) var offersHostMail = false
     let mailbox = MailboxCenter(defaults: nil)
@@ -130,6 +144,7 @@ final class RemoteHostModel: Identifiable {
     @ObservationIgnored private var viewers: [UUID: String] = [:]
     @ObservationIgnored private var presentViewers: Set<UUID> = []
     @ObservationIgnored private var frontViewers: Set<UUID> = []
+    @ObservationIgnored private var frontSelectionViewers: Set<UUID> = []
     @ObservationIgnored private(set) var isReconnectPaused = false
     @ObservationIgnored private(set) var listedAt: Date?
     @ObservationIgnored private var lifecycle: Task<Void, Never>?
@@ -153,6 +168,7 @@ final class RemoteHostModel: Identifiable {
         terminals.model = self
         browser.hostName = host.name
         browser.send = { [weak self] request, onResponse in self?.requestInOrder(request, onResponse: onResponse) }
+        mailbox.writing.restore(from: cache?.folder)
     }
 
     var name: String { host.name }
@@ -224,6 +240,7 @@ final class RemoteHostModel: Identifiable {
         connection = .stopped
         files.savePanels()
         files.removeAll()
+        mailCalendarReads += 1
         mailCalendarState = nil
         calendar.setEnabled(false)
         mailbox.setEnabled(false)
@@ -231,6 +248,10 @@ final class RemoteHostModel: Identifiable {
 
     func reconnectNow() {
         toConnector { await $0.reconnectNow() }
+    }
+
+    func askWhetherOpen() {
+        toConnector { await $0.askWhetherOpen() }
     }
 
     func pauseReconnecting() {
@@ -276,6 +297,8 @@ final class RemoteHostModel: Identifiable {
             if let target = host.target { toConnector { await $0.update(target: target) } }
             for conversation in conversations.values { conversation.renameHost(host.name) }
             browser.hostName = host.name
+            if commandError == Self.message(for: Self.notConnected, host: name) { commandError = nil }
+            isListCurrent = false
             connection = .connected(path)
             resync()
         case let .waiting(retryAt, reason):
@@ -345,7 +368,7 @@ final class RemoteHostModel: Identifiable {
             terminals.receive(event)
         case .hostSettingsChanged:
             if showsSettings {
-                Task { await readHostSettings(watching: true) }
+                Task { await readHostSettings() }
             } else if hostSummaryFollowers > 0 {
                 readHostSummaryLater()
             }
@@ -412,8 +435,9 @@ final class RemoteHostModel: Identifiable {
                 hostSettings = nil
                 showsSettings = false
             } else if showsSettings || hostSummaryFollowers > 0 {
-                Task { await readHostSettings(watching: true) }
+                Task { await readHostSettings() }
             }
+            resumeHostInstructionsSave()
             let full = response.fullConversation == true
             if full != sendsFullConversation {
                 sendsFullConversation = full
@@ -430,6 +454,7 @@ final class RemoteHostModel: Identifiable {
             offersHostMail = response.hostMail == true
             Task { await readMailCalendarState() }
             hasSnapshot = true
+            isListCurrent = true
             hostTakesPresence = response.presence == true
             toldPresence = nil
             tellPresence()
@@ -440,12 +465,17 @@ final class RemoteHostModel: Identifiable {
         }
     }
 
-    func setPresence(_ present: Bool, front: Bool, for viewer: UUID) {
+    func setPresence(_ present: Bool, front: Bool, for viewer: UUID, followsSelection: Bool = true) {
         if present { presentViewers.insert(viewer) } else { presentViewers.remove(viewer) }
         if front { frontViewers.insert(viewer) } else { frontViewers.remove(viewer) }
-        isWindowInFront = !frontViewers.isEmpty
+        if front, followsSelection { frontSelectionViewers.insert(viewer) } else { frontSelectionViewers.remove(viewer) }
+        isWindowInFront = !frontSelectionViewers.isEmpty
         isPresent = !presentViewers.isEmpty
         tellPresence()
+    }
+
+    func isShowingTaskInFront(_ taskID: String) -> Bool {
+        isWindowInFront && selection == .task(taskID) || frontViewers.contains { viewers[$0] == taskID }
     }
 
     func isShowingTask(_ taskID: String) -> Bool {
@@ -457,6 +487,10 @@ final class RemoteHostModel: Identifiable {
         guard previous != taskID else { return }
         viewers[viewer] = taskID
         if let previous { stopWatchingRail(previous) }
+        if selection.taskID == nil, browser.followedTaskID == nil || browser.followedTaskID == previous {
+            browser.follow(taskID)
+        }
+        if let previous, browser.taskID == previous, !isShowingTask(previous) { browser.hide() }
         openConversation(taskID)
         Task { await readTaskRail(taskID) }
     }
@@ -464,6 +498,9 @@ final class RemoteHostModel: Identifiable {
     func hideTasks(in viewer: UUID) {
         guard let previous = viewers.removeValue(forKey: viewer) else { return }
         stopWatchingRail(previous)
+        guard !isShowingTask(previous) else { return }
+        if browser.followedTaskID == previous { browser.follow(selection.taskID ?? viewers.values.first) }
+        if browser.taskID == previous { browser.hide() }
     }
 
     private func stopWatchingRail(_ taskID: String) {
@@ -550,7 +587,7 @@ final class RemoteHostModel: Identifiable {
         commandError = nil
         let shownTask: String? = if case let .task(taskID) = selection { taskID } else { nil }
         browser.follow(shownTask)
-        if browser.taskID != nil {
+        if let watched = browser.taskID, !isShowingTask(watched) {
             if let shownTask { browser.show(taskID: shownTask) } else { browser.hide() }
         }
         guard case let .task(taskID) = selection else { return }
@@ -594,6 +631,7 @@ final class RemoteHostModel: Identifiable {
             guard let conversation = self?.conversations[taskID] else { return }
             if response.ok {
                 conversation.load(response.items ?? [], cursor: response.cursor, hasOlder: response.hasOlder == true)
+                for itemID in conversation.takeMissedDetails() { self?.loadDetail(taskID, itemID: itemID) }
                 Task { await self?.readTaskSettings(taskID) }
             } else if response.error?.code == .notFound {
                 self?.conversations[taskID] = nil
@@ -619,7 +657,7 @@ final class RemoteHostModel: Identifiable {
     func loadDetail(_ taskID: String, itemID: String) {
         guard let conversation = conversations[taskID], conversation.beginLoadingDetail(itemID) else { return }
         request(.itemDetail(taskID: taskID, itemID: itemID)) { [weak self] response in
-            if response.error?.code == .unavailable {
+            if response.error == Self.notConnected {
                 self?.conversations[taskID]?.cancelLoadingDetail(itemID)
                 return
             }
@@ -676,6 +714,16 @@ final class RemoteHostModel: Identifiable {
         browser.openAddress(url.absoluteString, inNewTab: true)
     }
 
+    var offersPages: Bool { offersBrowser && browser.canControlTabs }
+
+    func openHostPage(_ path: String, taskID: String) {
+        guard offersPages else { return }
+        browser.openFile(path, in: files.openPanel(for: taskID)?.resolvedWorkspace, taskID: taskID) { [weak self] error in
+            guard let self else { return }
+            self.commandError = Self.message(for: error, host: self.name)
+        }
+    }
+
     func response(to request: RemoteRequest) async -> RemoteResponse {
         await withCheckedContinuation { continuation in
             self.request(request) { continuation.resume(returning: $0) }
@@ -695,14 +743,16 @@ final class RemoteHostModel: Identifiable {
     }
 
     private func fail(_ id: String) {
-        pending.removeValue(forKey: id)?(.failure(id, RemoteError(.unavailable, "Not connected")))
+        pending.removeValue(forKey: id)?(.failure(id, Self.notConnected))
     }
 
     private func failPending() {
         let waiting = pending
         pending = [:]
-        for (id, handler) in waiting { handler(.failure(id, RemoteError(.unavailable, "Not connected"))) }
+        for (id, handler) in waiting { handler(.failure(id, Self.notConnected)) }
     }
+
+    nonisolated static let notConnected = RemoteError(.unavailable, "Not connected")
 
     static func message(for error: RemoteError?, host: String) -> String {
         if let error, let reason = error.reason, let words = words(for: reason, message: error.message, host: host) {
@@ -747,8 +797,8 @@ final class RemoteHostModel: Identifiable {
         }
     }
 
-    func upload(_ url: URL, mediaType: String) async -> String? {
-        let result = await RemoteFileUpload.send(url, mediaType: mediaType) { [weak self] part in
+    func upload(_ url: URL, name fileName: String? = nil, mediaType: String) async -> String? {
+        let result = await RemoteFileUpload.send(url, name: fileName, mediaType: mediaType) { [weak self] part in
             await self?.response(to: .uploadFile(part)) ?? .failure("", RemoteError(.unavailable))
         }
         switch result {

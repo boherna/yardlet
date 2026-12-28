@@ -41,13 +41,15 @@ $stage = Join-Path $work 'pack'
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory $stage | Out-Null
 $main = 'NativeHarnessClient.exe'
-Copy-Item (Join-Path $Binaries $main) $stage
+$helper = 'yardlet-mcp.exe'
+Copy-Item (Join-Path $Binaries $main), (Join-Path $Binaries $helper) $stage
 Get-ChildItem $Binaries -File | Where-Object { $_.Extension -in '.dll', '.pri', '.winmd' } | Copy-Item -Destination $stage
 Get-ChildItem $Binaries -Directory | Where-Object Name -match 'resources|bundle|^WindowsAppRuntime$' |
     Copy-Item -Destination $stage -Recurse
 if (-not (Test-Path (Join-Path $stage 'Microsoft.WindowsAppRuntime.Bootstrap.dll')) -or
+    -not (Test-Path (Join-Path $stage 'Microsoft.Web.WebView2.Core.dll')) -or
     -not (Test-Path (Join-Path $stage 'WindowsAppRuntime\MSIX.identities'))) {
-    throw "No Windows App SDK bootstrapper or runtime packages in $Binaries; run place-bootstrapper.ps1 first"
+    throw "No Windows App SDK bootstrapper, WebView2 library or runtime packages in $Binaries; run place-bootstrapper.ps1 first"
 }
 if (Test-Path (Join-Path $stage 'swiftCore.dll')) {
     'Swift runtime: the one beside the app'
@@ -62,6 +64,7 @@ if ($env:YARDLET_RELAY_URL -or (Test-Path (Join-Path $root 'Packaging/RelayURL')
     Get-ChildItem $Binaries -File | Where-Object Name -in 'YardletRelayURL', 'YardletRelayAlternateURL' | Copy-Item -Destination $stage
     if (Test-Path (Join-Path $stage 'YardletRelayURL')) { 'Relay: the one beside the app' } else { 'Relay: none built in' }
 }
+& (Join-Path $PSScriptRoot 'place-sign-ins.ps1') -Destination $stage
 Copy-Item (Join-Path $library 'lib/velopack_libc_win_x64_msvc.dll') $stage
 Copy-Item (Join-Path $root 'LICENSE'), (Join-Path $root 'THIRD_PARTY_NOTICES.md') $stage
 if ($UpdateFeed) {
@@ -73,7 +76,9 @@ if ($UpdateFeed) {
 $icon = Join-Path $stage 'Yardlet.ico'
 & (Join-Path $PSScriptRoot 'set-app-icon.ps1') -Executable (Join-Path $stage $main) -Icon $icon -Version $Version
 $executables = @(Get-ChildItem $stage -Recurse -File -Filter '*.exe' | ForEach-Object Name)
-if ($executables.Count -ne 1 -or $executables[0] -ne $main) { throw "The app's folder has other executables: $executables" }
+if (Compare-Object ($executables | Sort-Object) (@($main, $helper) | Sort-Object)) {
+    throw "The app's folder has other executables than $main and ${helper}: $executables"
+}
 Get-ChildItem $stage -Recurse -File | Measure-Object -Property Length -Sum |
     ForEach-Object { "Packed: $($_.Count) files, $([math]::Round($_.Sum / 1MB, 1)) MB, version $Version" }
 

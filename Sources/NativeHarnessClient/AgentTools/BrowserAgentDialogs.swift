@@ -24,6 +24,9 @@ enum BrowserAgentWorkspaceFile {
             throw BrowserAgentToolError("This task has no project folder, so no file can be uploaded.", outsideFolders(retry: .no))
         }
         let requested = PathRules.current.url(for: path, in: primary)
+        guard WorkspaceFileLocation.isHere(requested, from: roots) else {
+            throw BrowserAgentToolError("\(path) is outside this task's project folders.", outsideFolders(retry: .withChanges))
+        }
         let standardized = requested.standardizedFileURL
         let resolved = mode == .save
             ? standardized.deletingLastPathComponent().resolvingSymlinksInPath()
@@ -52,8 +55,34 @@ enum BrowserAgentWorkspaceFile {
     }
 
     static func privateCopy(of path: String, roots: [URL], in folder: URL) throws -> String {
+        let (input, name) = try openToRead(path, roots: roots)
+        let place = folder.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: place, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let copy = place.appending(path: name)
+        do { try StateFile.write(Data(), to: copy, isPrivate: true) } catch {
+            throw BrowserAgentToolError("Yardlet could not prepare \(name) for the upload.")
+        }
+        let output = try FileHandle(forWritingTo: copy)
+        defer { try? output.close() }
+        while let chunk = try input.read(upToCount: 1 << 20), !chunk.isEmpty {
+            try output.write(contentsOf: chunk)
+        }
+        return copy.path(percentEncoded: false)
+    }
+
+    private static func openToRead(_ path: String, roots: [URL]) throws -> (input: FileHandle, name: String) {
         #if os(Windows)
-        throw BrowserAgentToolError("Yardlet cannot hand \(path) to the page on this platform yet.")
+        for root in roots.map({ $0.standardizedFileURL.resolvingSymlinksInPath() }) {
+            guard let relative = PathRules.current.relativePath(of: URL(filePath: path), in: root) else { continue }
+            let parts = relative.split(separator: "/").map(String.init)
+            guard let name = parts.last else { throw BrowserAgentToolError("\(path) is not a file.") }
+            guard let file = ScopedFiles(root: root).openRegularFile(parts) else {
+                throw BrowserAgentToolError("\(path) changed while it was being read; try again.")
+            }
+            return (file.handle, name)
+        }
+        throw BrowserAgentToolError("\(path) is outside this task's project folders.", outsideFolders(retry: .withChanges))
         #else
         guard let real = canonicalPath(path),
               roots.compactMap({ canonicalPath($0.path(percentEncoded: false)) })
@@ -78,34 +107,21 @@ enum BrowserAgentWorkspaceFile {
         guard fstat(source, &status) == 0, status.st_mode & S_IFMT == S_IFREG else {
             throw BrowserAgentToolError("\(path) is not a file.")
         }
-        let place = folder.appending(path: UUID().uuidString, directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: place, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
-        let copy = place.appending(path: name)
-        do { try StateFile.write(Data(), to: copy, isPrivate: true) } catch {
-            throw BrowserAgentToolError("Yardlet could not prepare \(name) for the upload.")
-        }
-        let output = try FileHandle(forWritingTo: copy)
-        defer { try? output.close() }
-        while let chunk = try input.read(upToCount: 1 << 20), !chunk.isEmpty {
-            try output.write(contentsOf: chunk)
-        }
-        return copy.path(percentEncoded: false)
+        return (input, name)
         #endif
     }
 
     static func checkFolder(_ path: String, roots: [URL]) throws {
         let canonicalRoots = roots.compactMap { canonicalPath($0.path(percentEncoded: false)) }.map { URL(filePath: $0) }
         let folder = URL(filePath: path, directoryHint: .isDirectory)
-        guard let entries = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [.isSymbolicLinkKey]) else {
+        guard let walk = FolderWalk(folder, reading: [.isSymbolicLinkKey]) else {
             throw BrowserAgentToolError("\(path) could not be read.")
         }
-        for case let entry as URL in entries {
-            guard (try? entry.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true,
-                  let target = canonicalPath(entry.path(percentEncoded: false)),
+        while let entry = walk.next() {
+            guard entry.isLink, let target = canonicalPath(entry.url.path(percentEncoded: false)),
                   !canonicalRoots.contains(where: { contains($0, URL(filePath: target)) }) else { continue }
             throw BrowserAgentToolError("\(path) holds a link that leads outside this task's project folders "
-                + "(\(entry.lastPathComponent)), which an upload of the folder would follow. Remove the link, or "
+                + "(\(entry.url.lastPathComponent)), which an upload of the folder would follow. Remove the link, or "
                 + "upload the folder's files themselves.", outsideFolders(retry: .withChanges))
         }
     }
@@ -114,16 +130,19 @@ enum BrowserAgentWorkspaceFile {
         CanonicalPath.resolve(path)
     }
 
-    static func realPath(ofFileAddress address: String) -> String? {
+    static func realPath(ofFileAddress address: String, lookingIn folders: [URL] = []) -> String? {
         let value = address.trimmingCharacters(in: .whitespacesAndNewlines).filter { !"\t\n\r".contains($0) }
         guard BrowserURLPolicy.scheme(of: value) == "file" else { return nil }
         var rest = Substring(value.dropFirst("file:".count).replacingOccurrences(of: "\\", with: "/"))
+        var host = ""
         if rest.hasPrefix("//") {
             rest = rest.dropFirst(2)
-            rest = rest[(rest.firstIndex(of: "/") ?? rest.endIndex)...]
+            host = String(rest.prefix { $0 != "/" })
+            rest = rest.dropFirst(host.count)
         }
         let encoded = String(rest.prefix { $0 != "?" && $0 != "#" })
-        let path = encoded.removingPercentEncoding ?? encoded
+        let path = named(encoded.removingPercentEncoding ?? encoded, on: host.removingPercentEncoding ?? host)
+        guard WorkspaceFileLocation.names(aFileHere: path, from: folders) else { return path }
         let url = URL(filePath: path.hasPrefix("/") ? path : "/" + path).standardizedFileURL
         var existing = url, missing: [String] = []
         while !FileManager.default.fileExists(atPath: existing.path(percentEncoded: false)), existing.pathComponents.count > 1 {
@@ -131,6 +150,12 @@ enum BrowserAgentWorkspaceFile {
             existing.deleteLastPathComponent()
         }
         return missing.reduce(existing.resolvingSymlinksInPath()) { $0.appending(path: $1) }.path(percentEncoded: false)
+    }
+
+    private static func named(_ path: String, on host: String) -> String {
+        guard PathRules.current.isWindows, !host.isEmpty, host.lowercased() != "localhost" else { return path }
+        let isDrive = host.count == 2 && (host.hasSuffix(":") || host.hasSuffix("|"))
+        return (isDrive ? "/" : "//") + host.replacingOccurrences(of: "|", with: ":") + path
     }
 
     static func isInside(_ path: String, roots: [URL]) -> Bool {

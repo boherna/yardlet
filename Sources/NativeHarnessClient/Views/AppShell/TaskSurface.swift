@@ -122,7 +122,7 @@ struct TaskDetail: View {
                             pages: { [workspaceState] in
                                 TaskSidePanelTabs.visitedPageTabs(workspaceState.browserTabs,
                                                                   icons: workspaceState.browserClient?.addressHistory,
-                                                                  limit: SidePanelLauncher.pageCount)
+                                                                  limit: SidePanelLauncherList.pageCount)
                             },
                             tasks: { [sidePanelTasks] in sidePanelTasks?.choiceTabs() ?? [] },
                             onOpen: openSidePanel,
@@ -217,7 +217,6 @@ struct TaskDetail: View {
                     codexReading: workspaceState.codex,
                     actions: chatActions,
                     isReadingSavedConversation: isReadingSavedConversation,
-                    diagnosticID: session.id.uuidString,
                     renderState: workspaceState.conversationRender
                 )
                 .onChange(of: Self.runningSubtasks(
@@ -255,6 +254,7 @@ struct TaskDetail: View {
                     harness: session.harness, message: notice, recoverable: true,
                     onShowHarnessSettings: session.harness == .codex
                         ? onShowCodexCapabilities : conversationActions.showHarnessSettings,
+                    signIn: conversationActions.signIn,
                     providerNotices: conversationActions.providerNotices
                 )
                 .conversationColumn()
@@ -447,7 +447,7 @@ struct TaskDetail: View {
             onPrepareSettings: composerActions.prepareProviderSettings,
             accountMenu: railServices?.accountMenu,
             compact: .make(options: options, actions: promptActions, isRunning: isRunning,
-                           isAttached: isProviderAttached),
+                           isEditing: composerDraft.editState != nil, isAttached: isProviderAttached),
             connectors: composerConnectors,
             refreshConnectors: composerActions.refreshConnectors,
             backgroundTasks: activityActions,
@@ -487,6 +487,7 @@ struct TaskDetail: View {
                 case let .harnessSubtask(activity): subtasks?.stop?(activity)
                 case let .yardletAgent(agentID?, _):
                     if let run = railServices.agents.agentRun(agentID) { railServices.agents.stopAgentRun(run) }
+                case let .childTask(id): railServices.agents.stopChildTask(id)
                 default: break
                 }
             },
@@ -522,7 +523,7 @@ struct TaskDetail: View {
         case let .agentRun(id, title):
             AgentRunPane(title: title, run: railServices?.agents.agentRun(id),
                          kept: railServices?.agents.agentRun(id) == nil ? railServices?.agents.keptAgentRun(id) : nil,
-                         workspaceURL: session.workspaceURL, actions: conversationActions.answeringRequestsOnly,
+                         workspaceURL: session.workspaceURL, actions: conversationActions.answeringRequests(ofAgentRun: id),
                          onStop: railServices.map { services in { services.agents.stopAgentRun($0) } },
                          onClose: workspaceState.closePanelDetail)
                 .id(id)
@@ -873,7 +874,7 @@ struct TaskDetail: View {
             },
             activeID: panelState.trailingSurfaceID,
             choices: sidePanelChoices,
-            taskChoices: { tasks?.choiceTabs(limit: SidePanelTaskServices.menuCount) ?? [] },
+            taskChoices: { tasks?.choiceTabs(limit: SidePanelLauncherList.menuCount) ?? [] },
             select: { id in showSidePanelTab(id) },
             open: { id in openSidePanel(id) },
             closeTab: { id in closeSidePanelTab(id) },
@@ -1001,7 +1002,6 @@ struct TaskConversationView: View {
     var actions = ConversationActions()
     var turnWindowCount = ConversationTurnWindow.initialTurnCount
     var isReadingSavedConversation = false
-    var diagnosticID: String? = nil
     var renderState: ConversationRenderState? = nil
     var placement: ConversationPlacement = .task
 
@@ -1022,7 +1022,6 @@ struct TaskConversationView: View {
                 actions: actions,
                 turnWindowCount: turnWindowCount,
                 isLoading: isReadingSavedConversation,
-                diagnosticID: diagnosticID,
                 renderState: renderState
             )
         } else {
@@ -1036,7 +1035,6 @@ struct TaskConversationView: View {
                 placement: placement,
                 turnWindowCount: turnWindowCount,
                 isLoading: isReadingSavedConversation,
-                diagnosticID: diagnosticID,
                 renderState: renderState
             )
         }
@@ -1051,7 +1049,7 @@ extension TaskConversationView {
         transcriptReading: TranscriptReadingPosition? = nil, codexReading: TranscriptReadingPosition? = nil,
         actions: ConversationActions = ConversationActions(),
         turnWindowCount: Int = ConversationTurnWindow.initialTurnCount, isReadingSavedConversation: Bool = false,
-        diagnosticID: String? = nil, renderState: ConversationRenderState? = nil
+        renderState: ConversationRenderState? = nil
     ) {
         self.init(
             harness: harness, workspaceURL: workspaceURL, transcript: TranscriptTurns(entries),
@@ -1059,7 +1057,7 @@ extension TaskConversationView {
             codexHistorySelection: codexHistorySelection, providerSessionID: providerSessionID,
             transcriptReading: transcriptReading, codexReading: codexReading, actions: actions,
             turnWindowCount: turnWindowCount, isReadingSavedConversation: isReadingSavedConversation,
-            diagnosticID: diagnosticID, renderState: renderState)
+            renderState: renderState)
     }
 }
 

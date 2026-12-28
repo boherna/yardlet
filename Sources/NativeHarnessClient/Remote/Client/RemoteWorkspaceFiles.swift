@@ -46,8 +46,8 @@ struct RemoteWorkspaceFiles: WorkspaceFiles {
     }
 
     static func isSavable(_ path: String) -> Bool {
-        let names = PathRules.current.names(path)
-        return PathRules.current.isRelative(path) && names.first != "~"
+        let names = PathRules.windows.names(path)
+        return PathRules.windows.isRelative(path) && !RemoteFileReference.isAbsolute(path) && names.first != "~"
             && !names.contains { $0.isEmpty || $0 == "." || $0 == ".." }
     }
 
@@ -64,5 +64,19 @@ struct RemoteWorkspaceFiles: WorkspaceFiles {
     struct Refusal: LocalizedError {
         let errorDescription: String?
         init(_ words: String) { errorDescription = words }
+    }
+}
+
+extension RemoteHostModel {
+    func filesPanel(for taskID: String) -> WorkspaceFilesState {
+        if let state = files.openPanel(for: taskID) { return state }
+        let state = WorkspaceFilesState(preferences: files.panel(for: taskID),
+                                        provider: RemoteWorkspaceFiles(model: self, taskID: taskID))
+        state.onChange = { [weak files = self.files, weak state] in
+            guard let files, let state else { return }
+            files.keep(state.preferences, for: taskID)
+        }
+        files.note(openPanel: state, for: taskID)
+        return state
     }
 }

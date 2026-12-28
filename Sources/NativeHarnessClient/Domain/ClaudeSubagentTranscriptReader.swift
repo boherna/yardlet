@@ -1,6 +1,12 @@
 import Crypto
 import Foundation
 
+enum ClaudeTranscriptFileState: Equatable, Sendable {
+    case present
+    case absent
+    case uncertain
+}
+
 struct ClaudeSubagentTranscriptReader: Sendable {
     let configDirectory: URL
     var maximumBytes = 8 * 1_048_576
@@ -14,20 +20,23 @@ struct ClaudeSubagentTranscriptReader: Sendable {
 
     static func fileFingerprints(_ paths: [String], in session: SessionRecord) throws -> [String: String] {
         guard paths.count <= 256 else { throw HarnessAdapterError.capabilityUnavailable("Too many files to review") }
-        let roots = ([session.workspaceURL] + session.additionalRootURLs).map { $0.resolvingSymlinksInPath().standardizedFileURL }
+        let rules = PathRules.current
+        let roots = ([session.workspaceURL] + session.additionalRootURLs).map {
+            (written: $0.standardizedFileURL, real: $0.resolvingSymlinksInPath().standardizedFileURL)
+        }
         var result: [String: String] = [:]
         for path in paths {
-            let url = PathRules.current.url(for: path, in: session.workspaceURL).standardizedFileURL
-            guard let (root, relative) = roots.lazy.compactMap({ root in
-                PathRules.current.relativePath(of: url, in: root).flatMap { $0.isEmpty ? nil : (root, $0) }
+            let url = rules.url(for: path, in: session.workspaceURL).standardizedFileURL
+            guard let (root, relative) = roots.lazy.compactMap({ written, real in
+                (rules.relativePath(of: url, in: real) ?? rules.relativePath(of: url, in: written))
+                    .flatMap { $0.isEmpty ? nil : (real, $0) }
             }).first else {
                 throw HarnessAdapterError.capabilityUnavailable(L10n.string("A restore file is outside this project's folders."))
             }
             let components = relative.split(separator: "/").map(String.init)
             let files = ScopedFiles(root: root)
             guard files.isRegularFile(components) else {
-                let names = try files.names(Array(components.dropLast()), limit: 4_096)
-                guard !names.contains(components.last ?? "") else {
+                guard files.isAbsent(components) else {
                     throw HarnessAdapterError.capabilityUnavailable(L10n.string("A restore file cannot be safely reviewed."))
                 }
                 result[path] = "missing"
@@ -211,6 +220,28 @@ struct ClaudeSubagentTranscriptReader: Sendable {
         return requestEntries(value, sessionID: sessionID)
     }
 
+    func requestTexts(since date: Date, sessionID: String) throws -> [String] {
+        guard let path = try transcriptPath(sessionID: sessionID),
+              let loaded = try projectFiles.data(path, maximumBytes: ClaudeTranscriptTail.initialBytes, tail: true)
+        else { return [] }
+        let user = Data(#""type":"user""#.utf8)
+        return loaded.data.split(separator: 10).compactMap { line -> String? in
+            guard line.range(of: user) != nil, let value = Self.parseLine(Data(line)),
+                  value["type"]?.stringValue == "user", value["isSidechain"]?.boolValue != true,
+                  value["isMeta"]?.boolValue != true, !Self.isClaudesOwnNotice(value),
+                  (value["sessionId"] ?? value["session_id"])?.stringValue?.lowercased() == sessionID.lowercased(),
+                  let saved = value["timestamp"]?.stringValue.flatMap(Self.timestamp),
+                  saved >= date.addingTimeInterval(-0.001) else { return nil }
+            let content = value["message"]?["content"]
+            if let text = content?.stringValue { return text }
+            let blocks = content?.arrayValue ?? []
+            guard blocks.contains(where: { ["text", "image", "document"].contains($0["type"]?.stringValue ?? "") })
+            else { return nil }
+            return blocks.compactMap { $0["type"]?.stringValue == "text" ? $0["text"]?.stringValue : nil }
+                .joined(separator: "\n")
+        }
+    }
+
     func newestRequestClaudeSent(sessionID: String) throws -> [TranscriptEntry]? {
         guard let path = try transcriptPath(sessionID: sessionID),
               let loaded = try projectFiles.data(path, maximumBytes: ClaudeTranscriptTail.initialBytes, tail: true)
@@ -321,6 +352,37 @@ struct ClaudeSubagentTranscriptReader: Sendable {
     }
 
     static let resumedReadLimit = 64 * 1_048_576
+
+    func hasSavedTranscript(sessionID: String) throws -> Bool {
+        try transcriptPath(sessionID: sessionID) != nil
+    }
+
+    func transcriptFileState(sessionID: String, workspaceURL: URL) -> ClaudeTranscriptFileState {
+        guard UUID(uuidString: sessionID) != nil else { return .uncertain }
+        let files = projectFiles
+        let lowerName = "\(sessionID.lowercased()).jsonl"
+        let directFolders = Array(Set([
+            ClaudeConversationCatalog.projectFolderName(for: workspaceURL.resolvingSymlinksInPath()),
+            ClaudeConversationCatalog.projectFolderName(for: workspaceURL)
+        ]))
+        for folder in directFolders {
+            if files.isRegularFile([folder, lowerName]) { return .present }
+        }
+        do {
+            var found = 0
+            for directory in try files.directories([], limit: 512) {
+                for name in try files.names([directory], limit: 4_096)
+                    where name.lowercased() == lowerName {
+                    guard files.isRegularFile([directory, name]) else { return .uncertain }
+                    found += 1
+                    if found > 1 { return .uncertain }
+                }
+            }
+            return found == 1 ? .present : .absent
+        } catch {
+            return .uncertain
+        }
+    }
 
     private func transcriptPath(sessionID: String) throws -> [String]? {
         guard UUID(uuidString: sessionID) != nil else { throw sessionUnavailable() }

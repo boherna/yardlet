@@ -179,7 +179,7 @@ final class VaultTests: XCTestCase {
         generator.message = Data(export.utf8)
         let picture = try XCTUnwrap(generator.outputImage).transformed(by: CGAffineTransform(scaleX: 6, y: 6))
         let png = try XCTUnwrap(NSBitmapImageRep(ciImage: picture).representation(using: .png, properties: [:]))
-        let found = VaultQRCodeReader.setups(in: VaultQRCodeReader.messages(in: png))
+        let found = OneTimeCodeSetup.setups(in: VaultQRCodeReader.messages(in: png))
         XCTAssertEqual(found.unsupported, 1)
         XCTAssertEqual(found.setups.map(\.issuer), ["Example", "Second"])
         XCTAssertEqual(found.setups.map(\.account), ["ada@example.test", "grace@example.test"])
@@ -685,6 +685,30 @@ final class VaultTests: XCTestCase {
         center.isWalletEnabled = true
     }
 
+    func testWalletDraftsAndOffersKeepTheNumberAndAskOnlyForWhatIsNew() throws {
+        let card = VaultCard(name: "Ada Lovelace", number: "4242424242424242", expiryMonth: 7, expiryYear: 2034)
+        var draft = VaultCardDraft(card)
+        XCTAssertEqual(draft.number, "")
+        draft.nickname = "Travel"
+        XCTAssertEqual(draft.card?.id, card.id)
+        XCTAssertEqual(draft.card?.number, card.number)
+        draft.number = "4242 4242 4242 4243"
+        XCTAssertTrue(draft.isNumberWrong)
+        XCTAssertNil(draft.card)
+        XCTAssertFalse(VaultAddressDraft(nil).canSave)
+
+        let wallet = VaultWallet(cards: [card])
+        XCTAssertNil(BrowserWalletSaveOffer(saving: card, in: wallet))
+        let sent = try XCTUnwrap(BrowserWalletSaveOffer.sentCard(["number": card.number, "month": "8", "year": "35"]))
+        let offer = try XCTUnwrap(BrowserWalletSaveOffer(saving: sent, in: wallet))
+        XCTAssertTrue(offer.updates)
+        XCTAssertEqual(offer.card?.id, card.id)
+        XCTAssertEqual(offer.card?.name, "Ada Lovelace")
+        XCTAssertEqual(offer.question, L10n.format("Update the saved card %@?", card.label))
+        let fill = BrowserWalletFillOffer(which: .card, page: "https://shop.example/pay")
+        XCTAssertEqual(fill.question(fill.labels(in: wallet)), L10n.format("Fill the card %@?", card.label))
+    }
+
     func testMadePasswordsMeetTheRulesAndNeverReplaceASavedPassword() async throws {
         let random = VaultPasswordGenerator.systemRandomBytes
         for _ in 0..<200 {
@@ -705,6 +729,9 @@ final class VaultTests: XCTestCase {
             XCTAssertTrue(password.allSatisfy { $0.isLowercase || $0.isNumber || "!@".contains($0) }, password)
         }
         XCTAssertEqual(VaultPasswordGenerator.generate(rules: nil, fieldMaxLength: 8, random: random)?.count, 8)
+        let longest = VaultPasswordGenerator.maximumLength
+        XCTAssertEqual(VaultPasswordGenerator.generate(rules: nil, fieldMinLength: .max, random: random)?.count, longest)
+        XCTAssertEqual(VaultPasswordGenerator.generate(rules: PasswordRules("minlength: 999999999"), random: random)?.count, longest)
         XCTAssertNil(PasswordRules("not a rule"))
         XCTAssertNil(VaultPasswordGenerator.generate(rules: nil, random: { _ in nil }))
 

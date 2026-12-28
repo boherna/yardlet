@@ -26,6 +26,12 @@ final class NewTaskDraft {
 
     var parentTask: ParentTask?
 
+    func choose(_ project: Project) {
+        parentTask = nil
+        projectID = project.id
+        workspaceURL = project.primaryRoot
+    }
+
     func chooseChat() {
         parentTask = nil
         workspaceURL = nil
@@ -159,7 +165,7 @@ final class NewTaskDraft {
         let id = UUID()
         let taskID = UUID()
         let originalText: String
-        let attachments: [CodexUserInput]
+        var attachments: [CodexUserInput]
         let harness: HarnessKind
         let workspaceURL: URL?
         let projectID: UUID?
@@ -171,7 +177,11 @@ final class NewTaskDraft {
         var suggestion: NewTaskSuggestionOrigin? = nil
         var titleOverride: String? = nil
         var selectsTask = true
+        var isStillShown: @MainActor @Sendable () -> Bool = { true }
+        var isCalledOff: @MainActor @Sendable () -> Bool = { false }
+        var windowID: UUID? = nil
         var sentByPerson = false
+        var keepsFirstMessage = false
         var approvedLimit: PlanLimit? = nil
         var parentTaskID: UUID? = nil
         var takesDraftWorkspace = false
@@ -244,6 +254,7 @@ final class NewTaskDraft {
             registersProject: workspaceURL != nil && (parentTask == nil || projectID != nil)
         )
         blockedLimit = nil
+        notice = nil
         pendingSubmission = submission
         creationFailed = false
         creationError = nil
@@ -273,6 +284,21 @@ final class NewTaskDraft {
 }
 
 extension NewTaskDraft {
+    @discardableResult
+    func leaveUnofferedModel(of harness: HarnessKind, on connection: ProviderConnection?,
+                             catalogs: HarnessModelCatalogStore) -> Bool {
+        guard !isCreating, var choice = modelChoices[harness],
+              let model = AppModel.modelOption(choice.providerOptions(for: harness), harness: harness),
+              catalogs.surelyLacks(model, harness: harness, connection: connection) else { return false }
+        choice.model = nil
+        choice.effort = nil
+        choice.serviceTier = nil
+        modelChoices[harness] = choice
+        notice = L10n.format("This account doesn't offer %@, so the default model is selected.",
+                             HarnessModelCatalogStore.modelName(model, harness: harness))
+        return true
+    }
+
     func refusesAttachments(options: ComposerSessionOptions?) -> Bool {
         guard !attachments.isEmpty, let options, options.submission == .providerInput,
               case let .refuse(why) = options.input.submission(for: .init(inputs: [.text(text)] + attachments))

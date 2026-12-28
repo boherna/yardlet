@@ -5,10 +5,10 @@ extension AppModelRemoteBridge {
     func nextStep(taskID: String, turnID: String, action: RemoteNextStep, text: String?) async -> RemoteError? {
         guard let model, let session = session(taskID) else { return RemoteError(.notFound) }
         guard !model.isHeld(session, by: TaskBlocker.holdingOffActions) else {
-            return RemoteError(.busy, "The task is changing on the Mac", reason: .changing)
+            return RemoteError(.busy, "The task is changing on the \(HostWords.kind)", reason: .changing)
         }
         guard model.composerDrafts.tasks.existingDraft(for: session.id)?.editState == nil else {
-            return RemoteError(.busy, "A message is being edited on the Mac", reason: .editing)
+            return RemoteError(.busy, "A message is being edited on the \(HostWords.kind)", reason: .editing)
         }
         let presentation = presentation(of: session, in: model)
         guard let turn = presentation.turns.first(where: { $0.id == turnID }) else { return RemoteError(.notFound) }
@@ -43,7 +43,8 @@ extension AppModelRemoteBridge {
             }
             if action == .answer, let busy = busy() { return RemoteError(.busy, busy.message, reason: busy.reason) }
             Task { await model.submitCodex(CodexComposerDraft(inputs: [.text(reply)]),
-                                            action: action == .answerWhileWorking ? .steer : .automatic, to: session) }
+                                            action: action == .answerWhileWorking ? .steer : .automatic, to: session,
+                                            returning: .queue) }
         case .retry:
             guard turn.actions.canRetry else { return RemoteError(.notAllowed) }
             if let busy = busy(false) { return busy }

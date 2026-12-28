@@ -39,6 +39,7 @@ struct SystemNotificationTarget: Equatable, Sendable {
     static let mailThreadKey = "yardletMailThread"
     static let remoteHostKey = "yardletRemoteHost"
     static let remoteTaskKey = "yardletRemoteTask"
+    static let remoteSettingsKey = "yardletRemoteSettings"
 
     let sessionID: UUID?
     var requestID: String?
@@ -47,6 +48,16 @@ struct SystemNotificationTarget: Equatable, Sendable {
     var personalAgent: PersonalAgentReveal?
     var mailThread: MailThreadKey?
     var remoteTask: RemoteTaskReveal?
+    var opensRemoteSettings = false
+
+    static var remoteSettings: SystemNotificationTarget {
+        SystemNotificationTarget(opensRemoteSettings: true)
+    }
+
+    private init(opensRemoteSettings: Bool) {
+        sessionID = nil
+        self.opensRemoteSettings = opensRemoteSettings
+    }
 
     init(sessionID: UUID, requestID: String? = nil, browserTab: UUID? = nil, simulator: Bool = false) {
         self.sessionID = sessionID
@@ -87,6 +98,10 @@ struct SystemNotificationTarget: Equatable, Sendable {
                       requestID: (userInfo[Self.requestKey] as? String).flatMap { $0.isEmpty ? nil : $0 })
             return
         }
+        if userInfo[Self.remoteSettingsKey] as? String == "1" {
+            self.init(opensRemoteSettings: true)
+            return
+        }
         guard let text = userInfo[Self.sessionKey] as? String, let id = UUID(uuidString: text) else { return nil }
         self.init(sessionID: id, requestID: (userInfo[Self.requestKey] as? String).flatMap { $0.isEmpty ? nil : $0 },
                   browserTab: (userInfo[Self.browserTabKey] as? String).flatMap(UUID.init(uuidString:)),
@@ -105,6 +120,7 @@ struct SystemNotificationTarget: Equatable, Sendable {
         if let mailThread, let data = try? JSONEncoder().encode(mailThread) {
             info[Self.mailThreadKey] = String(decoding: data, as: UTF8.self)
         }
+        if opensRemoteSettings { info[Self.remoteSettingsKey] = "1" }
         if let remoteTask {
             info[Self.remoteHostKey] = remoteTask.hostID
             info[Self.remoteTaskKey] = remoteTask.taskID
@@ -168,7 +184,7 @@ extension SystemNotificationResponse {
         }
     }
 
-    private static func escaped(_ text: String) -> String {
+    static func escaped(_ text: String) -> String {
         text.addingPercentEncoding(withAllowedCharacters: unescaped) ?? ""
     }
 }
@@ -290,8 +306,24 @@ enum NotificationSound {
     static let key = "YardletNotificationSound"
     static let standard = "default"
     static let none = "none"
+#if os(Windows)
+    static let systemSounds = ["IM", "Mail", "Reminder", "SMS"]
+
+    static func title(of sound: String) -> String {
+        switch sound {
+        case "IM": L10n.string("Instant message")
+        case "Mail": L10n.string("New mail")
+        case "Reminder": L10n.string("Reminder")
+        case "SMS": L10n.string("Text message")
+        default: sound
+        }
+    }
+#else
     static let systemSounds = ["Basso", "Blow", "Bottle", "Frog", "Funk", "Glass", "Hero", "Morse", "Ping", "Pop",
                                "Purr", "Sosumi", "Submarine", "Tink"]
+
+    static func title(of sound: String) -> String { sound }
+#endif
 
     static func current(in defaults: UserDefaults = .yardlet) -> String {
         offered(defaults.string(forKey: key))

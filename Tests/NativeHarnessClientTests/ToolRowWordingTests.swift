@@ -121,7 +121,13 @@ final class ToolRowWordingTests: XCTestCase {
             ("bash -lc git-status", "git-status"),
             (#"/bin/zsh -lc 'python3 - <<'"'"'PY'"'"'"# + "\nprint(1)\nPY'", "python3 - <<'PY'\nprint(1)\nPY"),
             (#"/bin/zsh -lc 'it'\''s'"#, "it's"),
-            (#"/bin/zsh -lc "echo \"hi\" \$HOME \\ \`date\`""#, #"echo "hi" $HOME \ `date`"#)
+            (#"/bin/zsh -lc "echo \"hi\" \$HOME \\ \`date\`""#, #"echo "hi" $HOME \ `date`"#),
+            (#"'C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe' -Command 'Get-ChildItem $HOME'"#,
+             "Get-ChildItem $HOME"),
+            (#"'C:\Program Files\PowerShell\7\pwsh.exe' -NoLogo -NoProfile -Command "echo 'a b'""#, "echo 'a b'"),
+            ("pwsh -c Get-Date", "Get-Date"),
+            ("powershell.exe -Command 'try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\nGet-Date'",
+             "Get-Date")
         ]
         for (command, inner) in wrapped {
             XCTAssertEqual(CodexShellCommand.innerScript(of: command), inner, command)
@@ -143,6 +149,13 @@ final class ToolRowWordingTests: XCTestCase {
             "/bin/zsh -lc ''",
             "/bin/zsh -lc ",
             "echo /bin/zsh -lc 'echo hi'",
+            "pwsh -File build.ps1",
+            "pwsh -Command",
+            "pwsh -Command 'Get-Date' extra",
+            "pwsh -Command 'Get-Date'; Remove-Item x",
+            "pwsh -EncodedCommand ZQ==",
+            #"C:\tools\pwsh.exe -Command Get-Date"#,
+            "my-pwsh -Command Get-Date",
             "swift test"
         ]
         for command in lookAlikes {
@@ -180,7 +193,7 @@ final class ToolRowWordingTests: XCTestCase {
         host.settle()
         let elements = host.accessibilityElements()
         let words = ConversationLineWording.codex(.unknown(command: "rg -n 'TODO' Sources | head -5"), phase: .failed)
-        XCTAssertTrue(elements.contains(label: words.text, value: L10n.string("Expanded")), "a failed one opens: \(elements)")
+        XCTAssertTrue(elements.contains(label: words.text + ", " + L10n.string("Failed"), value: L10n.string("Expanded")), "a failed one opens: \(elements)")
         XCTAssertTrue(elements.contains { $0.label == original || $0.value == original }, "the whole command: \(elements)")
         XCTAssertTrue(elements.contains { $0.label == L10n.format("Exit code %lld", 2) || $0.value == L10n.format("Exit code %lld", 2) },
                       "\(elements)")
@@ -217,6 +230,8 @@ final class ToolRowWordingTests: XCTestCase {
             ("TodoWrite", ["todos": [["content": "Fix", "status": "pending"]]], .completed, "Updated todos", "할 일 업데이트됨"),
             ("TodoWrite", ["todos": [["content": "Fix", "status": "pending"]]], .failed, "Failed to update todos", "할 일 업데이트 실패"),
             ("TodoWrite", ["todos": [Any]()], .completed, "Cleared todos", "할 일 지워짐"),
+            ("TodoWrite", ["todos": [Any]()], .failed, "Failed to update todos", "할 일 업데이트 실패"),
+            ("mcp__github__create_issue", ["title": "Bug"], .failed, "github: create issue", "github: create issue"),
             ("TodoWrite", ["todos": [Any]()], .running, "Updating todos", "할 일 업데이트 중"),
             ("mcp__github__create_issue", ["title": "Bug"], .completed, "Used github: create issue",
              "github: create issue 사용함"),
@@ -248,7 +263,7 @@ final class ToolRowWordingTests: XCTestCase {
         XCTAssertEqual(words(described, .stopped, en), "Run the tests Stopped")
         XCTAssertEqual(words(described, .stopped, ko), "Run the tests 중지됨")
         XCTAssertEqual(words(described, .failed, en), "Failed to run the tests")
-        XCTAssertEqual(words(described, .failed, ko), "run the tests 실패")
+        XCTAssertEqual(words(described, .failed, ko), "Run the tests 실패")
         let noun: [String: Any] = ["command": "git status", "description": "Git status check"]
         XCTAssertEqual(words(noun, .completed, en), "Git status check")
         XCTAssertEqual(words(noun, .failed, en), "Failed to run Git status check")

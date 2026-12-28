@@ -1135,6 +1135,24 @@ final class RemoteBridgeTests: XCTestCase {
         XCTAssertEqual(actual.state.runs, original.state.runs)
         XCTAssertEqual(actual.isEnabled, original.isEnabled)
         XCTAssertNil(actual.origin)
+        XCTAssertEqual(supplied.prompt, "TOKEN=•••1 Read •••2")
+        supplied.prompt = "Read •••"
+        let unclear = try await bridge.saveScheduledTask(scheduleID: original.id.uuidString, definition: JSONEncoder().encode(supplied),
+            settings: [:], confirmed: false)
+        guard case let .failure(unclearError) = unclear else { return XCTFail("A mark was stored over the hidden instructions") }
+        XCTAssertEqual(unclearError.reason, .failed)
+        XCTAssertEqual(model.scheduledTasks.schedule(id: original.id)?.prompt, original.prompt)
+        supplied.prompt = "Say •••1"
+        let shown = try await bridge.saveScheduledTask(scheduleID: original.id.uuidString, definition: JSONEncoder().encode(supplied),
+            settings: [:], confirmed: false)
+        guard case let .failure(shownError) = shown else { return XCTFail("An edit showed what the host had hidden") }
+        XCTAssertEqual(shownError.reason, .failed)
+        XCTAssertEqual(model.scheduledTasks.schedule(id: original.id)?.prompt, original.prompt)
+        supplied.prompt = "Read •••2 every morning"
+        _ = try await bridge.saveScheduledTask(scheduleID: original.id.uuidString, definition: JSONEncoder().encode(supplied),
+            settings: [:], confirmed: false).get()
+        XCTAssertEqual(model.scheduledTasks.schedule(id: original.id)?.prompt, "Read /tmp/other-private-file every morning")
+        supplied.prompt = "Read •••"
         let elevated = try await bridge.saveScheduledTask(scheduleID: original.id.uuidString, definition: JSONEncoder().encode(supplied),
             settings: ["permissionMode": "bypassPermissions"], confirmed: false)
         guard case let .failure(error) = elevated else { return XCTFail("Unconfirmed elevated permissions saved") }
@@ -1179,6 +1197,87 @@ final class RemoteBridgeTests: XCTestCase {
         XCTAssertNil(deleted)
         XCTAssertNil(model.scheduledTasks.schedule(id: original.id))
         await model.shutdown()
+    }
+
+    func testAFinishedTurnIsAnnouncedUnlessThePersonStoppedItOrMoreFollows() async throws {
+        let folder = URL(filePath: "/tmp/remote-bridge-finishes", directoryHint: .isDirectory)
+        func task(_ title: String, _ status: SessionStatus, _ completion: SessionCompletionState) -> SessionRecord {
+            SessionRecord(harness: .claudeCode, workspaceURL: folder, runtimeExecutableURL: URL(filePath: "/tmp/claude"),
+                          title: title, status: status, hasUnreadUpdate: true, completionState: completion)
+        }
+        let finished = task("Finished", .ready, .completed), stopped = task("Stopped", .ready, .completed)
+        let queued = task("Queued", .ready, .completed), cutOff = task("Cut off", .ready, .interrupted)
+        let new = task("New", .ready, .none), failed = task("Failed", .failed, .failed), running = task("Running", .running, .none)
+        let tasks = [finished, stopped, queued, cutOff, new, failed, running]
+        let asked = [TranscriptEntry(content: .user(text: "Go")), TranscriptEntry(content: .assistant(text: "Done", isStreaming: false))]
+        let model = try Self.model(sessions: tasks, transcripts: Dictionary(uniqueKeysWithValues: tasks.map { ($0.id, asked) }),
+                                   queues: [queued.id: [QueuedFollowUp(draft: CodexComposerDraft(inputs: [.text("And then")]))]])
+        model.continuations.stoppedByPerson.insert(stopped.id)
+        let bridge: any RemoteBridge = AppModelRemoteBridge(model: model)
+        for (session, announces) in [(finished, true), (stopped, false), (queued, false), (cutOff, false), (new, false),
+                                     (failed, true), (running, false)] {
+            let answer = await bridge.announcesFinish(of: session.id.uuidString)
+            XCTAssertEqual(answer, announces, session.title)
+        }
+        await model.shutdown()
+    }
+
+    func testATurnStoppedToSendAMessageIsNoResultAndTheNextOneIs() async throws {
+        let task = SessionRecord(harness: .claudeCode, workspaceURL: URL(filePath: "/tmp/remote-bridge-send-now", directoryHint: .isDirectory),
+                                 runtimeExecutableURL: URL(filePath: "/tmp/agent"), title: "Stopped", status: .running)
+        let model = try Self.model(sessions: [task], transcripts: [task.id: [TranscriptEntry(content: .user(text: "Go"))]])
+        let stops = model.sessionTools.stops(of: task.id)
+        var sequence: UInt64 = 0
+        func accept(_ payloads: HarnessEventPayload...) async {
+            for payload in payloads {
+                sequence += 1
+                await model.accept(HarnessEventEnvelope(localSessionID: task.id, sequence: sequence, payload: payload))
+            }
+        }
+        func completion() -> SessionCompletionState? { model.store.sessions.first { $0.id == task.id }?.completionState }
+        func isUnread() -> Bool? { model.store.sessions.first { $0.id == task.id }?.hasUnreadUpdate }
+        await accept(.turnStopped, .turnCompleted)
+        XCTAssertEqual(completion(), SessionCompletionState.none)
+        XCTAssertEqual(isUnread(), false)
+        XCTAssertTrue(model.continuations.stoppedTurns.contains(task.id), "the end of the turn still knows that it was stopped")
+        XCTAssertEqual(model.sessionTools.stops(of: task.id), stops + 1)
+        await accept(.sessionStatusChanged(.ready))
+        XCTAssertFalse(model.continuations.stoppedTurns.contains(task.id))
+        await accept(.sessionStatusChanged(.running), .turnCompleted, .sessionStatusChanged(.ready))
+        XCTAssertEqual(completion(), .completed)
+        XCTAssertEqual(isUnread(), true)
+        await model.shutdown()
+    }
+
+    func testAStoppedTurnEndsAsAStopAndNotAsAResult() async throws {
+        let folder = URL(filePath: "/tmp/remote-bridge-stops", directoryHint: .isDirectory)
+        for harness in [HarnessKind.claudeCode, .openCode, .pi] {
+            let stopped = SessionRecord(harness: harness, workspaceURL: folder, runtimeExecutableURL: URL(filePath: "/tmp/agent"),
+                                        title: "Stopped", status: .running)
+            let finished = SessionRecord(harness: harness, workspaceURL: folder, runtimeExecutableURL: URL(filePath: "/tmp/agent"),
+                                         title: "Finished", status: .running)
+            let said = [TranscriptEntry(content: .user(text: "Go")), TranscriptEntry(content: .assistant(text: "Half", isStreaming: false))]
+            let model = try Self.model(sessions: [stopped, finished], transcripts: [stopped.id: said, finished.id: said])
+            model.continuations.stoppedByPerson.insert(stopped.id)
+            for id in [stopped.id, finished.id] {
+                await model.accept(HarnessEventEnvelope(localSessionID: id, sequence: 1, payload: .turnCompleted))
+                await model.accept(HarnessEventEnvelope(localSessionID: id, sequence: 2, payload: .sessionStatusChanged(.ready)))
+            }
+            let stop = try XCTUnwrap(model.store.sessions.first { $0.id == stopped.id })
+            XCTAssertEqual(stop.status, .ready)
+            XCTAssertEqual(stop.completionState, SessionCompletionState.none)
+            XCTAssertFalse(stop.hasUnreadUpdate)
+            XCTAssertEqual(model.transcripts[stopped.id]?.map(\.content), said.map(\.content), "what was said before the stop stays")
+            XCTAssertNotNil(model.transcripts[stopped.id]?.last?.turnStoppedAt)
+            let end = try XCTUnwrap(model.store.sessions.first { $0.id == finished.id })
+            XCTAssertEqual(end.completionState, .completed)
+            XCTAssertTrue(end.hasUnreadUpdate)
+            XCTAssertNil(model.transcripts[finished.id]?.last?.turnStoppedAt)
+            model.continuations.stoppedByPerson.remove(stopped.id)
+            XCTAssertEqual(model.sessionToolOutcome(of: stopped.id).state, "stopped", "as after a restart")
+            XCTAssertNotEqual(model.sessionToolOutcome(of: finished.id).state, "stopped")
+            await model.shutdown()
+        }
     }
 
     func testScheduledTasksAreTheMacsListAndActThroughItsMenu() async throws {
@@ -1628,7 +1727,7 @@ final class RemoteBridgeTests: XCTestCase {
             let message = RemoteJSON.string(JSONValue.object(["method": .string("Runtime.bindingCalled"), "params": .object([
                 "name": .string(binding), "payload": .string(payload), "executionContextId": .integer(3)
             ])]))
-            connection.eventHandler?(.devTools(tab: tab.id, message: message))
+            connection.eventHandler?(.devTools(tab: tab.id, message: .text(message)))
         }
         func answered(_ id: Int, _ taken: Bool) -> Bool {
             connection.calls.contains {
@@ -3241,9 +3340,69 @@ final class RemoteBridgeTests: XCTestCase {
         guard case let .failure(connectorError) = disconnectedToggle else { return XCTFail("Disconnected connector toggled") }
         XCTAssertEqual(connectorError.code, RemoteErrorCode.notAllowed)
 
+        XCTAssertEqual(connectorOff.connectors.map(\.actions), [["disconnect", "remove"], ["remove"], ["disconnect", "remove"]])
+        let disconnected = try await bridge.hostConnectorAction(id: githubID.uuidString, action: .disconnect, confirmed: false).get()
+        XCTAssertEqual(connectorCenter.record(githubID)?.status, .notConnected)
+        XCTAssertEqual(disconnected.connectors.first { $0.id == githubID.uuidString }?.actions, ["remove"])
+        let refused = [
+            await bridge.hostConnectorAction(id: githubID.uuidString, action: .disconnect, confirmed: false),
+            await bridge.hostConnectorAction(id: githubID.uuidString, action: .remove, confirmed: false),
+            await bridge.hostConnectorAction(id: UUID().uuidString, action: .remove, confirmed: true)
+        ].map { result -> RemoteErrorCode? in
+            if case let .failure(error) = result { error.code } else { nil }
+        }
+        XCTAssertEqual(refused, [.notAllowed, .notAllowed, .notFound])
+        XCTAssertNotNil(connectorCenter.record(githubID))
+        let removed = try await bridge.hostConnectorAction(id: githubID.uuidString, action: .remove, confirmed: true).get()
+        XCTAssertEqual(removed.connectors.map(\.name), ["Linear", "Local server"])
+        XCTAssertNil(connectorCenter.record(githubID))
+
         let claudeAIOff = try await bridge.setHostConnector(id: YardletSetting.claudeAIConnectors.id, enabled: false).get()
         XCTAssertFalse(ClaudeAIConnectorPreference.isEnabled(in: defaults))
         XCTAssertFalse(claudeAIOff.claudeAIConnectors)
+
+        await (bridge as any RemoteBridge).setWatchingHostAccounts(false)
+        await model.shutdown()
+    }
+
+    func testAConnectorChangeFromOneDeviceIsAnnouncedOnceToTheOthers() async throws {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: testDefaultsSuite("RemoteBridgeTests")))
+        let github = ConnectorRecord(name: "GitHub", slug: "github", serverURL: URL(string: "https://api.githubcopilot.com/mcp/")!,
+                                     authorization: .oauth, status: .connected, presetID: "github")
+        let center = ConnectorCenter(environment: .init(
+            repository: InMemoryConnectorRepository(records: [github]), credentials: InMemoryConnectorCredentialStore(),
+            http: URLSessionConnectorTransport(), userAgent: nil, sha256: { $0 }, clientVersion: "test"))
+        let model = AppModel(
+            store: SessionStore(repository: InMemorySessionRepository()),
+            runtimeSelections: RuntimeSelectionStore(defaults: defaults, discoversRuntimes: false, candidates: { _ in [] }),
+            connections: ProviderConnectionStore(fileURL: nil, snapshotCacheURL: nil, defaults: defaults),
+            preferences: defaults, restoresIndexOnLaunch: false)
+        model.connectorCenter = center
+        let bridge = AppModelRemoteBridge(model: model)
+        let signals = SignalRecorder()
+        bridge.setChangeHandler { signals.record($0) }
+        func announced() async throws -> Int {
+            try await Task.sleep(for: .milliseconds(200))
+            return signals.changes.filter { $0 == .hostAccounts }.count
+        }
+        let id = github.id.uuidString
+
+        await (bridge as any RemoteBridge).setWatchingHostAccounts(true)
+        _ = try await bridge.hostAccounts(refreshHarnesses: []).get()
+        var count = try await announced()
+        XCTAssertEqual(count, 0, "The first read is an answer, not a change")
+        _ = try await bridge.setHostConnector(id: id, enabled: false).get()
+        count = try await announced()
+        XCTAssertEqual(count, 1)
+        _ = try await bridge.hostConnectorAction(id: id, action: .disconnect, confirmed: false).get()
+        count = try await announced()
+        XCTAssertEqual(count, 2)
+        _ = try await bridge.hostConnectorAction(id: id, action: .remove, confirmed: true).get()
+        count = try await announced()
+        XCTAssertEqual(count, 3)
+        _ = try await bridge.hostAccounts(refreshHarnesses: []).get()
+        count = try await announced()
+        XCTAssertEqual(count, 3)
 
         await (bridge as any RemoteBridge).setWatchingHostAccounts(false)
         await model.shutdown()
@@ -3508,7 +3667,7 @@ final class AnsweringHostConnection: BrowserHostConnection {
         let answer = refuses.contains(method) ? #"{"id":\#(id),"error":{"code":-32000,"message":"refused"}}"#
             : #"{"id":\#(id),"result":\#(result)}"#
         DispatchQueue.main.async { [weak self] in
-            MainActor.assumeIsolated { self?.eventHandler?(.devTools(tab: tab, message: answer)) }
+            MainActor.assumeIsolated { self?.eventHandler?(.devTools(tab: tab, message: .text(answer))) }
         }
     }
 

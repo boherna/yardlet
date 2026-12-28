@@ -40,7 +40,7 @@ extension AppModel {
     func handleRemoteHostAttention(host: RemoteHostModel, event: RemoteEvent) {
         if RemoteAttentionNotice.withdrawn(hostID: host.id, event: event) != nil {
             if let taskID = event.taskId {
-                withdrawRemoteTaskNotification(hostID: host.id, taskID: taskID)
+                withdrawRemoteTaskNotification(hostID: host.id, taskID: taskID, forgetApprovals: event.state != .waiting)
             }
             return
         }
@@ -118,9 +118,7 @@ extension AppModel {
     }
 
     private func isRemoteTaskShownInFront(host: RemoteHostModel, taskID: String) -> Bool {
-        applicationAttention?.isActive == true
-            && host.isWindowInFront
-            && host.selection == .task(taskID)
+        applicationAttention?.isActive == true && host.isShowingTaskInFront(taskID)
     }
 
     private static func remoteNotificationKey(hostID: String, taskID: String) -> String {

@@ -11,9 +11,7 @@ struct ConnectorSettingsView: View {
     var onRemoteConnect: ((ConnectorRecord) -> Void)? = nil
     @State private var adding: ConnectorAddSheet.Start?
     @AppStorage(ClaudeAIConnectorPreference.key) private var claudeAIConnectors = false
-    @AppStorage(Self.importDismissedKey) private var importDismissed = false
-
-    static let importDismissedKey = "YardletConnectorImportDismissed"
+    @AppStorage(ConnectorImportSuggestion.dismissedKey) private var importDismissed = false
 
     var body: some View {
         let records = ConnectorSettingsState.ordered(center)
@@ -43,7 +41,7 @@ struct ConnectorSettingsView: View {
                 .font(.callout)
             }
 
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: ParitySpace.s8) {
                 HStack(alignment: .firstTextBaseline) {
                     Text(L10n.string("Your connectors"))
                         .font(.headline)
@@ -127,8 +125,8 @@ struct ConnectorSettingsView: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 24)
-        .padding(.horizontal, 16)
+        .padding(.vertical, ParitySpace.s24)
+        .padding(.horizontal, ParitySpace.s16)
         .parityCard()
     }
 
@@ -159,17 +157,10 @@ struct ConnectorSetupTiles: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             VStack(spacing: 0) {
-                tile(name: "Google", detail: L10n.string("Gmail · Calendar · Drive"), status: googleStatus,
-                     done: googleConnected > 0, preset: "gmail")
-                Divider().padding(.leading, 42)
-                tile(name: "Microsoft 365", detail: L10n.string("Outlook · OneDrive · Teams"), status: microsoftStatus,
-                     done: center.canSignInWithMicrosoft && microsoftConnected > 0, preset: "outlook-mail")
-                Divider().padding(.leading, 42)
-                tile(name: "Slack", detail: L10n.string("From Yardlet's manifest"), status: slackStatus,
-                     done: slack?.status == .connected, preset: "slack")
-                Divider().padding(.leading, 42)
-                tile(name: "Zoom", detail: L10n.string("Meetings · Chat · Docs"), status: zoomStatus,
-                     done: zoom.contains { $0.status == .connected }, preset: "zoom-meetings")
+                ForEach(Array(ConnectorSetupTile.all(in: center).enumerated()), id: \.element.id) { index, tile in
+                    if index > 0 { Divider().padding(.leading, 42) }
+                    row(tile)
+                }
             }
             .padding(.horizontal, SettingsMetrics.groupHorizontalPadding)
             .parityCard()
@@ -177,140 +168,35 @@ struct ConnectorSetupTiles: View {
         }
     }
 
-    private var googleConnected: Int {
-        center.googleAccounts.filter { $0.services.contains { $0.status == .connected } }.count
-    }
-
-    private var googleStatus: String {
-        let count = center.googleAccounts.count
-        guard count == 0 else { return L10n.format("%lld Google accounts", Int64(count)) }
-        return center.googleAppClientID == nil ? L10n.string("Not set up") : L10n.string("App saved · no account yet")
-    }
-
-    private var microsoftConnected: Int {
-        center.microsoftAccounts.filter { $0.services.contains { $0.status == .connected } }.count
-    }
-
-    private var microsoftStatus: String {
-        guard center.canSignInWithMicrosoft else { return L10n.string("Not set up") }
-        let count = center.microsoftAccounts.count
-        guard count == 0 else { return L10n.format("%lld Microsoft accounts", Int64(count)) }
-        return center.microsoftApp == nil ? L10n.string("Sign in to start") : L10n.string("App saved · no account yet")
-    }
-
-    private var zoom: [ConnectorRecord] {
-        center.connectors.filter { $0.preset?.isZoom == true }
-    }
-
-    private var zoomStatus: String {
-        zoom.isEmpty ? L10n.string("Not set up") : L10n.format("%lld products added", Int64(zoom.count))
-    }
-
-    private var slack: ConnectorRecord? {
-        center.connectors.first { $0.presetID == "slack" && $0.preset != nil }
-    }
-
-    private var slackStatus: String {
-        guard let slack else { return L10n.string("Not set up") }
-        return ConnectorSettingsState.make(slack, in: center).word
-    }
-
-    private func tile(name: String, detail: String, status: String, done: Bool, preset id: String) -> some View {
-        HStack(alignment: .center, spacing: 12) {
-            ConnectorIcon(name: name, presetID: id == "gmail" ? nil : id, sources: id == "gmail" ? .google : nil, size: 30)
+    private func row(_ tile: ConnectorSetupTile) -> some View {
+        HStack(alignment: .center, spacing: ParitySpace.s12) {
+            ConnectorIcon(name: tile.name, presetID: tile.id == "gmail" ? nil : tile.id,
+                          sources: tile.id == "gmail" ? .google : nil, size: 30)
             VStack(alignment: .leading, spacing: 2) {
-                Text(name).font(SettingsMetrics.titleFont)
-                Text(detail).font(SettingsMetrics.detailFont).foregroundStyle(.secondary).lineLimit(1)
+                Text(tile.name).font(SettingsMetrics.titleFont)
+                Text(tile.detail).font(SettingsMetrics.detailFont).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 8)
             HStack(spacing: 5) {
-                Circle().fill(done ? Color.green : Color.secondary.opacity(0.5)).frame(width: 7, height: 7)
-                Text(status).font(.caption.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)
+                Circle().fill(tile.isDone ? Color.green : Color.secondary.opacity(0.5)).frame(width: 7, height: 7)
+                Text(tile.status).font(.caption.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)
             }
             .fixedSize()
-            Button(done ? L10n.string("Open") : L10n.string("Set up…")) {
-                if let preset = ConnectorPreset.preset(id: id) { onOpen(preset) }
+            Button(tile.action) {
+                if let preset = ConnectorPreset.preset(id: tile.id) { onOpen(preset) }
             }
             .controlSize(.small)
         }
-        .padding(.vertical, 12)
+        .padding(.vertical, ParitySpace.s12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .settingsAnchor(SettingsSearch.Anchor.setUp(id))
+        .settingsAnchor(SettingsSearch.Anchor.setUp(tile.id))
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(L10n.format("Set up %@", name))
-        .accessibilityValue(status)
+        .accessibilityLabel(L10n.format("Set up %@", tile.name))
+        .accessibilityValue(tile.status)
     }
 }
 
-enum ConnectorSettingsState: Equatable {
-    case connected(tools: Int)
-    case connecting
-    case waitingForBrowser
-    case needsSignIn
-    case error(String)
-    case notConnected
-
-    static func make(_ record: ConnectorRecord, activity: ConnectorCenter.Activity?, failure: String?) -> Self {
-        switch activity {
-        case .connecting?: return .connecting
-        case .waitingForBrowser?: return .waitingForBrowser
-        case nil: break
-        }
-        if let failure, !failure.isEmpty, record.status != .connected { return .error(failure) }
-        switch record.status {
-        case .connected: return .connected(tools: record.offeredTools.count)
-        case .signInRequired: return .needsSignIn
-        case .notConnected: return record.authorization == .none ? .notConnected : .needsSignIn
-        }
-    }
-
-    @MainActor
-    static func make(_ record: ConnectorRecord, in center: ConnectorCenter) -> Self {
-        make(record, activity: center.activity[record.id], failure: center.failures[record.id])
-    }
-
-    @MainActor
-    static func note(_ record: ConnectorRecord, in center: ConnectorCenter) -> String? {
-        guard case .connected = make(record, in: center), let failure = center.failures[record.id],
-              !failure.isEmpty else { return nil }
-        return failure
-    }
-
-    var rank: Int {
-        switch self {
-        case .connected: 0
-        case .connecting, .waitingForBrowser: 1
-        case .needsSignIn: 2
-        case .error: 3
-        case .notConnected: 4
-        }
-    }
-
-    @MainActor
-    static func ordered(_ center: ConnectorCenter) -> [ConnectorRecord] {
-        func rank(_ record: ConnectorRecord) -> Int {
-            let activity = record.status == .connected ? nil : center.activity[record.id]
-            return make(record, activity: activity, failure: center.failures[record.id]).rank
-        }
-        return center.agentConnectors.enumerated()
-            .sorted { lhs, rhs in
-                let left = rank(lhs.element), right = rank(rhs.element)
-                return left == right ? lhs.offset < rhs.offset : left < right
-            }
-            .map(\.element)
-    }
-
-    var word: String {
-        switch self {
-        case .connected: L10n.string("Connected")
-        case .connecting: L10n.string("Connecting…")
-        case .waitingForBrowser: L10n.string("Sign in in your browser")
-        case .needsSignIn: L10n.string("Needs sign-in")
-        case .error: L10n.string("Error")
-        case .notConnected: L10n.string("Not connected")
-        }
-    }
-
+extension ConnectorSettingsState {
     var color: Color {
         switch self {
         case .connected: .green
@@ -356,12 +242,12 @@ private struct ConnectorRow: View {
     @State private var clientSecret = ""
     @State private var confirmsRemoval = false
 
-    private enum Entry { case token, client }
+    private typealias Entry = ConnectorSettingsProjection.Entry
 
     private var state: ConnectorSettingsState { .make(record, in: center) }
 
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
+        HStack(alignment: .center, spacing: ParitySpace.s12) {
             ConnectorIcon(name: record.name, presetID: record.presetID, sources: record.iconSources, size: 30)
             VStack(alignment: .leading, spacing: 2) {
                 Text(record.name).font(SettingsMetrics.titleFont)
@@ -397,7 +283,7 @@ private struct ConnectorRow: View {
             }
             Spacer(minLength: 8)
             statusLabel
-            if record.status == .connected || !center.isOn(record.id) {
+            if ConnectorSettingsProjection.showsSwitch(record, in: center) {
                 Toggle(record.name, isOn: Binding(
                     get: { center.isOn(record.id) },
                     set: { center.setConnector(record.id, on: $0) }
@@ -410,14 +296,16 @@ private struct ConnectorRow: View {
             if !isRemote {
                 primaryAction
                 moreMenu
-            } else if let onRemoteConnect, record.status != .connected, record.program == nil,
-                      record.localService == nil || record.localService?.accountProvider != nil {
-                Button(L10n.string("Reconnect")) { onRemoteConnect(record) }
-                    .controlSize(.small)
-                    .disabled(!canEditSettings || center.activity[record.id] != nil)
+            } else {
+                if let onRemoteConnect, record.status != .connected, ConnectorSettingsProjection.signsInRemotely(record) {
+                    Button(L10n.string("Reconnect")) { onRemoteConnect(record) }
+                        .controlSize(.small)
+                        .disabled(!canEditSettings || center.activity[record.id] != nil)
+                }
+                if !menuItems.isEmpty { moreMenu.disabled(!canEditSettings) }
             }
         }
-        .padding(.vertical, 12)
+        .padding(.vertical, ParitySpace.s12)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(record.displayName)
     }
@@ -442,36 +330,7 @@ private struct ConnectorRow: View {
         .padding(.top, 2)
     }
 
-    private var detail: String? {
-        var parts: [String] = []
-        switch record.localService {
-        case let service? where service.accountProvider != nil:
-            parts.append(record.account ?? L10n.string("Not signed in yet"))
-        case .appStoreConnect?:
-            parts.append(L10n.format("Key %@", record.account ?? ""))
-        case .imapMail?:
-            parts.append([record.account, record.mailServer?.imapHost].compactMap { $0 }.joined(separator: " · "))
-        case .xcode?:
-            parts.append(L10n.format("%@ · while it's open with a project", center.xcodeDescription ?? "Xcode"))
-        case .some:
-            parts.append(L10n.string("On this Mac"))
-        case nil:
-            if let program = record.program {
-                parts.append(L10n.format("On this Mac · %@", program.summary))
-            } else if record.preset == nil {
-                parts.append(record.serverURL.host() ?? record.serverURL.absoluteString)
-            }
-        }
-        if case let .connected(tools) = state { parts.append(L10n.format("%lld tools", Int64(tools))) }
-        if record.usesRegisteredClient { parts.append(L10n.string("Your OAuth client")) }
-        switch needsEntryFirst {
-        case .client?: parts.append(L10n.string("Needs an OAuth app of your own"))
-        case .token?: parts.append(record.preset?.tokenQueryParameter == nil ? L10n.string("Personal access token")
-                                   : L10n.string("API key"))
-        case nil: break
-        }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
-    }
+    private var detail: String? { ConnectorSettingsProjection.detail(record, in: center) }
 
     private var statusLabel: some View {
         HStack(spacing: 5) {
@@ -512,7 +371,7 @@ private struct ConnectorRow: View {
                 .disabled(token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .controlSize(.small)
-        .padding(.top, 4)
+        .padding(.top, ParitySpace.s4)
     }
 
     private var clientEntry: some View {
@@ -537,7 +396,7 @@ private struct ConnectorRow: View {
             }
         }
         .controlSize(.small)
-        .padding(.top, 4)
+        .padding(.top, ParitySpace.s4)
     }
 
     private func connectWithToken() {
@@ -557,11 +416,6 @@ private struct ConnectorRow: View {
         Task { try? await center.useRegisteredClient(id: id, secret: secret, for: record.id) }
     }
 
-    private var needsEntryFirst: Entry? {
-        guard record.status != .connected, record.needsSetupBeforeConnecting, !center.signsInOnGitHub(record) else { return nil }
-        return record.preset?.needsRegisteredClient == true ? .client : .token
-    }
-
     @ViewBuilder
     private var primaryAction: some View {
         switch state {
@@ -572,100 +426,32 @@ private struct ConnectorRow: View {
             EmptyView()
         case .needsSignIn, .error, .notConnected:
             if entering == nil {
-                Button(actionTitle, action: signIn)
+                Button(ConnectorSettingsProjection.actionTitle(record, in: center), action: signIn)
                     .controlSize(.small)
             }
         }
     }
 
-    private var needsAccountApp: Bool {
-        center.needsAccountApp(for: record)
-    }
-
-    private var needsNewKey: Bool {
-        record.localService.map { [.appStoreConnect, .imapMail].contains($0) } == true && record.status == .signInRequired
-    }
-
-    private var actionTitle: String {
-        if needsEntryFirst != nil || needsAccountApp || needsNewKey { return L10n.string("Set up…") }
-        if case .error = state { return L10n.string("Try again") }
-        return record.status == .signInRequired ? L10n.string("Reconnect") : L10n.string("Connect")
-    }
-
     private func signIn() {
-        if needsAccountApp || needsNewKey, let preset = record.preset {
-            onSetUp(preset)
-        } else if let first = needsEntryFirst {
-            entering = first
-        } else if record.status == .signInRequired {
-            if record.authorization == .token { entering = .token } else { center.reconnect(record.id) }
-        } else {
-            center.connect(record.id)
+        switch ConnectorSettingsProjection.signIn(record, in: center) {
+        case .setUp: if let preset = record.preset { onSetUp(preset) }
+        case let .enter(entry): entering = entry
+        case .reconnect: center.reconnect(record.id)
+        case .connect: center.connect(record.id)
         }
     }
 
-    private var acceptsToken: Bool {
-        guard let preset = record.preset else { return record.authorization != .none }
-        return preset.usesToken
-    }
-
-    private var acceptsClient: Bool {
-        guard let preset = record.preset else { return record.authorization != .none && record.authorization != .token }
-        return preset.needsRegisteredClient || preset.acceptsRegisteredClient
+    private var menuItems: [ConnectorSettingsProjection.MenuItem] {
+        isRemote ? ConnectorSettingsProjection.remoteMenu(record, in: center, canReconnect: onRemoteConnect != nil)
+            : ConnectorSettingsProjection.menu(record, in: center)
     }
 
     private var moreMenu: some View {
         Menu {
-            if record.status == .connected {
-                if record.localService == nil || record.localService == .xcode {
-                    Button(L10n.string("Reload tools")) { center.connect(record.id) }
-                }
-                if record.authorization == .oauth {
-                    Button(L10n.string("Reconnect")) { center.reconnect(record.id) }
-                    if record.localService == nil {
-                        Button(L10n.string("Disconnect")) { center.disconnect(record.id) }
-                    }
-                }
-                if record.program != nil {
-                    Button(L10n.string("Disconnect")) { center.disconnect(record.id) }
-                }
+            ForEach(Array(menuItems.enumerated()), id: \.offset) { index, item in
+                if item == .remove, index > 0 { Divider() }
+                menuButton(item)
             }
-            if record.isGoogle, let preset = record.preset {
-                Button(L10n.string("Google accounts and services…")) { onSetUp(preset) }
-            }
-            if record.localService?.isMicrosoft == true, let preset = record.preset {
-                Button(L10n.string("Microsoft accounts and services…")) { onSetUp(preset) }
-            }
-            if record.localService == .appStoreConnect, let preset = record.preset {
-                Button(L10n.string("App Store Connect keys…")) { onSetUp(preset) }
-            }
-            if record.localService == .imapMail, let preset = record.preset {
-                Button(L10n.string("Mail accounts…")) { onSetUp(preset) }
-            }
-            if let kind = record.localService.flatMap(MacDataToolRunner.kind(of:)) {
-                Button(L10n.string("Open Privacy & Security…")) { NSWorkspace.shared.open(kind.privacySettingsURL) }
-            }
-            if acceptsToken {
-                Button(L10n.string("Connect with an access token…")) { entering = .token }
-            }
-            if acceptsClient {
-                Button(L10n.string("Use an OAuth client of your own…")) {
-                    clientID = record.oauthClientID ?? ""
-                    entering = .client
-                }
-            }
-
-            if record.localService?.isMicrosoft == true {
-                Button(L10n.string("Add another Microsoft account")) {
-                    center.addAccount(services: [.outlookMail, .outlookCalendar, .oneDrive])
-                }
-                .disabled(!center.canSignInWithMicrosoft)
-            }
-            if let setup = record.preset?.setupURL {
-                Button(L10n.string("Open the service's setup page")) { NSWorkspace.shared.open(setup) }
-            }
-            Divider()
-            Button(L10n.string("Remove…"), role: .destructive) { confirmsRemoval = true }
         } label: {
             Image(systemName: "ellipsis")
         }
@@ -673,13 +459,30 @@ private struct ConnectorRow: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .accessibilityLabel(L10n.format("More for %@", record.displayName))
-        .confirmationDialog(L10n.format("Remove %@?", record.displayName), isPresented: $confirmsRemoval) {
-            Button(L10n.string("Remove"), role: .destructive) { center.remove(record.id) }
-            Button(L10n.string("Cancel"), role: .cancel) {}
-        } message: {
-            Text(center.removalKeepsSignIn(record.id)
-                ? L10n.string("Tasks stop using it. The account stays signed in for its other services.")
-                : L10n.string("Tasks stop using it, and the sign-in and settings Yardlet saved for it are deleted."))
+        .confirmsConnectorRemoval(record, in: center, isPresented: $confirmsRemoval)
+    }
+
+    @ViewBuilder
+    private func menuButton(_ item: ConnectorSettingsProjection.MenuItem) -> some View {
+        switch item {
+        case .reloadTools: Button(item.title) { center.connect(record.id) }
+        case .reconnect:
+            Button(item.title) { if isRemote { onRemoteConnect?(record) } else { center.reconnect(record.id) } }
+                .disabled(isRemote && center.activity[record.id] != nil)
+        case .disconnect: Button(item.title) { center.disconnect(record.id) }
+        case .accounts: Button(item.title) { if let preset = record.preset { onSetUp(preset) } }
+        case let .privacySettings(kind): Button(item.title) { NSWorkspace.shared.open(kind.privacySettingsURL) }
+        case .useToken: Button(item.title) { entering = .token }
+        case .useClient:
+            Button(item.title) {
+                clientID = record.oauthClientID ?? ""
+                entering = .client
+            }
+        case let .addMicrosoftAccount(enabled):
+            Button(item.title) { center.addAccount(services: [.outlookMail, .outlookCalendar, .oneDrive]) }
+                .disabled(!enabled)
+        case let .setupPage(url): Button(item.title) { NSWorkspace.shared.open(url) }
+        case .remove: Button(item.title, role: .destructive) { confirmsRemoval = true }
         }
     }
 }
@@ -694,7 +497,7 @@ struct ConnectorImportList: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: ParitySpace.s8) {
                 Text(L10n.string("You use these elsewhere"))
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
@@ -710,7 +513,7 @@ struct ConnectorImportList: View {
                 .fixedSize(horizontal: false, vertical: true)
             VStack(spacing: 0) {
                 ForEach(Array(suggestions.enumerated()), id: \.element.id) { index, suggestion in
-                    if index > 0 { Divider().padding(.leading, 20 + 10) }
+                    if index > 0 { Divider().padding(.leading, ParitySpace.s20 + 10) }
                     row(suggestion)
                 }
             }
@@ -726,10 +529,10 @@ struct ConnectorImportList: View {
 
     private func row(_ suggestion: ConnectorImportSuggestion) -> some View {
         HStack(spacing: 10) {
-            ConnectorIcon(name: suggestion.name, presetID: presetID(suggestion), size: 20)
+            ConnectorIcon(name: suggestion.name, presetID: suggestion.preset?.id, size: 20)
             VStack(alignment: .leading, spacing: 1) {
                 Text(suggestion.name).font(.callout)
-                Text(([suggestion.foundIn.joined(separator: ", ")] + programDetail(suggestion)).joined(separator: " · "))
+                Text(suggestion.places)
                     .font(SettingsMetrics.detailFont)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -737,14 +540,14 @@ struct ConnectorImportList: View {
             }
             Spacer(minLength: 8)
             if case .program(let name, let server, let home) = suggestion.target {
-                Button(L10n.string("Review…")) { review(name: name, server: server, home: home, place: suggestion.foundIn.first ?? "") }
+                Button(L10n.string("Review…")) { review(suggestion, name: name, server: server, home: home) }
                     .buttonStyle(.borderless)
                     .font(.caption.weight(.medium))
             } else {
                 Button(L10n.string("Connect in Yardlet")) {
-                    if suggestion.connectsInOneClick || (presetID(suggestion) == "github" && center.canSignInToGitHub) {
-                        connect(suggestion)
-                    } else if case .preset(let preset) = suggestion.target {
+                    if center.connectsAtOnce(suggestion) {
+                        Task { await center.connect(suggestion) }
+                    } else if let preset = suggestion.preset {
                         onSetUp(preset)
                     }
                 }
@@ -757,35 +560,16 @@ struct ConnectorImportList: View {
         .accessibilityLabel(suggestion.name)
     }
 
-    private func review(name: String, server: NativeMCPServer, home: NativeMCPHome, place: String) {
+    private func review(_ suggestion: ConnectorImportSuggestion, name: String, server: NativeMCPServer, home: NativeMCPHome) {
         unreadable = nil
+        let place = suggestion.foundIn.first ?? ""
         Task {
             let launch = await Task.detached { NativeMCPLaunch.read(server, in: home) }.value
             if let launch {
                 onReview(.imported(name: name, place: place, launch: launch))
             } else {
-                unreadable = L10n.format("%@'s settings no longer have %@.", place, name)
+                unreadable = suggestion.gone(from: place)
             }
-        }
-    }
-
-    private func programDetail(_ suggestion: ConnectorImportSuggestion) -> [String] {
-        guard case .program(_, let server, _) = suggestion.target, !server.detail.isEmpty else { return [] }
-        return [server.detail]
-    }
-
-    private func presetID(_ suggestion: ConnectorImportSuggestion) -> String? {
-        if case .preset(let preset) = suggestion.target { return preset.id }
-        return nil
-    }
-
-    private func connect(_ suggestion: ConnectorImportSuggestion) {
-        let preset: ConnectorPreset? = if case .preset(let preset) = suggestion.target { preset } else { nil }
-        Task {
-            guard let url = suggestion.serverURL,
-                  let record = try? await center.add(name: suggestion.name, serverURL: url, preset: preset)
-            else { return }
-            center.connect(record.id)
         }
     }
 }

@@ -153,7 +153,7 @@ struct PromptComposer: View {
 
     private var compactAction: ComposerContextUsageDetails.Compact? {
         ComposerContextUsageDetails.Compact.make(options: options, actions: actions, isRunning: isRunning,
-                                                 isAttached: isProviderAttached)
+                                                 isEditing: composerDraft.editState != nil, isAttached: isProviderAttached)
     }
 
     private var bashModeAvailable: Bool {
@@ -360,10 +360,9 @@ struct PromptComposer: View {
                 CodexComposerCommands.isInsideGitRepository(workspaceURL)
             }.value
         }
-        .onChange(of: inputPolicy.carriesImages, initial: true) { _, carriesImages in
-            guard !carriesImages,
-                  !HarnessUserInput.projecting(currentDraft).input.images.isEmpty else { return }
-            composerDraft.notice = inputPolicy.attachmentRefusalNotice
+        .onChange(of: inputPolicy.carriesImages, initial: true) { _, _ in
+            guard let refusal = inputPolicy.imageRefusal(for: currentDraft) else { return }
+            composerDraft.notice = refusal
         }
         .onChange(of: openComposerMenu) { old, new in
             guard let old, new == nil else { return }
@@ -608,8 +607,19 @@ struct PromptComposer: View {
             composerDraft.blockedAction = action
             return
         }
-        switch composerDraft.takeMessage(options: options, action: action, submitsCodexDraft: actions.submitCodex != nil,
-                                         submitsFollowUp: actions.submitFollowUp != nil) {
+        guard AttachmentCheck.holdsFiles(currentDraft.inputs) else { return deliver(takeMessage(action)) }
+        guard !composerDraft.isCheckingFiles else { return }
+        composerDraft.notice = nil
+        Task { deliver(await composerDraft.takeWhenReady(for: options.input) { takeMessage(action) }) }
+    }
+
+    private func takeMessage(_ action: CodexComposerAction) -> ComposerSend? {
+        composerDraft.takeMessage(options: options, action: action, submitsCodexDraft: actions.submitCodex != nil,
+                                  submitsFollowUp: actions.submitFollowUp != nil)
+    }
+
+    private func deliver(_ message: ComposerSend?) {
+        switch message {
         case let .codexDraft(draft, action)?: actions.submitCodex?(draft, action)
         case let .input(input, .automatic)?: actions.send(input)
         case let .input(input, action)?: actions.submitFollowUp?(input, action)
@@ -662,10 +672,7 @@ struct PromptComposer: View {
     }
 
     private func harnessSettingsSection(for text: String) -> HarnessSettingsSection? {
-        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard actions.showHarnessSettings != nil, text.first == "/" else { return nil }
-        let name = String(text.dropFirst())
-        return options.commands?.harnessSettingsCommands.first { $0.answers(name) }?.section
+        actions.showHarnessSettings == nil ? nil : options.commands?.harnessSettingsSection(for: text)
     }
 
     private var codexCommandContext: CodexComposerCommandContext {
@@ -683,6 +690,7 @@ struct PromptComposer: View {
         guard let commands = options.commands else { return nil }
         return ComposerEditorCommands(
             commands: providerCommands, isLoading: isPreparingCommands, error: commands.error,
+            neverText: commands.source == .codexCatalog ? CodexComposerCommands.neverText : [],
             choose: insertCommand,
             textEdited: {
                 guard commands.readsCatalogWhenTypedDetached, !isProviderAttached, !isPreparingCommands else { return }
@@ -782,7 +790,7 @@ struct ComposerFollowUpMenuRow: View {
 extension ComposerContextUsageDetails.Compact {
     @MainActor
     static func make(options: ComposerSessionOptions, actions: ComposerActions, isRunning: Bool,
-                     isAttached: Bool) -> ComposerContextUsageDetails.Compact? {
+                     isEditing: Bool, isAttached: Bool) -> ComposerContextUsageDetails.Compact? {
         let run: () -> Void
         switch options.compact {
         case let .providerCommand(command)?:
@@ -794,10 +802,10 @@ extension ComposerContextUsageDetails.Compact {
             return nil
         }
         return ComposerContextUsageDetails.Compact(
-            isAvailable: !isRunning && isAttached,
+            isAvailable: !isRunning && !isEditing && isAttached,
             unavailableReason: isRunning
                 ? L10n.format("Available when %@ finishes this turn", options.harnessName)
-                : L10n.string("Available when reconnected"),
+                : L10n.string(isEditing ? "A message is being edited in this task." : "Available when reconnected"),
             run: run
         )
     }

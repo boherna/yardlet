@@ -38,14 +38,16 @@ final class RemoteHostDirectory {
         case linkSpent
         case keyUnavailable
         case unreachable(String)
+        case proxyWantsSignIn(String)
         case refused(String)
 
         var message: String {
             switch self {
-            case .notALink: L10n.string("This isn't a Yardlet connection link. Copy it again from Settings › Remote on the other Mac.")
-            case .linkSpent: L10n.string("This link was already used or has expired. Make a new one in Settings › Remote on the other Mac.")
-            case .keyUnavailable: L10n.string("Couldn’t access the connection key. Unlock your keychain and try again.")
+            case .notALink: HostWords.notAPairingLink
+            case .linkSpent: HostWords.pairingLinkSpent
+            case .keyUnavailable: HostWords.pairingKeyUnavailable
             case let .unreachable(name): L10n.format("Can't reach %@. Check that it's awake and that remote connections are on.", name)
+            case let .proxyWantsSignIn(name): L10n.format("Can't reach %@.", name) + " " + ProxySignIn.words
             case let .refused(name): L10n.format("%@ didn't accept the connection.", name)
             }
         }
@@ -62,6 +64,8 @@ final class RemoteHostDirectory {
     @ObservationIgnored private var models: [String: RemoteHostModel] = [:]
     @ObservationIgnored private var lastLists: [String: (projects: [RemoteProject], tasks: [RemoteTask],
                                                          snapshot: RemoteSidebarSnapshot)] = [:]
+    @ObservationIgnored private var stopWatchingNetwork: (() -> Void)?
+    @ObservationIgnored private var networkCheck: Task<Void, Never>?
     @ObservationIgnored private let store: RemoteHostStore
     @ObservationIgnored private let keys: any RemoteClientKeyStoring
     @ObservationIgnored private let hello: RemoteHandshakeHello
@@ -83,7 +87,7 @@ final class RemoteHostDirectory {
         self.discovery = discovery
         hosts = store.all()
         if let cacheRoot {
-            RemoteHostCache.removeAll(in: cacheRoot, except: Set(hosts.map(\.id)))
+            if !store.isUnreadable { RemoteHostCache.removeAll(in: cacheRoot, except: Set(hosts.map(\.id))) }
             let hostIDs = hosts.map(\.id)
             Task { [weak self] in
                 let loaded = await RemoteSidebarCache.load(in: cacheRoot, hostIDs: hostIDs)
@@ -171,7 +175,29 @@ final class RemoteHostDirectory {
         for model in models.values { model.pauseReconnecting() }
     }
 
+    func followNetwork(_ watch: (@escaping @Sendable () -> Void) -> (() -> Void)?) {
+        guard stopWatchingNetwork == nil else { return }
+        stopWatchingNetwork = watch { [weak self] in
+            Task { @MainActor in self?.networkChanged() }
+        }
+    }
+
+    func networkChanged(settling: Duration = .seconds(1)) {
+        guard networkCheck == nil else { return }
+        networkCheck = Task { [weak self] in
+            try? await Task.sleep(for: settling)
+            guard let self else { return }
+            networkCheck = nil
+            askWhetherOpen()
+        }
+    }
+
+    private func askWhetherOpen() {
+        for model in models.values { model.askWhetherOpen() }
+    }
+
     func wakeAutoConnect() {
+        askWhetherOpen()
         guard isAutoConnectPaused else { return }
         isAutoConnectPaused = false
         for saved in hosts where saved.connectsAutomatically {
@@ -269,7 +295,10 @@ final class RemoteHostDirectory {
     }
 
     func persistNow() {
-        for model in models.values { model.files.savePanels() }
+        for model in models.values {
+            model.files.savePanels()
+            model.mailbox.putWritingAside()
+        }
     }
 
     func pair(link text: String) async throws -> RemoteSavedHost {
@@ -282,6 +311,7 @@ final class RemoteHostDirectory {
         } catch let failure as RemoteClientSocket.Failure {
             switch failure.error?.code {
             case .pairingUnavailable?, .pairingInvalid?: throw PairingFailure.linkSpent
+            case nil where failure.reason == RemoteRelayClient.proxyWantsSignIn: throw PairingFailure.proxyWantsSignIn(link.name)
             case nil: throw PairingFailure.unreachable(link.name)
             default: throw PairingFailure.refused(link.name)
             }
@@ -369,6 +399,7 @@ final class RemoteHostDirectory {
         }
         if let model = models.removeValue(forKey: hostID) {
             for task in model.tasks { onWithdrawTaskNotification?(hostID, task.id) }
+            model.mailbox.writing.stopSaving()
             model.stop()
         }
         openHostIDs.remove(hostID)

@@ -64,6 +64,7 @@ extension AppModel {
                 fileTaskIndex: FileTaskIndex(repository: FileTouchRepository(
                     directoryURL: storageRootURL.appending(path: "file-activity"))),
                 transcriptRepository: transcriptRepository,
+                conversationArchiveStore: ConversationArchiveCoordinator.savedStore(in: storageRootURL),
                 composerDraftRepository: composerDraftRepository,
                 taskWorkspaceRepository: UserDefaultsTaskWorkspaceRepository(defaults: defaults),
                 taskSuggestionRepository: UserDefaultsTaskSuggestionRepository(defaults: defaults),
@@ -83,6 +84,7 @@ extension AppModel {
             )
             model.accountAssignments = AccountAssignmentLog(
                 fileURL: storageRootURL.appending(path: AccountAssignmentLog.fileName))
+            model.mailbox.writing.restore(from: storageRootURL.appending(path: "drafts"))
             model.personalAgentReadings = PersonalAgentReadings(cache: PersonalAgentCacheFiles.live)
             model.simulators = SimulatorCenter(
                 backends: [MacIOSSimulatorBackend(), AndroidEmulatorBackend(copiesHome: simulatorCopiesHome())],

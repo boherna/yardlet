@@ -118,6 +118,10 @@ enum RemoteConversationFileNames {
     }
 
     private static func markdownLinks(in text: String) -> [String] {
+        TranscriptNesting.read(text, plain: []) { parsedLinks(in: text) }
+    }
+
+    private static func parsedLinks(in text: String) -> [String] {
         var named: [String] = []
         func visit(_ markup: any Markup, depth: Int) {
             guard depth < 64 else { return }
@@ -143,8 +147,10 @@ enum RemoteConversationFileNames {
     static func destinationPaths(_ destination: String) -> [String] {
         let escaped = destination.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "%(?![0-9A-Fa-f]{2})", with: "%25", options: .regularExpression)
+        let isOnADrive = PathRules.current.isWindows
+            && RemoteFileReference.isOnADrive(escaped.removingPercentEncoding ?? escaped)
         guard !escaped.hasPrefix("#"), let encoded = escaped.addingPercentEncoding(withAllowedCharacters: linkCharacters),
-              let url = URL(string: encoded) else { return [] }
+              let url = URL(string: isOnADrive ? "file:///" + encoded : encoded) else { return [] }
         let path: String
         switch url.scheme?.lowercased() {
         case nil: path = url.path(percentEncoded: false)

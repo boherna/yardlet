@@ -520,6 +520,54 @@ final class RemoteSecureTests: XCTestCase {
         XCTAssertTrue(RemoteServer.pushes(quiet) == (true, false))
     }
 
+    func testAFinishAlreadyToldIsNotToldAgainAfterAQuestionWasAnswered() {
+        func task(startedAt: Int64) -> RemoteTask {
+            var task = RemoteTask(id: "a", title: "A", harness: "codex", harnessName: "Codex", projectId: nil,
+                                  attention: .unread, indicator: nil, pendingRequest: nil, unread: true, running: false,
+                                  pinned: false, lastActivityAt: 0, parentTaskId: nil)
+            task.latestTurnStartedAt = startedAt
+            return task
+        }
+        func event(_ from: RemoteAttention, _ to: RemoteAttention) -> RemoteEvent {
+            var event = RemoteEvent(.attention)
+            event.taskId = "a"
+            event.previousState = from
+            event.state = to
+            return event
+        }
+        var told: [String: Int64] = [:]
+        func again(_ change: RemoteEvent, startedAt: Int64) -> Set<String> {
+            RemoteServer.finishesToldAgain(in: [change], told: &told, tasks: [task(startedAt: startedAt)])
+        }
+        XCTAssertEqual(again(event(.unread, .waiting), startedAt: 1), [])
+        XCTAssertEqual(again(event(.waiting, .unread), startedAt: 1), ["a"])
+        XCTAssertEqual(again(event(.waiting, .unread), startedAt: 1), [])
+        XCTAssertEqual(again(event(.unread, .waiting), startedAt: 1), [])
+        XCTAssertEqual(again(event(.waiting, .unread), startedAt: 2), [], "Another turn ended since")
+    }
+
+    func testAQuestionThatIsStillOpenIsNotToldAgainOnceAnotherWasAnswered() {
+        func event(_ from: RemoteAttention, _ to: RemoteAttention, _ request: String? = nil) -> RemoteEvent {
+            var event = RemoteEvent(.attention)
+            event.taskId = "a"
+            event.previousState = from
+            event.state = to
+            event.requestId = request
+            return event
+        }
+        var told: [String: Set<String>] = [:]
+        XCTAssertEqual(RemoteServer.requestsToldAgain(in: [event(.active, .waiting, "one")], told: &told), [])
+        XCTAssertEqual(RemoteServer.requestsToldAgain(in: [event(.waiting, .waiting, "two")], told: &told), [])
+        XCTAssertEqual(RemoteServer.requestsToldAgain(in: [event(.waiting, .waiting, "one")], told: &told), ["a"])
+        XCTAssertEqual(RemoteServer.requestsToldAgain(in: [event(.waiting, .waiting, "three")], told: &told), [])
+        XCTAssertEqual(RemoteServer.requestsToldAgain(in: [event(.waiting, .active)], told: &told), [])
+        XCTAssertEqual(RemoteServer.requestsToldAgain(in: [event(.active, .waiting, "one")], told: &told), [])
+        var open = event(.waiting, .waiting, "one")
+        XCTAssertTrue(RemoteServer.pushes(open) == (true, true))
+        open.announces = false
+        XCTAssertTrue(RemoteServer.pushes(open) == (true, false))
+    }
+
     func testTheWinsockWebSocketOpensOnlyForAPhonesUpgrade() throws {
         XCTAssertEqual(RemoteWebSocket.acceptValue(for: "dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
         func request(key: String = "dGhlIHNhbXBsZSBub25jZQ==", version: String = "13", extra: String = "") -> Data {
@@ -790,6 +838,28 @@ final class RemoteSecureTests: XCTestCase {
         try await waitUntil { client.currentState == .connected }
         XCTAssertEqual(alternate.counts.auths, 2)
         XCTAssertEqual(current.counts.auths, 0)
+    }
+
+    func testARoomIsAskedAfterANetworkChangeAndKeptWhenItAnswers() async throws {
+        let relay = try FakeRelayHost()
+        defer { relay.stop() }
+        try await waitUntil { relay.url != nil }
+        let harness = try await SecureHarness()
+        let client = RemoteRelayClient(server: harness.server, identity: harness.identity, baseURL: try XCTUnwrap(relay.url))
+        client.start()
+        defer { client.stop() }
+        try await waitUntil { client.currentState == .connected }
+        client.reconnectSoon()
+        XCTAssertEqual(client.currentState, .connected)
+        XCTAssertEqual(relay.pings, 0)
+        for _ in 0..<5 { client.reconnectSoon(asksOpenRoom: true) }
+        try await waitUntil { relay.pings > 0 }
+        try await Task.sleep(for: .seconds(RemoteRelayClient.answerLimit + 1))
+        XCTAssertEqual(relay.counts.sockets, 1)
+
+        relay.goSilent()
+        for _ in 0..<5 { client.reconnectSoon(asksOpenRoom: true) }
+        try await waitUntil(timeout: .seconds(RemoteRelayClient.answerLimit + 5)) { relay.counts.sockets == 2 }
     }
 
     func testNoRemoteSocketOffersCompression() async throws {
@@ -1306,6 +1376,8 @@ final class FakeRelayHost: @unchecked Sendable {
     private var sockets = 0
     private var auths = 0
     private var offers: [String] = []
+    private var pinged = 0
+    private var isSilent = false
 
     init(challengeDelay: TimeInterval = 0, challenge: [String] = [#"{"nonce":"n","t":"challenge"}"#],
          pieceDelay: TimeInterval = 0) throws {
@@ -1335,6 +1407,9 @@ final class FakeRelayHost: @unchecked Sendable {
     }
     var counts: (sockets: Int, auths: Int) { queue.sync { (sockets, auths) } }
     var offeredExtensions: [String] { queue.sync { offers } }
+    var pings: Int { queue.sync { pinged } }
+
+    func goSilent() { queue.sync { isSilent = true } }
 
     func closeAll() {
         queue.sync {
@@ -1365,7 +1440,8 @@ final class FakeRelayHost: @unchecked Sendable {
             guard let self, error == nil, let data else { return }
             let text = String(decoding: data, as: UTF8.self)
             if text == "ping" {
-                send("pong", on: connection)
+                pinged += 1
+                if !isSilent { send("pong", on: connection) }
             } else if text.contains(#""t":"auth""#) {
                 auths += 1
                 send(#"{"t":"ready"}"#, on: connection)

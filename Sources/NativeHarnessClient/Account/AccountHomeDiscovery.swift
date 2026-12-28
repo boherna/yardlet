@@ -19,6 +19,7 @@ struct DiscoveredAccountHome: Identifiable, Equatable, Sendable {
     var id: String { connection.harness.rawValue + ":" + path }
     var harness: HarnessKind { connection.harness }
     var path: String { connection.homePath ?? "" }
+    var keepsOwnHistory: Bool { harness == .claudeCode && !sharesConversations }
 
     var title: String {
         guard let email else { return ProjectSidebarPresentation.abbreviatedPath(for: URL(filePath: path)) }
@@ -45,6 +46,12 @@ enum AccountHomeDiscovery {
     static let shellFiles = [".zshenv", ".zprofile", ".zshrc", ".zlogin", ".bash_profile", ".bashrc", ".profile",
                              ".config/fish/config.fish"]
     static let sessionSwitchAccounts = "Library/Application Support/Session Switch/accounts"
+
+    static func searchedHome(_ homeURL: URL, environment: [String: String]) -> URL {
+        guard environment["YARDLET_QA_BACKGROUND"] == "1" else { return homeURL }
+        let folder = ["CLAUDE_CONFIG_DIR", "CODEX_HOME"].lazy.compactMap { environment[$0] }.first { !$0.isEmpty }
+        return folder.map { URL(filePath: $0, directoryHint: .isDirectory).deletingLastPathComponent() } ?? homeURL
+    }
 
     static func find(saved: [ProviderConnection], defaults: [HarnessKind: URL], environment: [String: String],
                      homeURL: URL) -> [DiscoveredAccountHome] {

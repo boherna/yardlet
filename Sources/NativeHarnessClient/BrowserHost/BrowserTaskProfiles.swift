@@ -1,25 +1,12 @@
 import Foundation
 import Observation
+import YardletRemote
 
 @MainActor
 @Observable
 final class BrowserTaskProfiles {
-    enum Storage: String, CaseIterable, Identifiable, Sendable {
-        case perTask
-        case shared
-
-        var id: Self { self }
-
-        var title: String {
-            switch self {
-            case .perTask: L10n.string("Per task")
-            case .shared: L10n.string("Shared by all tasks")
-            }
-        }
-    }
-
     enum Choice: Hashable, Sendable {
-        case shared, isolated, temporary, named(UUID)
+        case shared, temporary, named(UUID)
     }
 
     struct NamedProfile: Codable, Equatable, Identifiable, Sendable {
@@ -27,8 +14,6 @@ final class BrowserTaskProfiles {
         var name: String
         var passkeys: Bool
     }
-
-    static let storageKey = "YardletBrowserCookieStorage"
 
     let root: URL
     nonisolated static let folderPrefix = "Task-"
@@ -38,7 +23,6 @@ final class BrowserTaskProfiles {
     nonisolated static let removingFolderName = "Removed task profiles"
     private nonisolated static let deleting = DispatchQueue(label: "Yardlet.browser.removed-profiles", qos: .utility)
     private static let savedFile = "TaskProfiles.json"
-    private let defaults: UserDefaults
     var parentOf: @MainActor (UUID) -> UUID? = { _ in nil }
 
     private struct Saved: Codable {
@@ -56,46 +40,35 @@ final class BrowserTaskProfiles {
     }
 
     private var saved: Saved
+    let cannotReadList: Bool
 
-    init(root: URL, defaults: UserDefaults = .yardlet) {
+    init(root: URL, profileFolders: (URL) -> [String] = BrowserTaskProfiles.contents) {
         self.root = root
-        self.defaults = defaults
-        StateFileWriter.shared.flush()
-        saved = (try? Data(contentsOf: root.appending(path: Self.savedFile)))
-            .flatMap { try? JSONDecoder().decode(Saved.self, from: $0) } ?? Saved()
-        storageSeen = storedStorage
-        defaultsObserver = NotificationCenter.default.addObserver(
-            forName: UserDefaults.didChangeNotification, object: defaults, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.noticeStorage() }
+        let list = Result {
+            try StateFile.read(root.appending(path: Self.savedFile)) { try JSONDecoder().decode(Saved.self, from: $0) }
+        }
+        let read = try? list.get()
+        cannotReadList = if case .failure = list { true } else { false }
+        saved = read ?? Saved(named: Self.recovered(from: profileFolders(root)))
+        if saved.sorted == true, saved.own != nil {
+            saved.own = nil
+            save()
         }
     }
 
-    deinit {
-        if let defaultsObserver { NotificationCenter.default.removeObserver(defaultsObserver) }
+    nonisolated static func contents(of folder: URL) -> [String] {
+        (try? FileManager.default.contentsOfDirectory(atPath: folder.path(percentEncoded: false))) ?? []
     }
 
-    private var storageSeen: Storage = .perTask
-    @ObservationIgnored private nonisolated(unsafe) var defaultsObserver: (any NSObjectProtocol)?
-
-    var storage: Storage {
-        get {
-            _ = storageSeen
-            return storedStorage
+    private static func recovered(from folders: [String]) -> [NamedProfile]? {
+        let ids = folders.sorted().compactMap { name in
+            name.lowercased().hasPrefix(namedFolderPrefix.lowercased())
+                ? UUID(uuidString: String(name.dropFirst(namedFolderPrefix.count))) : nil
         }
-        set {
-            defaults.set(newValue.rawValue, forKey: Self.storageKey)
-            if storageSeen != newValue { storageSeen = newValue }
+        guard !ids.isEmpty else { return nil }
+        return ids.enumerated().map { index, id in
+            NamedProfile(id: id, name: "\(L10n.string("Profile")) \(index + 1)", passkeys: true)
         }
-    }
-
-    private var storedStorage: Storage {
-        defaults.string(forKey: Self.storageKey).flatMap(Storage.init(rawValue:)) ?? .perTask
-    }
-
-    private func noticeStorage() {
-        let stored = storedStorage
-        if storageSeen != stored { storageSeen = stored }
     }
 
     func key(for session: UUID) -> String {
@@ -118,10 +91,6 @@ final class BrowserTaskProfiles {
 
     static func isTaskless(_ session: UUID) -> Bool { taskless.contains(session) }
 
-    func hasOwnProfile(_ session: UUID) -> Bool {
-        !Self.taskless.contains(session) && isOwn(key(for: session))
-    }
-
     var namedProfiles: [NamedProfile] { saved.named ?? [] }
 
     func namedProfile(_ id: UUID) -> NamedProfile? {
@@ -134,7 +103,7 @@ final class BrowserTaskProfiles {
             if chosen == Self.temporaryChoice { return .temporary }
             if let id = UUID(uuidString: chosen), namedProfile(id) != nil { return .named(id) }
         }
-        return storage == .perTask && hasOwnProfile(session) ? .isolated : .shared
+        return .shared
     }
 
     func profile(for session: UUID) -> BrowserTabProfile? {
@@ -145,42 +114,75 @@ final class BrowserTaskProfiles {
             return BrowserTabProfile(key: session.uuidString, kind: .ephemeral)
         case .named(let id):
             return BrowserTabProfile(key: id.uuidString, kind: .named, passkeys: namedProfile(id)?.passkeys == false ? false : nil)
-        case .isolated:
-            let key = key(for: session)
-            let seed = saved.own?[key].flatMap { $0.isEmpty || folderExists(key) || !folderExists($0) ? nil : $0 }
-            return BrowserTabProfile(key: key, seedFrom: seed)
         }
     }
 
     func opening(for session: UUID) -> BrowserTabProfile? {
         guard !Self.taskless.contains(session) else { return nil }
         let key = key(for: session)
-        if saved.chosen?[session.uuidString] == nil, !isOwn(key), !(saved.sharedChildren?.contains(key) ?? false),
-           let parent = parentOf(session) {
-            let parentKey = self.key(for: parent)
-            if let inherited = saved.chosen?[parent.uuidString] {
-                saved.chosen = (saved.chosen ?? [:]).merging([session.uuidString: inherited]) { $1 }
-                saved.sharedChildren = (saved.sharedChildren ?? []).union([key])
-                save()
-            } else if storage == .perTask {
-                if isOwn(parentKey) {
-                    saved.own = (saved.own ?? [:]).merging([key: parentKey]) { $1 }
-                } else {
+        if saved.chosen?[session.uuidString] == nil, !(saved.sharedChildren?.contains(key) ?? false) {
+            var visited: Set<UUID> = [session]
+            var ancestor = parentOf(session)
+            while let current = ancestor, !visited.contains(current) {
+                let ancestorKey = self.key(for: current)
+                if saved.sharedChildren?.contains(ancestorKey) == true, saved.chosen?[current.uuidString] == nil {
                     saved.sharedChildren = (saved.sharedChildren ?? []).union([key])
+                    save()
+                    break
                 }
-                save()
+                if let inherited = saved.chosen?[current.uuidString] {
+                    saved.chosen = (saved.chosen ?? [:]).merging([session.uuidString: inherited]) { $1 }
+                    saved.sharedChildren = (saved.sharedChildren ?? []).union([key])
+                    save()
+                    break
+                }
+                visited.insert(current)
+                ancestor = parentOf(current)
             }
         }
         return profile(for: session)
     }
 
+    func effectiveChoice(for session: UUID) -> Choice {
+        guard !Self.taskless.contains(session) else { return .shared }
+        if let chosen = saved.chosen?[session.uuidString] {
+            if chosen == Self.temporaryChoice { return .temporary }
+            if let id = UUID(uuidString: chosen), namedProfile(id) != nil { return .named(id) }
+        }
+        if saved.sharedChildren?.contains(key(for: session)) == true { return .shared }
+        var visited: Set<UUID> = [session]
+        var ancestor = parentOf(session)
+        while let current = ancestor, !visited.contains(current) {
+            let ancestorKey = key(for: current)
+            if saved.sharedChildren?.contains(ancestorKey) == true, saved.chosen?[current.uuidString] == nil {
+                return .shared
+            }
+            if let chosen = saved.chosen?[current.uuidString] {
+                if chosen == Self.temporaryChoice { return .temporary }
+                if let id = UUID(uuidString: chosen), namedProfile(id) != nil { return .named(id) }
+            }
+            visited.insert(current)
+            ancestor = parentOf(current)
+        }
+        return .shared
+    }
+
     @discardableResult
     func choose(_ choice: Choice, for session: UUID) -> Bool {
-        guard !Self.taskless.contains(session), choice != self.choice(for: session) else { return false }
+        guard !Self.taskless.contains(session) else { return false }
         let key = key(for: session)
+        let current = self.choice(for: session)
+        if choice == .shared, current == .shared {
+            let alreadyMarked = saved.sharedChildren?.contains(key) == true
+            if !alreadyMarked {
+                saved.sharedChildren = (saved.sharedChildren ?? []).union([key])
+                save()
+                return true
+            }
+            return false
+        }
+        guard choice != current else { return false }
         switch choice {
-        case .isolated:
-            guard storage == .perTask else { return false }
         case .named(let id):
             guard namedProfile(id) != nil else { return false }
         case .shared, .temporary:
@@ -189,12 +191,11 @@ final class BrowserTaskProfiles {
         saved.own?[key] = nil
         saved.sharedChildren = (saved.sharedChildren ?? []).union([key])
         switch choice {
-        case .shared, .isolated: saved.chosen?[session.uuidString] = nil
+        case .shared: saved.chosen?[session.uuidString] = nil
         case .temporary: saved.chosen = (saved.chosen ?? [:]).merging([session.uuidString: Self.temporaryChoice]) { $1 }
         case .named(let id): saved.chosen = (saved.chosen ?? [:]).merging([session.uuidString: id.uuidString]) { $1 }
         }
         save()
-        if choice == .isolated { _ = takeOwnProfile(for: session) }
         return true
     }
 
@@ -235,7 +236,10 @@ final class BrowserTaskProfiles {
     }
 
     func forgetChoice(of session: UUID) {
-        guard saved.chosen?.removeValue(forKey: session.uuidString) != nil else { return }
+        let sessionKey = key(for: session)
+        let hadChosen = saved.chosen?.removeValue(forKey: session.uuidString) != nil
+        let hadShared = saved.sharedChildren?.remove(sessionKey) != nil
+        guard hadChosen || hadShared else { return }
         save()
     }
 
@@ -251,23 +255,9 @@ final class BrowserTaskProfiles {
     func summary(for session: UUID) -> BrowserProfileSummary {
         switch choice(for: session) {
         case .shared: BrowserProfileSummary(kind: .shared)
-        case .isolated: BrowserProfileSummary(kind: .taskIsolated)
         case .temporary: BrowserProfileSummary(kind: .ephemeral)
         case .named(let id): BrowserProfileSummary(kind: .named, name: namedProfile(id)?.name)
         }
-    }
-
-    func takeOwnProfile(for session: UUID) -> Bool {
-        guard storage == .perTask, !Self.taskless.contains(session), saved.chosen?[session.uuidString] == nil else { return false }
-        var key = key(for: session)
-        guard !isOwn(key) else { return false }
-        if folderExists(key) {
-            key = UUID().uuidString
-            saved.aliases[session.uuidString] = key
-        }
-        saved.own = (saved.own ?? [:]).merging([key: ""]) { $1 }
-        save()
-        return true
     }
 
     @discardableResult
@@ -297,6 +287,13 @@ final class BrowserTaskProfiles {
     }
 
 #if DEBUG
+    func simulateLegacyOwnProfile(for session: UUID) {
+        let key = key(for: session)
+        if saved.own == nil { saved.own = [:] }
+        saved.own?[key] = ""
+        save()
+    }
+
     func restoreEarlierProfiles(emptying: Set<String>) {
         let own = Set((saved.own ?? [:]).keys).subtracting(emptying)
         saved.following = Earlier(own: Dictionary(uniqueKeysWithValues: own.map { ($0, ["qa.test"]) }))
@@ -329,6 +326,7 @@ final class BrowserTaskProfiles {
     }
 
     func unusedFolders(keeping tasks: Set<UUID>) -> [String] {
+        guard !cannotReadList else { return [] }
         let keys = Set(tasks.map(key(for:)))
         let kept = keys.filter(isOwn)
         func count() -> Int {
@@ -424,14 +422,14 @@ final class BrowserTaskProfiles {
     }
 
     private nonisolated static func walk(_ url: URL) -> (bytes: Int64, newest: Date?) {
-        let keys: [URLResourceKey] = [.totalFileAllocatedSizeKey, .isRegularFileKey, .contentModificationDateKey]
+        let keys: [URLResourceKey] = [.totalFileAllocatedSizeKey, .fileSizeKey, .isRegularFileKey, .contentModificationDateKey]
         guard let items = FileManager.default.enumerator(at: url, includingPropertiesForKeys: keys) else { return (0, nil) }
         var total: Int64 = 0
         var newest: Date?
         for case let item as URL in items {
             guard let values = try? item.resourceValues(forKeys: Set(keys)) else { continue }
             if let changed = values.contentModificationDate { newest = max(newest ?? changed, changed) }
-            if values.isRegularFile == true { total += Int64(values.totalFileAllocatedSize ?? 0) }
+            if values.isRegularFile == true { total += Int64(values.totalFileAllocatedSize ?? values.fileSize ?? 0) }
         }
         return (total, newest)
     }
@@ -452,12 +450,15 @@ final class BrowserTaskProfiles {
     }
 
     @discardableResult
-    func pruneCaches(of folders: [String]) -> Int {
+    func pruneCaches(of folders: [String]) -> Int { Self.pruneCaches(of: folders, in: root) }
+
+    @discardableResult
+    nonisolated static func pruneCaches(of folders: [String], in root: URL) -> Int {
         let removing = root.appending(path: Self.removingFolderName, directoryHint: .isDirectory)
         var moved = 0
         for name in folders {
             let profile = root.appending(path: name, directoryHint: .isDirectory)
-            for cache in Self.rebuildableCaches {
+            for cache in rebuildableCaches {
                 let folder = profile.appending(path: cache)
                 guard FileManager.default.fileExists(atPath: folder.path(percentEncoded: false)) else { continue }
                 try? FileManager.default.createDirectory(at: removing, withIntermediateDirectories: true)
@@ -466,7 +467,7 @@ final class BrowserTaskProfiles {
                 }
             }
         }
-        if moved > 0 { deleteRemovedFolders() }
+        if moved > 0 { deleteRemovedFolders(in: removing) }
         return moved
     }
 
@@ -493,7 +494,7 @@ final class BrowserTaskProfiles {
         }
         let pruned = prune(state)
         guard changed, let output = try? JSONSerialization.data(withJSONObject: pruned) else { return }
-        try? output.write(to: file, options: .atomic)
+        try? KeptFile.replace(file, with: output)
     }
 
     private func save() {

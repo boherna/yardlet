@@ -90,6 +90,19 @@ final class TaskPullRequestMonitor {
         return look(at: looks)
     }
 
+    func forget(_ taskID: UUID) {
+        focused[taskID] = nil
+        rows[taskID] = nil
+        homes = homes.compactMapValues { targets in
+            let kept = targets.filter { $0.key != taskID }
+            return kept.isEmpty ? nil : kept
+        }
+        records[taskID] = nil
+        pullRequests.removeValue(forKey: taskID)
+        others.removeValue(forKey: taskID)
+        updateLoop()
+    }
+
     private var homeTargets: [UUID: TaskPullRequestTarget] {
         homes.values.reduce(into: [:]) { merged, targets in merged.merge(targets) { first, _ in first } }
     }
@@ -151,9 +164,10 @@ final class TaskPullRequestMonitor {
     private func look(at looks: [(TaskPullRequestTarget, TaskPullRequestRefreshPolicy.Occasion)]) -> Task<Void, Never> {
         Task { [weak self] in
             guard let self, !looks.isEmpty else { return }
+            let branches = FolderBranches()
             await withTaskGroup(of: Void.self) { group in
                 for (target, occasion) in looks {
-                    group.addTask { await self.look(at: target, occasion: occasion) }
+                    group.addTask { await self.look(at: target, occasion: occasion, branches: branches) }
                 }
             }
         }
@@ -166,7 +180,20 @@ final class TaskPullRequestMonitor {
         } == true
     }
 
-    func look(at target: TaskPullRequestTarget, occasion: TaskPullRequestRefreshPolicy.Occasion) async {
+    private actor FolderBranches {
+        private var reads: [String: Task<String?, Never>] = [:]
+
+        func branch(in folder: URL, read: @escaping @Sendable (URL) -> String?) async -> String? {
+            let key = ProjectSidebarPresentation.normalizedPath(for: folder)
+            if let known = reads[key] { return await known.value }
+            let reading = Task.detached(priority: .utility) { read(folder) }
+            reads[key] = reading
+            return await reading.value
+        }
+    }
+
+    private func look(at target: TaskPullRequestTarget, occasion: TaskPullRequestRefreshPolicy.Occasion,
+                      branches: FolderBranches) async {
         guard let sources, isApplicationActive || occasion == .shown else { return }
         let id = target.taskID
         let previousScan = records[id]?.scan
@@ -174,7 +201,8 @@ final class TaskPullRequestMonitor {
             let scan = target.claudeConversation.flatMap { sources.scanLink($0, previousScan) }
             let links = TaskPullRequestLink.distinct(
                 (scan?.links ?? []) + (target.claudeConversation.map(sources.appLinks) ?? []))
-            return (scan: scan, links: links, branch: links.isEmpty ? sources.gitHubBranch(target.workspaceURL) : nil)
+            let branch = links.isEmpty ? await branches.branch(in: target.workspaceURL, read: sources.gitHubBranch) : nil
+            return (scan: scan, links: links, branch: branch)
         }.value
         guard isShown(target) else { return }
         var record = records[id] ?? Record()
@@ -215,8 +243,8 @@ final class TaskPullRequestMonitor {
                               occasion: TaskPullRequestRefreshPolicy.Occasion) async {
         let id = target.taskID
         showOthers(for: id)
-        guard focused[id] != nil else { return }
         for link in records[id]?.otherLinks ?? [] {
+            guard focused[id] != nil else { return }
             let subject = Subject.link(link.url.absoluteString)
             let last = lastAnswers[subject]
             var settled = false
@@ -313,10 +341,9 @@ final class TaskPullRequestMonitor {
 
 extension AppModel {
     func pullRequestTargets() -> [TaskPullRequestTarget] {
-        guard let split = splits.activeSplit else {
-            return store.selectedSession.map { [TaskPullRequestTarget(session: $0)] } ?? []
-        }
-        return split.sessionIDs.compactMap { id in store.sessions.first { $0.id == id } }
+        var ids = splitWindows.onScreenSessionIDs
+        if splits.activeSplit == nil, let selected = store.selectedSessionID, !ids.contains(selected) { ids.append(selected) }
+        return ids.compactMap { id in store.sessions.first { $0.id == id } }
             .map { TaskPullRequestTarget(session: $0) }
     }
 
@@ -329,7 +356,11 @@ extension AppModel {
                 .pullRequestLinkScan(sessionID: conversation.providerSessionID, previous: previous)
         }, appLinks: { appLinks.links(for: $0.providerSessionID) }))
         pullRequestDetails.isTaskIdle = { [weak self] id in self?.canTakeAutoFix(id) ?? false }
-        pullRequestDetails.deliver = { [weak self] id, message in await self?.deliverAutoFix(message, to: id) ?? false }
+        var retries = PullRequestAutoFixRetries()
+        pullRequestDetails.deliver = { [weak self] id, message in
+            guard let delivery = await self?.deliverAutomatically(message, to: id) else { return false }
+            return retries.isDone(with: message, for: id, after: delivery)
+        }
         pullRequestDetails.start(GitHubPullRequestDetailClient(cli: LocalGitHubCLI()))
     }
 
@@ -342,22 +373,27 @@ extension AppModel {
     }
 
     func deliverAutoFix(_ message: String, to taskID: UUID) async -> Bool {
+        await deliverAutomatically(message, to: taskID) == .taken
+    }
+
+    func deliverAutomatically(_ message: String, to taskID: UUID) async -> AutomaticDelivery {
         guard canTakeAutoFix(taskID), let session = store.sessions.first(where: { $0.id == taskID }) else {
-            return false
+            return .refused(nil)
         }
         if continuations.holdUntilUsageLimitResets(HarnessUserInput(text: message), for: taskID) != nil
-            || continuations.holdUntilAccountMoves(HarnessUserInput(text: message), for: taskID) { return true }
+            || continuations.holdUntilAccountMoves(HarnessUserInput(text: message), for: taskID) { return .taken }
         if let limit = planLimit(for: session) {
             if errorBySessionID[taskID] != limit.message { reportTaskError(limit.message, in: taskID) }
-            return false
+            return .refused(limit.message)
         }
-        let previousError = errorBySessionID[taskID]
-        if session.harness == .codex {
-            await submitCodex(CodexComposerDraft(inputs: [.text(message)]), action: .automatic, to: session)
+        if let refusal = sendRefusal(for: session) { return .refused(refusal.message) }
+        let isTaken = if session.harness == .codex {
+            await submitCodex(CodexComposerDraft(inputs: [.text(message)]), action: .automatic, to: session,
+                              returning: .sender)
         } else {
-            await send(HarnessUserInput(text: message), to: session)
+            await send(HarnessUserInput(text: message), to: session, returning: .sender)
         }
-        let error = errorBySessionID[taskID]
-        return error == nil || error == previousError
+        if isTaken { return .taken }
+        return .failed(sendRefusal(for: session)?.message ?? errorBySessionID[taskID])
     }
 }

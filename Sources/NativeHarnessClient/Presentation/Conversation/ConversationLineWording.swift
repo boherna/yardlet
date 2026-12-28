@@ -77,11 +77,53 @@ enum ConversationCommandAction: Equatable, Sendable {
 enum CodexShellCommand {
     private static let shells = ["/bin/zsh", "/bin/bash", "zsh", "bash"]
 
+    private static let powerShells: Set<String> = ["powershell", "powershell.exe", "pwsh", "pwsh.exe"]
+    private static let powerShellOutputPrefix = "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n"
+
     static func innerScript(of command: String) -> String? {
         for shell in shells {
             let prefix = shell + " -lc "
             guard command.hasPrefix(prefix) else { continue }
             return literalWord(command.dropFirst(prefix.count))
+        }
+        return powerShellScript(of: command)
+    }
+
+    static func namesUnixShell(_ command: String) -> Bool {
+        shells.contains { command.hasPrefix($0 + " -lc ") }
+    }
+
+    private static func powerShellScript(of command: String) -> String? {
+        guard let (shell, options) = leadingWord(command[...]),
+              powerShells.contains(shell.split(whereSeparator: { $0 == "\\" || $0 == "/" }).last?.lowercased() ?? "") else {
+            return nil
+        }
+        var rest = options
+        while let (option, following) = leadingWord(rest) {
+            switch option.lowercased() {
+            case "-nologo", "-noprofile":
+                rest = following
+            case "-command", "-c":
+                guard let script = literalWord(following) else { return nil }
+                return script.hasPrefix(powerShellOutputPrefix) ? String(script.dropFirst(powerShellOutputPrefix.count)) : script
+            default:
+                return nil
+            }
+        }
+        return nil
+    }
+
+    private static func leadingWord(_ text: Substring) -> (word: String, rest: Substring)? {
+        var quote: Character?
+        for index in text.indices {
+            let character = text[index]
+            if let open = quote {
+                if character == open { quote = nil }
+            } else if character == "'" || character == "\"" {
+                quote = character
+            } else if character == " " {
+                return literalWord(text[..<index]).map { ($0, text[text.index(after: index)...]) }
+            }
         }
         return nil
     }
@@ -257,7 +299,10 @@ enum ConversationLineWording {
         case .completed: return ConversationLineWords(verb: "", trailing: forms?.done ?? description)
         case .stopped: return ConversationLineWords(verb: "", trailing: description)
         case .failed:
-            if let forms { return ConversationLineWords.filling(localize("claude.failedTo"), [forms.infinitive]) }
+            if let forms {
+                let words = localize("claude.failedTo")
+                return ConversationLineWords.filling(words, [words.hasPrefix("%@") ? description : forms.infinitive])
+            }
             return ConversationLineWords(verb: localize(failedVerb), trailing: description)
         }
     }
@@ -300,6 +345,7 @@ enum ConversationLineWording {
         let verb = tool.kind.label
         if case let .activity(kind) = tool.kind {
             if let label = activityMCPLabel(kind: kind, name: tool.name, input: tool.input) {
+                if phase == .failed { return ConversationLineWords(verb: "", trailing: label) }
                 return markingStop(
                     ConversationLineWords.filling(localize(phase == .running ? "claude.using" : "claude.used"), [label]),
                     phase: phase, localize: localize
@@ -316,6 +362,8 @@ enum ConversationLineWording {
         }
         let subject = tool.name.isEmpty || tool.name == verb ? "" : relative(tool.name, to: workspaceURL)
         switch tool.kind {
+        case .imageView where phase == .failed, .imageGeneration where phase == .failed:
+            return ConversationLineWords(verb: verb, trailing: subject)
         case .imageView:
             if subject.isEmpty { return ConversationLineWords(verb: localize("codex.row.viewedAnImage")) }
             return .filling(localize(phase == .running ? "codex.row.viewingImage" : "codex.row.viewedImage"), [subject])
@@ -327,10 +375,27 @@ enum ConversationLineWording {
         }
     }
 
+    static func marksFailure(_ item: ConversationItem, harness: HarnessKind) -> Bool {
+        guard item.phase == .failed else { return false }
+        switch item.kind {
+        case let .command(command):
+            return harness == .codex && command.status.lowercased() != "declined"
+        case let .fileChange(change):
+            return change.rows.allSatisfy { $0.state != .rejected }
+        case let .tool(tool):
+            return !saysFailure(tool, phase: item.phase, harness: harness)
+        default:
+            return false
+        }
+    }
+
+    static func spoken(_ words: [ConversationLineWords], marksFailure: Bool) -> String {
+        (words.map(\.text) + (marksFailure ? [L10n.string("Failed")] : [])).joined(separator: ", ")
+    }
+
     static func saysFailure(_ tool: ConversationTool, phase: ConversationItemPhase, harness: HarnessKind) -> Bool {
         guard phase == .failed else { return false }
-        if harness == .claudeCode, tool.kind.wordedLines == nil,
-           claudeTool(tool, phase: phase, localize: { $0 }) != nil { return true }
+        if harness == .claudeCode, case let .activity(name) = tool.kind { return claudeToolStem(name) != nil }
         if case let .activity(kind) = tool.kind,
            ACPEventProjector.isUpdateStepsByTitle(tool.name),
            kind.isEmpty || kind.lowercased() == "other" { return true }
@@ -375,42 +440,55 @@ enum ConversationLineWording {
             ConversationLineWords(verb: localize("claude.\(stem).\(claudeState(phase))"),
                                   trailing: target.map(oneLine) ?? "")
         }
-        switch name {
-        case "Read":
-            return words("read", arguments["file_path"].map(fileName))
-        case "Write":
-            return words("write", arguments["file_path"].map(fileName))
-        case "Edit", "MultiEdit":
-            return words("edit", arguments["file_path"].map(fileName))
-        case "NotebookEdit":
-            return words("edit", arguments["notebook_path"].map(fileName))
-        case "Grep", "Glob":
-            return words("search", arguments["pattern"])
-        case "LS":
-            return words("list", arguments["path"])
-        case "WebFetch":
-            return words("fetch", arguments["url"])
-        case "WebSearch":
-            return words("webSearch", arguments["query"])
-        case "Task", "Agent":
+        guard let stem = claudeToolStem(name) else {
+            let label = mcpLabel(name, account: arguments[ConnectorToolNaming.accountArgument]) ?? name
+            if phase == .failed { return ConversationLineWords(verb: "", trailing: label) }
+            return ConversationLineWords.filling(
+                localize(phase == .running ? "claude.using" : "claude.used"), [label]
+            )
+        }
+        switch stem {
+        case "read", "write":
+            return words(stem, arguments["file_path"].map(fileName))
+        case "edit":
+            return words(stem, arguments[name == "NotebookEdit" ? "notebook_path" : "file_path"].map(fileName))
+        case "search":
+            return words(stem, arguments["pattern"])
+        case "list":
+            return words(stem, arguments["path"])
+        case "fetch":
+            return words(stem, arguments["url"])
+        case "webSearch":
+            return words(stem, arguments["query"])
+        case "agent":
             if let description = arguments["description"],
                let described = claudeDescribed(description, phase: phase, failedVerb: "claude.agent.failed",
                                                localize: localize) {
                 return described
             }
-            return words("agent", nil)
-        case "Skill":
-            return words("skill", arguments["skill"].map { "/" + $0 })
-        case "TodoWrite":
-            if phase != .running, arguments.isEmptyList("todos") {
-                return ConversationLineWords(verb: localize("claude.todos.cleared"))
-            }
-            return words("todos", nil)
+            return words(stem, nil)
+        case "skill":
+            return words(stem, arguments["skill"].map { "/" + $0 })
+        case "todos" where phase != .running && phase != .failed && arguments.isEmptyList("todos"):
+            return ConversationLineWords(verb: localize("claude.todos.cleared"))
         default:
-            let label = mcpLabel(name, account: arguments[ConnectorToolNaming.accountArgument]) ?? name
-            return ConversationLineWords.filling(
-                localize(phase == .running ? "claude.using" : "claude.used"), [label]
-            )
+            return words(stem, nil)
+        }
+    }
+
+    private static func claudeToolStem(_ name: String) -> String? {
+        switch name {
+        case "Read": "read"
+        case "Write": "write"
+        case "Edit", "MultiEdit", "NotebookEdit": "edit"
+        case "Grep", "Glob": "search"
+        case "LS": "list"
+        case "WebFetch": "fetch"
+        case "WebSearch": "webSearch"
+        case "Task", "Agent": "agent"
+        case "Skill": "skill"
+        case "TodoWrite": "todos"
+        default: nil
         }
     }
 

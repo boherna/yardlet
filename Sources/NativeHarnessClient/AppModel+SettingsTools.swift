@@ -3,10 +3,15 @@ import YardletAgentTools
 
 extension AppModel {
     var settingsContext: YardletSettingsContext {
-        YardletSettingsContext(defaults: preferences, vault: settingsVault, remote: remoteControl, cliUpdates: cliUpdates,
-                               instructions: yardletInstructions, evaluation: routingEvaluation, connections: connections,
-                               hasConnectors: connectorCenter != nil, hasUsage: true, lidHelper: lidSleepHelper,
-                               launchAtLogin: launchAtLogin)
+        var context = YardletSettingsContext(
+            defaults: preferences, vault: settingsVault, remote: remoteControl, cliUpdates: cliUpdates,
+            instructions: yardletInstructions, evaluation: routingEvaluation, connections: connections,
+            hasConnectors: connectorCenter != nil, hasUsage: true, lidHelper: lidSleepHelper)
+        context.launchAtLogin = launchAtLogin
+#if os(Windows)
+        context.updateChecks = settingsUpdateChecks
+#endif
+        return context
     }
 
     private struct SettingEntry: Encodable {

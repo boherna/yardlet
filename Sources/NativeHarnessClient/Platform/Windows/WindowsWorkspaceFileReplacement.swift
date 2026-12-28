@@ -23,24 +23,31 @@ enum WorkspaceFileReplacement {
         let location = WindowsScopedFolder.child(folder, name)
         guard let source = WindowsScopedFolder.openChild(name, in: folder, directory: false,
                                                          fileSharing: DWORD(FILE_SHARE_READ | FILE_SHARE_DELETE)) else {
-            throw WorkspaceFileError.notWritable
+            throw refusal(GetLastError(), name)
         }
         var sourceOpen = true
         defer { if sourceOpen { CloseHandle(source.handle) } }
         let original = source.information
-        guard original.dwFileAttributes & DWORD(FILE_ATTRIBUTE_READONLY) == 0 else { throw WorkspaceFileError.notWritable }
-        guard digest(try contents(of: source.handle, upTo: maximumBytes + 1)) == expectedDigest else {
+        guard original.dwFileAttributes & DWORD(FILE_ATTRIBUTE_READONLY) == 0 else { throw WindowsFileOpening.readOnly(name) }
+        guard digest(try WindowsFileOpening.contents(of: source.handle, upTo: maximumBytes + 1, .fileWriteUnknown, at: name)) == expectedDigest else {
             throw WorkspaceFileError.changedOnDisk
         }
 
         let kept = original.dwFileAttributes
             & DWORD(FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED)
         let temporary = WindowsScopedFolder.child(folder, ".yardlet-save-\(UUID().uuidString)")
-        let output = temporary.withCString(encodedAs: UTF16.self) {
-            CreateFileW($0, DWORD(GENERIC_WRITE) | DWORD(DELETE) | DWORD(WRITE_DAC), DWORD(FILE_SHARE_READ), nil,
-                        DWORD(CREATE_NEW), DWORD(FILE_FLAG_OPEN_REPARSE_POINT) | DWORD(FILE_ATTRIBUTE_NORMAL), nil)
+        func create(_ access: DWORD) -> HANDLE? {
+            temporary.withCString(encodedAs: UTF16.self) {
+                CreateFileW($0, DWORD(GENERIC_WRITE) | DWORD(DELETE) | access, DWORD(FILE_SHARE_READ), nil,
+                            DWORD(CREATE_NEW), DWORD(FILE_FLAG_OPEN_REPARSE_POINT) | DWORD(FILE_ATTRIBUTE_NORMAL), nil)
+            }
         }
-        guard let output, output != INVALID_HANDLE_VALUE else { throw WorkspaceFileError.notWritable }
+        var output = create(DWORD(WRITE_DAC)), mayChangeAccess = true
+        if output == INVALID_HANDLE_VALUE, GetLastError() == DWORD(ERROR_ACCESS_DENIED) {
+            mayChangeAccess = false
+            output = create(DWORD(READ_CONTROL))
+        }
+        guard let output, output != INVALID_HANDLE_VALUE else { throw refusal(GetLastError(), name) }
         var renamed = false
         defer {
             if !renamed { removeOnClose(output) }
@@ -50,8 +57,10 @@ enum WorkspaceFileReplacement {
             var offset = 0
             while offset < bytes.count {
                 var written: DWORD = 0
-                guard WriteFile(output, bytes.baseAddress! + offset, DWORD(min(bytes.count - offset, 1 << 20)), &written, nil),
-                      written > 0 else { throw WorkspaceFileError.notWritable }
+                guard WriteFile(output, bytes.baseAddress! + offset, DWORD(min(bytes.count - offset, 1 << 20)), &written, nil) else {
+                    throw refusal(GetLastError(), name)
+                }
+                guard written > 0 else { throw WorkspaceFileError.notWritable }
                 offset += Int(written)
             }
         }
@@ -60,9 +69,10 @@ enum WorkspaceFileReplacement {
                                                    | UInt64(original.ftCreationTime.dwLowDateTime))
         basic.FileAttributes = kept == 0 ? DWORD(FILE_ATTRIBUTE_NORMAL) : kept
         guard SetFileInformationByHandle(output, FileBasicInfo, &basic, DWORD(MemoryLayout<FILE_BASIC_INFO>.size)),
-              copyAccessList(from: source.handle, to: output), FlushFileBuffers(output) else {
+              mayChangeAccess ? copyAccessList(from: source.handle, to: output) : hasSameAccess(source.handle, output) else {
             throw WorkspaceFileError.notWritable
         }
+        guard FlushFileBuffers(output) else { throw refusal(GetLastError(), name) }
 
         guard WindowsScopedFolder.childFinalPath(of: output, in: folder) != nil,
               let current = WindowsScopedFolder.openChild(name, in: folder, directory: false,
@@ -78,28 +88,18 @@ enum WorkspaceFileReplacement {
 
         if let error = move(output, over: location, whileOpen: true) {
             guard error == DWORD(ERROR_NOT_SUPPORTED) || error == DWORD(ERROR_INVALID_PARAMETER)
-                    || error == DWORD(ERROR_INVALID_FUNCTION) else { throw WorkspaceFileError.notWritable }
+                    || error == DWORD(ERROR_INVALID_FUNCTION) || original.dwFileAttributes & DWORD(FILE_ATTRIBUTE_REPARSE_POINT) != 0 else {
+                throw refusal(error, name)
+            }
             CloseHandle(source.handle)
             sourceOpen = false
-            guard move(output, over: location, whileOpen: false) == nil else { throw WorkspaceFileError.notWritable }
+            if let error = move(output, over: location, whileOpen: false) { throw refusal(error, name) }
         }
         renamed = true
     }
 
-    private static func contents(of handle: HANDLE, upTo count: Int) throws -> Data {
-        var data = Data(count: count)
-        var total = 0
-        try data.withUnsafeMutableBytes { buffer in
-            while total < count {
-                var chunk: DWORD = 0
-                guard ReadFile(handle, buffer.baseAddress! + total, DWORD(min(count - total, 1 << 20)), &chunk, nil) else {
-                    throw WorkspaceFileError.notWritable
-                }
-                if chunk == 0 { break }
-                total += Int(chunk)
-            }
-        }
-        return data.prefix(total)
+    private static func refusal(_ code: DWORD, _ name: String) -> any Error {
+        code == DWORD(ERROR_SUCCESS) ? WorkspaceFileError.notWritable : WindowsFileOpening.failure(code, .fileWriteUnknown, at: name)
     }
 
     private static func move(_ handle: HANDLE, over location: String, whileOpen: Bool) -> DWORD? {
@@ -122,14 +122,45 @@ enum WorkspaceFileReplacement {
         var volumeFlags: DWORD = 0
         guard GetVolumeInformationByHandleW(source, nil, 0, nil, nil, &volumeFlags, nil, 0) else { return false }
         guard volumeFlags & DWORD(FILE_PERSISTENT_ACLS) != 0 else { return true }
+        return withAccessList(of: source) {
+            SetKernelObjectSecurity(target, SECURITY_INFORMATION(DACL_SECURITY_INFORMATION), $0)
+        } ?? false
+    }
+
+    private static func withAccessList<Value>(of handle: HANDLE, _ body: (PSECURITY_DESCRIPTOR) -> Value?) -> Value? {
         let information = SECURITY_INFORMATION(DACL_SECURITY_INFORMATION)
         var needed: DWORD = 0
-        _ = GetKernelObjectSecurity(source, information, nil, 0, &needed)
-        guard needed > 0 else { return false }
+        _ = GetKernelObjectSecurity(handle, information, nil, 0, &needed)
+        guard needed > 0 else { return nil }
         let descriptor = UnsafeMutableRawPointer.allocate(byteCount: Int(needed), alignment: 8)
         defer { descriptor.deallocate() }
-        return GetKernelObjectSecurity(source, information, descriptor, needed, &needed)
-            && SetKernelObjectSecurity(target, information, descriptor)
+        guard GetKernelObjectSecurity(handle, information, descriptor, needed, &needed) else { return nil }
+        return body(descriptor)
+    }
+
+    static func hasSameAccess(_ first: HANDLE, _ second: HANDLE) -> Bool {
+        guard let one = accessRules(of: first), let other = accessRules(of: second) else { return false }
+        return one == other
+    }
+
+    private static func accessRules(of handle: HANDLE) -> [[UInt8]]? {
+        withAccessList(of: handle) { descriptor in
+            var isPresent: WindowsBool = false, isDefault: WindowsBool = false
+            var list: PACL?
+            guard GetSecurityDescriptorDacl(descriptor, &isPresent, &list, &isDefault), isPresent.boolValue, let list else {
+                return nil
+            }
+            var rules: [[UInt8]] = []
+            for index in 0..<DWORD(list.pointee.AceCount) {
+                var entry: LPVOID?
+                guard GetAce(list, index, &entry), let entry else { return nil }
+                let size = Int(entry.assumingMemoryBound(to: ACE_HEADER.self).pointee.AceSize)
+                var rule = Array(UnsafeRawBufferPointer(start: entry, count: size))
+                rule[1] &= ~UInt8(INHERITED_ACE)
+                rules.append(rule)
+            }
+            return rules
+        }
     }
 
     private static func removeOnClose(_ handle: HANDLE) {

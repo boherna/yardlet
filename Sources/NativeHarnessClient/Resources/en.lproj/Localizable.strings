@@ -17,12 +17,14 @@
 "Show Diagnostic Logs" = "Show Diagnostic Logs";
 "Yardlet has not written any diagnostic logs yet." = "Yardlet has not written any diagnostic logs yet.";
 "They appear in ~/.yardlet/logs and ~/Library/Logs/Yardlet once something is recorded." = "They appear in ~/.yardlet/logs and ~/Library/Logs/Yardlet once something is recorded.";
+"They appear in %@ once something is recorded." = "They appear in %@ once something is recorded.";
 "Edit request" = "Edit request";
 "Restore this request to the composer without sending" = "Restore this request to the composer without sending";
 "Harness settings" = "Harness settings";
 "Review the request before sending." = "Review the request before sending.";
 "Action failed" = "Action failed";
 "Active tasks are still running" = "Active tasks are still running";
+"Background work is still running" = "Background work is still running";
 "Attached context" = "Attached context";
 "Add files or photos" = "Add files or photos";
 "Add files" = "Add files";
@@ -59,6 +61,7 @@
 "Collapsed" = "Collapsed";
 "Quit and stop active work" = "Quit and stop active work";
 "Quitting will stop these local tasks:\n%@" = "Quitting will stop these local tasks:\n%@";
+"Quitting ends what these tasks still run in the background:\n%@" = "Quitting ends what these tasks still run in the background:\n%@";
 "A Pi RPC prompt is already running" = "A Pi RPC prompt is already running";
 "ACP agent is not running" = "ACP agent is not running";
 "ACP request failed" = "ACP request failed";
@@ -128,6 +131,7 @@
 "Open task actions" = "Open task actions";
 "Project %@" = "Project %@";
 "%lld tasks · %lld active" = "%lld tasks · %lld active";
+"%lld task · %lld active" = "%lld task · %lld active";
 "Project options" = "Project options";
 "Task options" = "Task options";
 "Show project details" = "Show project details";
@@ -155,6 +159,7 @@
 "An ACP prompt is already running" = "An ACP prompt is already running";
 "Delete attached Codex task confirmation" = "“%@” will be deleted from Yardlet and Codex.";
 "Archive attached Codex tasks confirmation" = "Connected Codex tasks will also be archived in Codex.";
+"Subtasks that still wait to start will be stopped." = "Subtasks that still wait to start will be stopped.";
 "Approve tool call" = "Approve tool call";
 "Ask this harness…" = "Ask this harness…";
 "Assistant" = "Assistant";
@@ -248,6 +253,11 @@
 "No base branch" = "No base branch";
 "On the base branch" = "On the base branch";
 "Git failed (%d): %@" = "Git failed (%d): %@";
+"“%@” still has conflicts from a merge or rebase. Resolve them, then try again." = "“%@” still has conflicts from a merge or rebase. Resolve them, then try again.";
+"A merge or rebase is still under way in this repository. Finish or cancel it, then try again: %@" = "A merge or rebase is still under way in this repository. Finish or cancel it, then try again: %@";
+"This folder isn't in a Git repository." = "This folder isn't in a Git repository.";
+"Git may not read or change a file here, or another program has it open: %@" = "Git may not read or change a file here, or another program has it open: %@";
+"A Git hook of this repository stopped this: %@" = "A Git hook of this repository stopped this: %@";
 "Not installed" = "Not installed";
 "Pi JSONL RPC" = "Pi JSONL RPC";
 "Pi RPC agent is not running" = "Pi RPC agent is not running";
@@ -309,7 +319,8 @@
 "Unknown or already-resolved ACP permission request" = "Unknown or already-resolved ACP permission request";
 "Unknown or already-resolved Pi RPC permission request" = "Unknown or already-resolved Pi RPC permission request";
 "Unknown path" = "Unknown path";
-"Unsupported runtime version: %@" = "Unsupported runtime version: %@";
+"Yardlet doesn't work with this version: %@. Look for an update in Settings › CLI Updates, or update Yardlet." = "Yardlet doesn't work with this version: %@. Look for an update in Settings › CLI Updates, or update Yardlet.";
+"This version of Codex doesn't know what Yardlet asked for. Update Codex in Settings › CLI Updates." = "This version of Codex doesn't know what Yardlet asked for. Update Codex in Settings › CLI Updates.";
 "Version %@" = "Version %@";
 "Version %@ · newer than any version verified with Yardlet" = "Version %@ · newer than any version verified with Yardlet";
 "Version %@ · below the supported minimum %@" = "Version %@ · below the supported minimum %@";
@@ -390,6 +401,7 @@
 "Nothing was changed." = "Nothing was changed.";
 "Verification code" = "Verification code";
 "Copy code" = "Copy code";
+"Copy sign-in code" = "Copy code";
 "Continue in browser" = "Continue in browser";
 "Continue setup" = "Continue setup";
 "Back to harness" = "Back to harness";
@@ -452,11 +464,17 @@
 "1 step" = "1 step";
 "%lld steps" = "%lld steps";
 "Worked for %lld seconds" = "Worked for %lld seconds";
+"Worked for %lld second" = "Worked for %lld second";
 "Worked for %lld minutes" = "Worked for %lld minutes";
+"Worked for %lld minute" = "Worked for %lld minute";
 "Worked for %lld hours" = "Worked for %lld hours";
+"Worked for %lld hour" = "Worked for %lld hour";
 "You stopped after %lld seconds" = "You stopped after %lld seconds";
+"You stopped after %lld second" = "You stopped after %lld second";
 "You stopped after %lld minutes" = "You stopped after %lld minutes";
+"You stopped after %lld minute" = "You stopped after %lld minute";
 "You stopped after %lld hours" = "You stopped after %lld hours";
+"You stopped after %lld hour" = "You stopped after %lld hour";
 "Writing plan" = "Writing plan";
 "Copy plan" = "Copy plan";
 "Implement this plan?" = "Implement this plan?";
@@ -685,10 +703,13 @@
 "This file changed on disk. Your edits are preserved." = "This file changed on disk. Your edits are preserved.";
 "This file cannot be saved." = "This file cannot be saved.";
 "Discard unsaved changes?" = "Discard unsaved changes?";
+"What you typed here is not saved yet." = "What you typed here is not saved yet.";
 "Discard changes" = "Discard changes";
 "Stage all" = "Stage all";
 "Unstage all" = "Unstage all";
 "Changes have changed. Refresh and review them again." = "Changes have changed. Refresh and review them again.";
+"Nothing was discarded. This repository has too many files to check first." = "Nothing was discarded. This repository has too many files to check first.";
+"Nothing was discarded. “%@” may be the file Git tracks as “%@”. Rename it back, then refresh and try again." = "Nothing was discarded. “%@” may be the file Git tracks as “%@”. Rename it back, then refresh and try again.";
 "Unstaged changes and new files in this list will be discarded." = "Unstaged changes and new files in this list will be discarded.";
 "Uncommitted changes" = "Uncommitted changes";
 "Base branch" = "Base branch";
@@ -724,6 +745,7 @@
 "Task completed" = "Task completed";
 "%@ finished." = "%@ finished.";
 "Task failed" = "Task failed";
+"Message not sent" = "Message not sent";
 "%@ failed: %@" = "%@ failed: %@";
 "%@ failed." = "%@ failed.";
 "Settings" = "Settings";
@@ -800,6 +822,12 @@
 "Refresh notification status" = "Refresh notification status";
 "macOS notifications" = "macOS notifications";
 "Allow Yardlet's notifications in macOS for the settings below." = "Allow Yardlet's notifications in macOS for the settings below.";
+"Windows notifications" = "Windows notifications";
+"Allow Yardlet's notifications in Windows for the settings below." = "Allow Yardlet's notifications in Windows for the settings below.";
+"Open Windows Settings" = "Open Windows Settings";
+"Instant message" = "Instant message";
+"Reminder" = "Reminder";
+"Text message" = "Text message";
 "Turn completion notifications" = "Turn completion notifications";
 "Notifies when a task finishes or fails." = "Notifies when a task finishes or fails.";
 "When not on screen" = "When not on screen";
@@ -879,8 +907,11 @@
 "OpenCode provider status could not be confirmed." = "OpenCode provider status could not be confirmed.";
 "OpenCode provider credentials and environment" = "OpenCode provider credentials and environment";
 "Antigravity CLI credentials are stored in macOS Keychain." = "Antigravity CLI credentials are stored in macOS Keychain.";
+"Antigravity CLI credentials are stored in Windows Credential Manager." = "Antigravity CLI credentials are stored in Windows Credential Manager.";
 "Antigravity CLI Keychain status could not be confirmed." = "Antigravity CLI Keychain status could not be confirmed.";
+"Antigravity CLI's sign-in in Windows Credential Manager could not be confirmed." = "Antigravity CLI's sign-in in Windows Credential Manager could not be confirmed.";
 "macOS Keychain (Antigravity CLI)" = "macOS Keychain (Antigravity CLI)";
+"Windows Credential Manager (Antigravity CLI)" = "Windows Credential Manager (Antigravity CLI)";
 "Opening Antigravity CLI sign-in…" = "Opening Antigravity CLI sign-in…";
 "Antigravity uses its own browser sign-in. Keep this window open until authentication finishes." = "Antigravity uses its own browser sign-in. Keep this window open until authentication finishes.";
 "Grok has a locally stored OAuth session or API key." = "Grok has a locally stored OAuth session or API key.";
@@ -972,7 +1003,8 @@
 "Runtime and connection details" = "Runtime and connection details";
 "Last checked: %@" = "Last checked: %@";
 "The task could not start. Your draft is still here." = "The task could not start. Your draft is still here.";
-"Add a harness to start a task." = "Add a harness to start a task.";
+"No account that Yardlet can choose automatically offers %@. Choose another model or account." = "No account that Yardlet can choose automatically offers %@. Choose another model or account.";
+"This account doesn't offer %@, so the default model is selected." = "This account doesn't offer %@, so the default model is selected.";
 "Connect a harness, such as Claude Code or Codex, to start a task." = "Connect a harness, such as Claude Code or Codex, to start a task.";
 "Project" = "Project";
 "No available harnesses" = "No available harnesses";
@@ -987,6 +1019,7 @@
 "Added" = "Added";
 "Deleted" = "Deleted";
 "Renamed" = "Renamed";
+"Copied file state" = "Copied";
 "Modified" = "Modified";
 "Old" = "Old";
 "New" = "New";
@@ -1002,7 +1035,8 @@
 "The file changed after this diff was read. Refresh to see it rendered." = "The file changed after this diff was read. Refresh to see it rendered.";
 "Edited in" = "Edited in";
 "Only read in" = "Only read in";
-"Read in %d tasks" = "Read in %d tasks";
+"Read in %lld tasks" = "Read in %lld tasks";
+"Read in %lld task" = "Read in %lld task";
 "%d more" = "%d more";
 "This task" = "This task";
 "Tasks that edited or read this file" = "Tasks that edited or read this file";
@@ -1020,8 +1054,13 @@
 "Right" = "Right";
 "A shell in the task's folder in the side panel." = "A shell in the task's folder in the side panel.";
 "Agents can read a task's terminal tabs but can't type in them. ⌘⇧L attaches a terminal selection to your message." = "Agents can read a task's terminal tabs but can't type in them. ⌘⇧L attaches a terminal selection to your message.";
+"Agents can read a task's terminal tabs but can't type in them." = "Agents can read a task's terminal tabs but can't type in them.";
+"%@ attaches a terminal selection to your message." = "%@ attaches a terminal selection to your message.";
 "Attach Selection to Message" = "Attach Selection to Message";
 "Paste" = "Paste";
+"Paste %lld lines?" = "Paste %lld lines?";
+"Each line runs as soon as it is pasted." = "Each line runs as soon as it is pasted.";
+"Control characters in the pasted text were left out." = "Control characters in the pasted text were left out.";
 "Terminal (%@):" = "Terminal (%@):";
 "Rename terminal" = "Rename terminal";
 "Close terminal?" = "Close terminal?";
@@ -1058,6 +1097,7 @@
 "Write access" = "Write access";
 
 "Files" = "Files";
+"All Files" = "All Files";
 
 "Arguments" = "Arguments";
 
@@ -1076,6 +1116,7 @@
 "Hide side panel" = "Hide side panel";
 "Show terminal" = "Show terminal";
 "Hide terminal" = "Hide terminal";
+"Press %@ to hide the terminal and return to the message." = "Press %@ to hide the terminal and return to the message.";
 "Review, browser, files and side chat beside the conversation." = "Review, browser, files and side chat beside the conversation.";
 "A shell in the task's folder below the conversation." = "A shell in the task's folder below the conversation.";
 
@@ -1090,12 +1131,40 @@
 "Files unavailable" = "Files unavailable";
 "No files found" = "No files found";
 "File is too large to preview" = "File is too large to preview";
+"This file doesn't exist." = "This file doesn't exist.";
+"The operation couldn't be completed (%@ %lld)." = "The operation couldn't be completed (%@ %lld).";
+"Windows can't read or change “%@” now." = "Windows can't read or change “%@” now.";
+"Windows can't use the name “%@”." = "Windows can't use the name “%@”.";
+"A security policy of this PC blocks this program. Ask whoever manages this PC to allow it." = "A security policy of this PC blocks this program. Ask whoever manages this PC to allow it.";
+"A security policy of this PC blocks “%@”. Ask whoever manages this PC to allow it." = "A security policy of this PC blocks “%@”. Ask whoever manages this PC to allow it.";
+"Virus protection blocked this file. If you trust it, allow it in Windows Security or your antivirus app." = "Virus protection blocked this file. If you trust it, allow it in Windows Security or your antivirus app.";
+"Virus protection blocked “%@”. If you trust it, allow it in Windows Security or your antivirus app." = "Virus protection blocked “%@”. If you trust it, allow it in Windows Security or your antivirus app.";
+"This program can't run on this PC. It is damaged or made for another kind of processor." = "This program can't run on this PC. It is damaged or made for another kind of processor.";
+"“%@” can't run on this PC. It is damaged or made for another kind of processor." = "“%@” can't run on this PC. It is damaged or made for another kind of processor.";
+"“%@” is read-only. Turn off Read-only in its properties in File Explorer, then save again." = "“%@” is read-only. Turn off Read-only in its properties in File Explorer, then save again.";
+"“%@” is kept in the cloud and couldn't be downloaded. Check your internet connection and the app that syncs it, such as OneDrive." = "“%@” is kept in the cloud and couldn't be downloaded. Check your internet connection and the app that syncs it, such as OneDrive.";
+"“%@” is only in the cloud, and the app that syncs it, such as OneDrive, isn't running. Start that app, then try again." = "“%@” is only in the cloud, and the app that syncs it, such as OneDrive, isn't running. Start that app, then try again.";
+"The path of “%@” is too long for Windows. Move it to a folder with a shorter path." = "The path of “%@” is too long for Windows. Move it to a folder with a shorter path.";
+"Another program has “%@” open. Close it there, then try again." = "Another program has “%@” open. Close it there, then try again.";
+"The content can't be read." = "The content can't be read.";
+"The content of “%@” can't be read." = "The content of “%@” can't be read.";
+"There isn't enough space on the disk." = "There isn't enough space on the disk.";
+"A file with this name already exists." = "A file with this name already exists.";
+"“%@” already exists." = "“%@” already exists.";
+"Windows doesn't allow access to this file. Another program may have it open." = "Windows doesn't allow access to this file. Another program may have it open.";
+"Windows doesn't allow access to “%@”. Another program may have it open." = "Windows doesn't allow access to “%@”. Another program may have it open.";
+"The file or folder doesn't exist." = "The file or folder doesn't exist.";
+"“%@” doesn't exist." = "“%@” doesn't exist.";
 "Preview unavailable for this file" = "Preview unavailable for this file";
+"This PDF has a password" = "This PDF has a password";
 "File list is limited" = "File list is limited";
 "Large file: shown without syntax highlighting or editing" = "Large file: shown without syntax highlighting or editing";
+"Large file: not editable here" = "Large file: not editable here";
 "Large file: only its beginning is shown" = "Large file: only its beginning is shown";
 "Outside the task's folder: not editable here" = "Outside the task's folder: not editable here";
+"Mixed line endings or unusual characters: not editable here" = "Mixed line endings or unusual characters: not editable here";
 "Not UTF-8: what doesn't decode shows as �, not editable here" = "Not UTF-8: what doesn't decode shows as �, not editable here";
+"Not saved as UTF-8: not editable here" = "Not saved as UTF-8: not editable here";
 
 "None" = "None";
 
@@ -1281,6 +1350,11 @@
 "%@ cannot send image attachments" = "%@ cannot send image attachments";
 "%@ does not advertise ACP image prompts" = "%@ does not advertise ACP image prompts";
 "Attachment could not be read: %@" = "Attachment could not be read: %@";
+"This agent can't take %@. Remove it to send the message." = "This agent can't take %@. Remove it to send the message.";
+"%@ is one too many. One message takes up to %d." = "%@ is one too many. One message takes up to %d.";
+"%@ doesn't fit: the pictures in one message can be up to %d MB together." = "%@ doesn't fit: the pictures in one message can be up to %d MB together.";
+"%@ is too large to send. The limit is %d MB." = "%@ is too large to send. The limit is %d MB.";
+"%@ is empty, so it can't be sent." = "%@ is empty, so it can't be sent.";
 "%@ cannot send this attachment. Remove it to send the message." = "%@ cannot send this attachment. Remove it to send the message.";
 "Worktree %@" = "Worktree %@";
 "Answer required" = "Answer required";
@@ -1328,13 +1402,22 @@
 "Hide keys and tokens" = "Hide keys and tokens";
 "Hides values that look like API keys, tokens or private keys in what agents read. Turned off, they also stay in the task's history." = "Hides values that look like API keys, tokens or private keys in what agents read. Turned off, they also stay in the task's history.";
 "turn off hiding keys and tokens from agents" = "turn off hiding keys and tokens from agents";
+"Keys and tokens stay hidden, because you didn't confirm the change." = "Keys and tokens stay hidden, because you didn't confirm the change.";
 "Always on in a build that is not team-signed." = "Always on in a build that is not team-signed.";
+"Always on until Windows Hello is set up." = "Always on until Windows Hello is set up.";
 
 /* In-window browser */
 "Web content" = "Web content";
 "Download finished" = "Download finished";
 "Chromium could not start: %@" = "Chromium could not start: %@";
+"The browser could not start: %@" = "The browser could not start: %@";
+"Getting Windows ready for Yardlet. This happens once and can take a few minutes." = "Getting Windows ready for Yardlet. This happens once and can take a few minutes.";
+"Get WebView2 Runtime" = "Get WebView2 Runtime";
+"Yardlet's browser needs Microsoft's WebView2 Runtime, which is missing or too old on this PC." = "Yardlet's browser needs Microsoft's WebView2 Runtime, which is missing or too old on this PC.";
+"WebView2 gave no page" = "WebView2 gave no page";
+"Windows couldn't do this (error %lld)." = "Windows couldn't do this (error %lld).";
 "Blocked %@: only http, https, file, about and data addresses open here." = "Blocked %@: only http, https, file, about and data addresses open here.";
+"Blocked %@: a page can't open another computer's files by itself. Enter the address to open it." = "Blocked %@: a page can't open another computer's files by itself. Enter the address to open it.";
 "The page tried to put the filled password in its address. Yardlet stopped it, so the page did not move." = "The page tried to put the filled password in its address. Yardlet stopped it, so the page did not move.";
 "Crashed" = "Crashed";
 "This page crashed" = "This page crashed";
@@ -1383,12 +1466,14 @@
 "Add connector" = "Add connector";
 "Claude Code tasks get changes from their next turn, and other tasks when they next start or resume." = "Claude Code tasks get changes from their next turn, and other tasks when they next start or resume.";
 "%lld tools" = "%lld tools";
+"%lld tool" = "%lld tool";
 "Connecting…" = "Connecting…";
 "Sign in in your browser" = "Sign in in your browser";
 "Not connected" = "Not connected";
 "Reload tools" = "Reload tools";
 "Disconnect" = "Disconnect";
 "Remove" = "Remove";
+"This couldn't be saved, so nothing was changed: %@" = "This couldn't be saved, so nothing was changed: %@";
 "More for %@" = "More for %@";
 "Name" = "Name";
 "MCP server URL" = "MCP server URL";
@@ -1409,6 +1494,7 @@
 "The server sent a reply Yardlet could not read (%@)." = "The server sent a reply Yardlet could not read (%@).";
 "The server ended the session." = "The server ended the session.";
 "The keychain refused the connector's credential: %@" = "The keychain refused the connector's credential: %@";
+"Windows refused the connector's credential: %@" = "Windows refused the connector's credential: %@";
 "Sign-in was not completed" = "Sign-in was not completed";
 "Connected to Yardlet" = "Connected to Yardlet";
 "You can close this tab and return to Yardlet." = "You can close this tab and return to Yardlet.";
@@ -1454,11 +1540,14 @@
 "No connectors yet" = "No connectors yet";
 "Claude tasks also load the connectors each Claude account has on claude.ai. A service also connected here appears twice." = "Claude tasks also load the connectors each Claude account has on claude.ai. A service also connected here appears twice.";
 "Pick a service. Sign-ins and keys stay in your keychain." = "Pick a service. Sign-ins and keys stay in your keychain.";
+"Pick a service. Sign-ins and keys stay on this computer, sealed for your Windows account." = "Pick a service. Sign-ins and keys stay on this computer, sealed for your Windows account.";
 "Connect in one click" = "Connect in one click";
 "Yardlet adds the service at once. For one with a sign-in, your browser opens: sign in and allow, and that is all." = "Yardlet adds the service at once. For one with a sign-in, your browser opens: sign in and allow, and that is all.";
 "Paste a key or token" = "Paste a key or token";
 "Agents on this Mac" = "Agents on this Mac";
+"Agents on this PC" = "Agents on this PC";
 "Found on this Mac and off until you add one. Yardlet shows what runs before it starts." = "Found on this Mac and off until you add one. Yardlet shows what runs before it starts.";
+"Found on this PC and off until you add one. Yardlet shows what runs before it starts." = "Found on this PC and off until you add one. Yardlet shows what runs before it starts.";
 "Your Hermes conversations and channels" = "Your Hermes conversations and channels";
 "Conversations routed through your OpenClaw Gateway" = "Conversations routed through your OpenClaw Gateway";
 "Create one with the service, paste it, and Yardlet connects." = "Create one with the service, paste it, and Yardlet connects.";
@@ -1584,6 +1673,7 @@
 "Replaces every occurrence" = "Replaces every occurrence";
 "%lld more edits" = "%lld more edits";
 "%lld lines" = "%lld lines";
+"%lld line" = "%lld line";
 "Empty file" = "Empty file";
 "You've hit your usage limit." = "You've hit your usage limit.";
 "This conversation exceeds the model's context window." = "This conversation exceeds the model's context window.";
@@ -1598,10 +1688,19 @@
 "Return" = "Return";
 "⌘Return for multiline" = "⌘Return for multiline";
 "Always ⌘Return" = "Always ⌘Return";
+"Ctrl+Enter for multiline" = "Ctrl+Enter for multiline";
+"Always Ctrl+Enter" = "Always Ctrl+Enter";
+"Yardlet can't use this key." = "Yardlet can't use this key.";
+"Windows uses %@ itself." = "Windows uses %@ itself.";
+"Text boxes use %@." = "Text boxes use %@.";
+"Hold Ctrl or Alt together with this key." = "Hold Ctrl or Alt together with this key.";
+"Esc cancels. Windows keeps shortcuts with its own logo key for itself." = "Esc cancels. Windows keeps shortcuts with its own logo key for itself.";
 "Messages sent while a task works" = "Messages sent while a task works";
 "Send now reaches the running turn without stopping it. After the turn waits until it ends." = "Send now reaches the running turn without stopping it. After the turn waits until it ends.";
 "After the turn" = "After the turn";
 "Send or clear the current draft before editing a queued message." = "Send or clear the current draft before editing a queued message.";
+"The queued message was sent or removed before your edit was saved. Your text is still here." = "The queued message was sent or removed before your edit was saved. Your text is still here.";
+"Send or clear the current draft before editing this message." = "Send or clear the current draft before editing this message.";
 "Session limit reached" = "Session limit reached";
 "Weekly limit reached" = "Weekly limit reached";
 "%@ limit reached" = "%@ limit reached";
@@ -1642,6 +1741,8 @@
 "No matching files" = "No matching files";
 "Drop to attach" = "Drop to attach";
 "The pasted image could not be attached." = "The pasted image could not be attached.";
+"Can't be attached from where it is: %@. Save it to a folder first, then attach it from there." = "Can't be attached from where it is: %@. Save it to a folder first, then attach it from there.";
+"This can't be attached from where it is. Save it to a folder first, then attach it from there." = "This can't be attached from where it is. Save it to a folder first, then attach it from there.";
 "Remove from queue" = "Remove from queue";
 "Add to the running task" = "Add to the running task";
 "Deliver at the next step" = "Deliver at the next step";
@@ -1656,6 +1757,7 @@
 "%@ key: %@. %@ key: %@." = "%@ key: %@. %@ key: %@.";
 "While a turn runs, %@ sends this way and %@ the other way" = "While a turn runs, %@ sends this way and %@ the other way";
 "Claude Code did not take this message." = "Claude Code did not take this message.";
+"Yardlet closed while this message was being sent, so it may not have arrived. Send it again if it was not answered." = "Yardlet closed while this message was being sent, so it may not have arrived. Send it again if it was not answered.";
 "Antigravity did not take this message." = "Antigravity did not take this message.";
 "Delivered · Antigravity reads it at its next step" = "Delivered · Antigravity reads it at its next step";
 "Send now: Antigravity reads it at its next step without stopping" = "Send now: Antigravity reads it at its next step without stopping";
@@ -1679,7 +1781,9 @@
 "Kept the worktree of “%@” because %@ has commits that aren't on another branch." = "Kept the worktree of “%@” because %@ has commits that aren't on another branch.";
 "Kept the worktree of “%@” because it has commits that aren't on any branch." = "Kept the worktree of “%@” because it has commits that aren't on any branch.";
 "Couldn't remove the worktree of “%@”: %@" = "Couldn't remove the worktree of “%@”: %@";
+"“%@” can't be deleted. A program may still be using it." = "“%@” can't be deleted. A program may still be using it.";
 "Recreated the worktree of “%@” from %@." = "Recreated the worktree of “%@” from %@.";
+"Recreated the worktree of “%@” from %@. What was left in its old folder is now in %@." = "Recreated the worktree of “%@” from %@. What was left in its old folder is now in %@.";
 "Task folder not found" = "Task folder not found";
 "This task's folder %@ no longer exists." = "This task's folder %@ no longer exists.";
 "This task's worktree %@ was removed. Its branch %@ is still there." = "This task's worktree %@ was removed. Its branch %@ is still there.";
@@ -1691,6 +1795,7 @@
 "Choose another folder…" = "Choose another folder…";
 "Continuation of %@" = "Continuation of %@";
 "Couldn't recreate the worktree of “%@” because the repository at %@ no longer exists." = "Couldn't recreate the worktree of “%@” because the repository at %@ no longer exists.";
+"Couldn't recreate the worktree of “%@” because its repository isn't known." = "Couldn't recreate the worktree of “%@” because its repository isn't known.";
 "Couldn't recreate the worktree of “%@” because %@ no longer exists." = "Couldn't recreate the worktree of “%@” because %@ no longer exists.";
 "Couldn't recreate the worktree of “%@” because it has no branch to check out." = "Couldn't recreate the worktree of “%@” because it has no branch to check out.";
 "Couldn't recreate the worktree of “%@”: %@" = "Couldn't recreate the worktree of “%@”: %@";
@@ -1726,8 +1831,11 @@
 "Close find" = "Close find";
 "0 results" = "0 results";
 "%lld / %lld results" = "%lld / %lld results";
+"%lld / %lld result" = "%lld / %lld result";
 "%lld / %lld+ results" = "%lld / %lld+ results";
 "A shell command is already running" = "A shell command is already running";
+"Yardlet is already open with administrator rights, so it can't be brought forward from here. Use its window, or quit it there and open Yardlet again." = "Yardlet is already open with administrator rights, so it can't be brought forward from here. Use its window, or quit it there and open Yardlet again.";
+"Yardlet is already running but isn't answering. Wait a moment and try again. If it still doesn't answer, end Yardlet in Task Manager and open it again." = "Yardlet is already running but isn't answering. Wait a moment and try again. If it still doesn't answer, end Yardlet in Task Manager and open it again.";
 "Working directory “%@” does not exist" = "Working directory “%@” does not exist";
 "Could not start %@" = "Could not start %@";
 "The shell did not become ready within %lld seconds" = "The shell did not become ready within %lld seconds";
@@ -1735,6 +1843,7 @@
 "Enter a shell command" = "Enter a shell command";
 "Run as a shell command" = "Run as a shell command";
 "Bash mode. Press Escape to return to chat." = "Bash mode. Press Escape to return to chat.";
+"Shell mode. Press Escape to return to chat." = "Shell mode. Press Escape to return to chat.";
 "Stop shell command" = "Stop shell command";
 "A shell command takes plain text only, so nothing was run. Remove the attachments." = "A shell command takes plain text only, so nothing was run. Remove the attachments.";
 "Shell command: %@" = "Shell command: %@";
@@ -1793,6 +1902,7 @@
 "Runs in" = "Runs in";
 "CPU %" = "CPU %";
 "Memory" = "Memory";
+"Agent memory" = "Memory";
 "Processes" = "Processes";
 "No running task processes" = "No running task processes";
 "Claude app" = "Claude app";
@@ -1826,6 +1936,7 @@
 "PR #%@" = "PR #%@";
 "%@ +%lld more" = "%1$@ +%2$lld more";
 "Merge conflicts" = "Merge conflicts";
+"Merge conflict" = "Merge conflict";
 "Merge conflicts - PR #%@" = "Merge conflicts - PR #%@";
 "1 annotation" = "1 annotation";
 "%lld annotations" = "%lld annotations";
@@ -2113,16 +2224,21 @@
 "Yardlet server" = "Yardlet server";
 "Connecting to the Yardlet server…" = "Connecting to the Yardlet server…";
 "Can't reach the Yardlet server" = "Can't reach the Yardlet server";
+"The network's proxy wants a sign-in, which Yardlet can't give." = "The network's proxy wants a sign-in, which Yardlet can't give.";
 "Scan this code with Yardlet on your phone." = "Scan this code with Yardlet on your phone.";
+"If the device can't connect, Windows Firewall may be blocking Yardlet. Allow it in Windows Security under “Allow an app through firewall”." = "If the device can't connect, Windows Firewall may be blocking Yardlet. Allow it in Windows Security under “Allow an app through firewall”.";
 "Get the Android app" = "Get the Android app";
 "Works once for 5 minutes · %@ left" = "Works once for 5 minutes · %@ left";
 "A code to scan with your phone, or a link for Yardlet on another computer." = "A code to scan with your phone, or a link for Yardlet on another computer.";
 "%@ wants to connect to this Mac" = "%@ wants to connect to this Mac";
+"%@ wants to connect to this computer" = "%@ wants to connect to this computer";
 "Link code" = "Link code";
 "Allow it if the phone shows the same number." = "Allow it if the phone shows the same number.";
 "Sign in with %@" = "Sign in with %@";
 "The sign-in did not finish." = "The sign-in did not finish.";
 "Finish signing in in your browser." = "Finish signing in in your browser.";
+"Another sign-in is still waiting for the browser. Finish or cancel it, then try again." = "Another sign-in is still waiting for the browser. Finish or cancel it, then try again.";
+"Port %@ is in use by another app, and this sign-in needs it. Close that app or restart the PC, then try again." = "Port %@ is in use by another app, and this sign-in needs it. Close that app or restart the PC, then try again.";
 "Your Yardlet sign-in has expired. Sign in again." = "Your Yardlet sign-in has expired. Sign in again.";
 "The Yardlet server couldn't finish the request. Try again later." = "The Yardlet server couldn't finish the request. Try again later.";
 "The Yardlet server couldn't finish the request. Try again." = "The Yardlet server couldn't finish the request. Try again.";
@@ -2141,6 +2257,8 @@
 "Pairing QR code" = "Pairing QR code";
 "Keep this Mac awake on power" = "Keep this Mac awake on power";
 "While plugged in, this Mac doesn't sleep on its own. The display can still turn off." = "While plugged in, this Mac doesn't sleep on its own. The display can still turn off.";
+"Keep this computer awake on power" = "Keep this computer awake on power";
+"While plugged in, this computer doesn't sleep on its own. The display can still turn off." = "While plugged in, this computer doesn't sleep on its own. The display can still turn off.";
 "On another computer, copy the link and open it in Yardlet there." = "On another computer, copy the link and open it in Yardlet there.";
 /* The desktop remote: another Mac's Yardlet in a window of its own (File › Connect to Mac…). */
 "%@ couldn't do that." = "%@ couldn't do that.";
@@ -2174,6 +2292,7 @@
 "Connect to Mac" = "Connect to Mac";
 "Connect to Mac…" = "Connect to Mac…";
 "Connect to a Mac" = "Connect to a Mac";
+"Connect to another computer" = "Connect to another computer";
 "Connected on the same network" = "Connected on the same network";
 "Connected over Tailscale" = "Connected over Tailscale";
 "Connected through the Yardlet server" = "Connected through the Yardlet server";
@@ -2182,6 +2301,7 @@
 "Describe the task" = "Describe the task";
 "Finished" = "Finished";
 "Follow and drive another Mac's tasks here. On that Mac, open Settings › Remote, choose Pair…, then Copy link, and paste the link below." = "Follow and drive another Mac's tasks here. On that Mac, open Settings › Remote, choose Pair…, then Copy link, and paste the link below.";
+"Follow and drive another computer's tasks here. On that computer, open Settings › Remote, choose Pair…, then Copy link, and paste the link below." = "Follow and drive another computer's tasks here. On that computer, open Settings › Remote, choose Pair…, then Copy link, and paste the link below.";
 "Its window closes and this Mac forgets it. When it can be reached now, it forgets this Mac too; otherwise remove this Mac in its Settings › Remote." = "Its window closes and this Mac forgets it. When it can be reached now, it forgets this Mac too; otherwise remove this Mac in its Settings › Remote.";
 "Its window closes and this computer forgets it. When it can be reached now, it forgets this computer too; otherwise remove this computer in its Settings › Remote." = "Its window closes and this computer forgets it. When it can be reached now, it forgets this computer too; otherwise remove this computer in its Settings › Remote.";
 "Loading…" = "Loading…";
@@ -2190,8 +2310,9 @@
 "Nothing is running." = "Nothing is running.";
 "On %@" = "On %@";
 "Pair it again from File › Connect to Mac…." = "Pair it again from File › Connect to Mac….";
-"Pair it again from Settings › Connect to a Mac." = "Pair it again from Settings › Connect to a Mac.";
+"Pair it again from Settings › Connect to another computer." = "Pair it again from Settings › Remote, under “Connect to another computer”.";
 "Paired Macs" = "Paired Macs";
+"Paired computers" = "Paired computers";
 "Press %@ to start the task" = "Press %@ to start the task";
 "Reconnecting…" = "Reconnecting…";
 "Remote Mac" = "Remote Mac";
@@ -2214,10 +2335,12 @@
 "The message is too long." = "The message is too long.";
 "This Mac is no longer paired." = "This Mac is no longer paired.";
 "This answer stays in effect on %@ after this request." = "This answer stays in effect on %@ after this request.";
+"This changes files on %@." = "This changes files on %@.";
 "This isn't a Yardlet connection link. Copy it again from Settings › Remote on the other Mac." = "This isn't a Yardlet connection link. Copy it again from Settings › Remote on the other Mac.";
+"This isn't a Yardlet connection link. Copy it again from Settings › Remote on the other computer." = "This isn't a Yardlet connection link. Copy it again from Settings › Remote on the other computer.";
 "This link was already used or has expired. Make a new one in Settings › Remote on the other Mac." = "This link was already used or has expired. Make a new one in Settings › Remote on the other Mac.";
+"This link was already used or has expired. Make a new one in Settings › Remote on the other computer." = "This link was already used or has expired. Make a new one in Settings › Remote on the other computer.";
 "This request was already answered." = "This request was already answered.";
-"This task takes no files." = "This task takes no files.";
 "Too many requests. Try again in a moment." = "Too many requests. Try again in a moment.";
 "Try Again" = "Try Again";
 "Waiting for %@…" = "Waiting for %@…";
@@ -2226,6 +2349,7 @@
 "Write a message first." = "Write a message first.";
 "Yardlet on %@ quit." = "Yardlet on %@ quit.";
 "This scheduled task is starting already." = "This scheduled task is starting already.";
+"Yardlet can't tell what a ••• stands for. Keep the number after each •••, or edit this scheduled task on the computer that runs it." = "Yardlet can't tell what a ••• stands for. Keep the number after each •••, or edit this scheduled task on the computer that runs it.";
 "Reading %@ from %@…" = "Reading %@ from %@…";
 "It starts with the choices set on %@." = "It starts with the choices set on %@.";
 "%@ couldn't start this task." = "%@ couldn't start this task.";
@@ -2241,6 +2365,7 @@
 "Yardlet has no check for this CLI" = "Yardlet has no check for this CLI";
 "%@ is a batch file. Yardlet starts a batch file only when it is npm's launcher for a Node.js program." = "%@ is a batch file. Yardlet starts a batch file only when it is npm's launcher for a Node.js program.";
 "Node.js, which %@ runs on, was not found in Path." = "Node.js, which %@ runs on, was not found in Path.";
+"The program that %@ starts is gone. Install it again with npm." = "The program that %@ starts is gone. Install it again with npm.";
 "Yardlet could not write its request" = "Yardlet could not write its request";
 "--version failed: %@" = "--version failed: %@";
 "initialize was refused" = "initialize was refused";
@@ -2287,6 +2412,7 @@
 
 /* The sidebar: its width, the account button, a row's pull request and detaching a nested task (2026-10-16). */
 "Resize sidebar" = "Resize sidebar";
+"Resize column" = "Resize column";
 "Detach to top level" = "Detach to top level";
 "Move up one level" = "Move up one level";
 "Move under task" = "Move under task";
@@ -2334,6 +2460,7 @@
 "Claude Code, Codex, Antigravity, OpenCode, Kimi Code, Grok Build, Hermes and Kiro CLI tasks continue where they left off after Yardlet quits or updates" = "Claude Code, Codex, Antigravity, OpenCode, Kimi Code, Grok Build, Hermes and Kiro CLI tasks continue where they left off after Yardlet quits or updates";
 "Codex did not answer %@ within %lld seconds." = "Codex did not answer %@ within %lld seconds.";
 "This conversation is open in another Codex app, such as ChatGPT, so it cannot continue here. Quit that app, then send again." = "This conversation is open in another Codex app, such as ChatGPT, so it cannot continue here. Quit that app, then send again.";
+"This conversation was archived in Codex, so it cannot continue here. Unarchive it, then send again." = "This conversation was archived in Codex, so it cannot continue here. Unarchive it, then send again.";
 
 /* Session tools */
 "Sent from %@" = "Sent from %@";
@@ -2362,6 +2489,8 @@
 "What should we work on in %@?" = "What should we work on in %@?";
 "Ask %@ to do anything" = "Ask %@ to do anything";
 "New Window" = "New Window";
+"Work on other tasks in a window of its own." = "Work on other tasks in a window of its own.";
+"New window" = "New Window";
 "%@ is waiting on you" = "%@ is waiting on you";
 "asked a question" = "asked a question";
 "needs a permission" = "needs a permission";
@@ -2399,6 +2528,7 @@
 "%lld finished today" = "%lld finished today";
 "Today %@" = "Today %@";
 "Tomorrow %@" = "Tomorrow %@";
+"Yesterday %@" = "Yesterday %@";
 "Suggested in %@" = "Suggested in %@";
 "Usage limit" = "Usage limit";
 "%@ %@ %@ left" = "%@ %@ %@ left";
@@ -2426,6 +2556,8 @@
 
 /* Next message suggestions: Claude Code's and Codex's predicted next message as the empty composer's faint text (the Claude app's "Prompt suggestions", the Codex app's "Show predictions"). */
 "Next message suggestions" = "Next message suggestions";
+"Suggested message: %@" = "Suggested message: %@";
+"Press %1$@ to use the suggested message: %2$@" = "Press %1$@ to use the suggested message: %2$@";
 "Shows a suggested next message in the empty message box after a reply. Each one takes one more model request." = "Shows a suggested next message in the empty message box after a reply. Each one takes one more model request.";
 "Codex tasks follow it from their next reply, Claude Code tasks from their next start or resume" = "Codex tasks follow it from their next reply, Claude Code tasks from their next start or resume";
 /* Settings › General › Tasks: the context limit a Claude Code task without its own takes when it starts. */
@@ -2465,6 +2597,7 @@
 "Checks that aren't required failed" = "Checks that aren't required failed";
 "Draft" = "Draft";
 "Sign in with gh to see checks and reviews." = "Sign in with gh to see checks and reviews.";
+"Install GitHub CLI (gh) to see checks and reviews." = "Install GitHub CLI (gh) to see checks and reviews.";
 "GitHub rate limit reached." = "GitHub rate limit reached.";
 "GitHub didn't answer in time." = "GitHub didn't answer in time.";
 "gh exited with status %lld." = "gh exited with status %lld.";
@@ -2475,6 +2608,7 @@
 "Reset to defaults" = "Reset to defaults";
 "Reorder %@" = "Reorder %@";
 "Option-click folds or opens every card" = "Option-click folds or opens every card";
+"Alt+click folds or opens every card" = "Alt+click folds or opens every card";
 "Move %@ up" = "Move %@ up";
 "Move %@ down" = "Move %@ down";
 "Copy path" = "Copy path";
@@ -2499,6 +2633,7 @@
 "Turn off auto-merge for #%@?" = "Turn off auto-merge for #%@?";
 "Turn on auto-merge" = "Turn on auto-merge";
 "Turn off auto-merge" = "Turn off auto-merge";
+"This pull request changed after you were asked, so nothing was merged. Review it and try again." = "This pull request changed after you were asked, so nothing was merged. Review it and try again.";
 "When this pull request's checks fail, send the task a message to fix them?" = "When this pull request's checks fail, send the task a message to fix them?";
 "Turn on auto-fix" = "Turn on auto-fix";
 "Not now" = "Not now";
@@ -2521,6 +2656,7 @@
 "autoFix.prompt.ask" = "Ask";
 "autoFix.prompt.never" = "Don't ask";
 "Open in its app" = "Open in its app";
+"%@ could not be opened in its app." = "%@ could not be opened in its app.";
 /* Scheduled tasks */
 "Scheduled tasks" = "Scheduled tasks";
 "New scheduled task" = "New scheduled task";
@@ -2529,6 +2665,7 @@
 "Import Schedules from Other Apps…" = "Import Schedules from Other Apps…";
 "Scheduled tasks in the Claude app and Codex automations. Importing copies them; the originals stay as they are." = "Scheduled tasks in the Claude app and Codex automations. Importing copies them; the originals stay as they are.";
 "Neither the Claude app nor the Codex app has scheduled tasks on this Mac." = "Neither the Claude app nor the Codex app has scheduled tasks on this Mac.";
+"Neither the Claude app nor the Codex app has scheduled tasks on this PC." = "Neither the Claude app nor the Codex app has scheduled tasks on this PC.";
 "Codex app" = "Codex app";
 "Continues its task" = "Continues its task";
 "Past" = "Past";
@@ -2585,6 +2722,10 @@
 "Every %lld hours" = "Every %lld hours";
 "At" = "At";
 "Time" = "Time";
+"Day" = "Day";
+"Minute" = "Minute";
+"Hour" = "Hour";
+"AM or PM" = "AM or PM";
 "Add time" = "Add time";
 "Remove time" = "Remove time";
 "Weekdays" = "Weekdays";
@@ -2619,6 +2760,7 @@
 "Choose the task to continue." = "Choose the task to continue.";
 "Choose at least one day." = "Choose at least one day.";
 "Choose a time." = "Choose a time.";
+"Enter the minutes as 00 to 59." = "Enter the minutes as 00 to 59.";
 "Schedules run at most once an hour." = "Schedules run at most once an hour.";
 "Choose a time that has not passed." = "Choose a time that has not passed.";
 "Every day at %@" = "Every day at %@";
@@ -2629,6 +2771,7 @@
 "Starting a run…" = "Starting a run…";
 "Ran once" = "Ran once";
 "Its time passed while it could not run" = "Its time passed while it could not run";
+"Cut off: Yardlet closed while it was starting" = "Cut off: Yardlet closed while it was starting";
 "Skipped: the previous run is still going" = "Skipped: the previous run is still going";
 "Skipped: the task was busy" = "Skipped: the task was busy";
 "On schedule" = "On schedule";
@@ -2642,8 +2785,10 @@
 "%@ is not available in Yardlet." = "%@ is not available in Yardlet.";
 "The schedule's account is no longer in Yardlet." = "The schedule's account is no longer in Yardlet.";
 "The folder %@ is no longer there." = "The folder %@ is no longer there.";
+"The folder %@ can't be reached now." = "The folder %@ can't be reached now.";
 "Scheduled task “%@” missed at %@. Running now." = "Scheduled task “%@” missed at %@. Running now.";
 "%lld scheduled tasks do not run while Yardlet is closed." = "%lld scheduled tasks do not run while Yardlet is closed.";
+"%lld scheduled task does not run while Yardlet is closed." = "%lld scheduled task does not run while Yardlet is closed.";
 "Weekly schedule" = "Weekly";
 
 /* Scheduled-task tools (agents) */
@@ -2729,6 +2874,7 @@
 "Add another Google account" = "Add another Google account";
 "Your own Google OAuth app · personal and Workspace accounts" = "Your own Google OAuth app · personal and Workspace accounts";
 "%lld Google accounts" = "%lld Google accounts";
+"%lld Google account" = "%lld Google account";
 "New project" = "New project";
 "Google Auth Platform" = "Google Auth Platform";
 "Audience" = "Audience";
@@ -2944,6 +3090,12 @@
 "This subagent's conversation was not kept." = "This subagent's conversation was not kept.";
 "Background terminal" = "Background terminal";
 "Changes need a Git repository" = "Changes need a Git repository";
+"Git isn't installed on this PC. Install Git for Windows from git-scm.com, then try again." = "Git isn't installed on this PC. Install Git for Windows from git-scm.com, then try again.";
+"The terminal couldn't start." = "The terminal couldn't start.";
+"Another Git command is working in this repository, or one that stopped left “%@” behind. If no Git command is running, delete that file, then try again." = "Another Git command is working in this repository, or one that stopped left “%@” behind. If no Git command is running, delete that file, then try again.";
+"Git isn't installed on this computer. Install it, then try again." = "Git isn't installed on this computer. Install it, then try again.";
+"Git won’t open this repository because its folder belongs to another user. To allow it, run:\n%@" = "Git won’t open this repository because its folder belongs to another user. To allow it, run:\n%@";
+"Git won’t open this repository because its folder belongs to another user. Review on that computer shows the command that allows it." = "Git won’t open this repository because its folder belongs to another user. Review on that computer shows the command that allows it.";
 "None was found for this task, or its folder couldn’t be reached." = "None was found for this task, or its folder couldn’t be reached.";
 "All Tasks…" = "All Tasks…";
 "No matching tasks" = "No matching tasks";
@@ -3003,30 +3155,42 @@
 "Passwords" = "Passwords";
 "Password manager for agents" = "Password manager for agents";
 "Available in team-signed builds of Yardlet." = "Available in team-signed builds of Yardlet.";
+"Set up Windows Hello in Windows' settings to save passwords." = "Set up Windows Hello in Windows' settings to save passwords.";
 "Import File…" = "Import File…";
 "Add sign-in" = "Add sign-in";
 "Imported %lld sign-ins." = "Imported %lld sign-ins.";
 "Encrypted Backup…" = "Encrypted Backup…";
 "CSV for Another Password Manager…" = "CSV for Another Password Manager…";
+"Yardlet couldn't write the file: %@" = "Yardlet couldn't write the file: %@";
+"Back up passwords to an encrypted file" = "Back up passwords to an encrypted file";
+"Export passwords to a CSV file" = "Export passwords to a CSV file";
 "export all saved passwords to a file" = "export all saved passwords to a file";
 "Yardlet Passwords.csv" = "Yardlet Passwords.csv";
 "Passkeys are not included. Anyone who can open the file can read the passwords in it." = "Passkeys are not included. Anyone who can open the file can read the passwords in it.";
 "Export" = "Export";
 "Exported %lld sign-ins." = "Exported %lld sign-ins.";
+"Exported %lld sign-in." = "Exported %lld sign-in.";
 "Exported %lld sign-ins. %lld could not be read and were left out." = "Exported %lld sign-ins. %lld could not be read and were left out.";
+"Exported %lld sign-in. %lld could not be read and were left out." = "Exported %lld sign-in. %lld could not be read and were left out.";
 "back up all saved passwords to an encrypted file" = "back up all saved passwords to an encrypted file";
 "Yardlet Passwords Backup" = "Yardlet Passwords Backup";
 "The backup is encrypted with a recovery key Yardlet shows next. Passkeys are not included." = "The backup is encrypted with a recovery key Yardlet shows next. Passkeys are not included.";
 "Back Up" = "Back Up";
 "Include addresses and cards" = "Include addresses and cards";
 "Imported %lld items from the backup." = "Imported %lld items from the backup.";
+"Imported %lld item from the backup." = "Imported %lld item from the backup.";
 "%lld addresses and cards were added." = "%lld addresses and cards were added.";
+"%lld address or card was added." = "%lld address or card was added.";
 "Passkeys stay on the Mac that made them. Make a new Yardlet passkey on each of these sites:" = "Passkeys stay on the Mac that made them. Make a new Yardlet passkey on each of these sites:";
+"Passkeys stay on the computer that made them. Make a new Yardlet passkey on each of these sites:" = "Passkeys stay on the computer that made them. Make a new Yardlet passkey on each of these sites:";
 "Save the recovery key" = "Save the recovery key";
 "The backup opens only with this key, and Yardlet does not keep it. Save it now, somewhere other than the backup file." = "The backup opens only with this key, and Yardlet does not keep it. Save it now, somewhere other than the backup file.";
 "Recovery key" = "Recovery key";
 "Copied. It will be cleared from the clipboard in 90 seconds." = "Copied. It will be cleared from the clipboard in 90 seconds.";
 "Backed up %lld items. Passkeys stay on this Mac." = "Backed up %lld items. Passkeys stay on this Mac.";
+"Backed up %lld item. Passkeys stay on this Mac." = "Backed up %lld item. Passkeys stay on this Mac.";
+"Backed up %lld items. Passkeys stay on this PC." = "Backed up %lld items. Passkeys stay on this PC.";
+"Backed up %lld item. Passkeys stay on this PC." = "Backed up %lld item. Passkeys stay on this PC.";
 "%lld could not be read and were left out." = "%lld could not be read and were left out.";
 "Import “%@”" = "Import “%@”";
 "Enter the recovery key Yardlet showed when it made this backup." = "Enter the recovery key Yardlet showed when it made this backup.";
@@ -3035,10 +3199,12 @@
 "This recovery key does not open the backup." = "This recovery key does not open the backup.";
 "Yardlet could not make a recovery key. Try again." = "Yardlet could not make a recovery key. Try again.";
 "Move the file to the Trash" = "Move the file to the Trash";
+"Move the file to the Recycle Bin" = "Move the file to the Recycle Bin";
 "Keep" = "Keep";
 "Delete all passwords…" = "Delete all passwords…";
 "Delete all saved passwords?" = "Delete all saved passwords?";
 "Every saved sign-in and its history is deleted from this Mac." = "Every saved sign-in and its history is deleted from this Mac.";
+"Every saved sign-in and its history is deleted from this PC." = "Every saved sign-in and its history is deleted from this PC.";
 "Delete All" = "Delete All";
 "Remove Yardlet's passkey on these sites too" = "Remove Yardlet's passkey on these sites too";
 "New sign-in" = "New sign-in";
@@ -3049,6 +3215,8 @@
 "show the saved password" = "show the saved password";
 "Add Secret Field" = "Add Secret Field";
 "Field name" = "Field name";
+"Separate sites with commas, such as example.com, mail.example.com." = "Separate sites with commas, such as example.com, mail.example.com.";
+"Secret field" = "Secret field";
 "show a saved secret field" = "show a saved secret field";
 "Two-factor setup key" = "Two-factor setup key";
 "Setup key or otpauth:// address" = "Setup key or otpauth:// address";
@@ -3066,6 +3234,10 @@
 "Refused" = "Refused";
 "Delete “%@”?" = "Delete “%@”?";
 "Yardlet could not read this sign-in from the keychain." = "Yardlet could not read this sign-in from the keychain.";
+"Yardlet could not read this saved password." = "Yardlet could not read this saved password.";
+"Windows Hello was set up again, so the saved passwords can't be opened. Delete all passwords to start over." = "Windows Hello was set up again, so the saved passwords can't be opened. Delete all passwords to start over.";
+"Windows Hello didn't confirm, so your passwords stay locked." = "Windows Hello didn't confirm, so your passwords stay locked.";
+"Yardlet could not open this sign-in. Try again and confirm with Windows Hello." = "Yardlet could not open this sign-in. Try again and confirm with Windows Hello.";
 
 /* Vault in the browser panel */
 "Update" = "Update";
@@ -3082,6 +3254,7 @@
 "The next passkey this site makes is saved in the password manager." = "The next passkey this site makes is saved in the password manager.";
 "Saved the passkey in “%@”." = "Saved the passkey in “%@”.";
 "No passkey was made, so none was saved." = "No passkey was made, so none was saved.";
+"Yardlet can't sign in with saved passkeys on Windows yet." = "Yardlet can't sign in with saved passkeys on Windows yet.";
 "Passkeys can be made only on https sites." = "Passkeys can be made only on https sites.";
 "The browser did not make an authenticator for the passkey." = "The browser did not make an authenticator for the passkey.";
 "The browser did not hand over the new passkey." = "The browser did not hand over the new passkey.";
@@ -3133,6 +3306,7 @@
 "Password was not copied." = "Password was not copied.";
 "Copy Code" = "Copy Code";
 "Code %@, %lld seconds left" = "Code %@, %lld seconds left";
+"Code %@, %lld second left" = "Code %@, %lld second left";
 "Use a strong password for %@? The password manager saves it." = "Use a strong password for %@? The password manager saves it.";
 "Use Strong Password" = "Use Strong Password";
 "Sign in as %@ on %@?" = "Sign in as %@ on %@?";
@@ -3158,6 +3332,11 @@
 "Other passwords" = "Other passwords";
 "No matching passwords" = "No matching passwords";
 "No saved passwords" = "No saved passwords";
+"Saved passwords are locked" = "Saved passwords are locked";
+"Windows Hello was set up again, so the saved addresses and cards can't be opened. Delete all of them to start over." = "Windows Hello was set up again, so the saved addresses and cards can't be opened. Delete all of them to start over.";
+"Saved addresses and cards are locked" = "Saved addresses and cards are locked";
+"Unlock" = "Unlock";
+"Windows Hello opens them once after Yardlet starts. They stay open until Yardlet quits." = "Windows Hello opens them once after Yardlet starts. They stay open until Yardlet quits.";
 "No site" = "No site";
 "Passwords for %@" = "Passwords for %@";
 "Two-factor codes for %@" = "Two-factor codes for %@";
@@ -3170,12 +3349,6 @@
 "Choose Another Code…" = "Choose Another Code…";
 "Save %@ as the site of “%@”?" = "Save %@ as the site of “%@”?";
 "Also save %@ in “%@”?" = "Also save %@ in “%@”?";
-
-/* Browser profile per task */
-"Keep cookies" = "Keep cookies";
-"Per task" = "Per task";
-"Shared by all tasks" = "Shared by all tasks";
-"Tasks share your sign-ins. A task whose agent signs in to a site itself keeps that sign-in to itself. Sign-ins saved in the password manager work in every task" = "Tasks share your sign-ins. A task whose agent signs in to a site itself keeps that sign-in to itself. Sign-ins saved in the password manager work in every task";
 
 /* Claude Code session jobs (CronCreate, /loop) in a task's rail and the scheduled tasks list */
 "Session schedules" = "Session schedules";
@@ -3195,10 +3368,13 @@
 "Download multiple files" = "Download multiple files";
 "Use cookies and site data from another site" = "Use cookies and site data from another site";
 "Use the fonts on this Mac" = "Use the fonts on this Mac";
+"Use the fonts on this PC" = "Use the fonts on this PC";
 "Manage windows on all your displays" = "Manage windows on all your displays";
 "Connect to devices on your local network" = "Connect to devices on your local network";
 "Connect to apps on this Mac" = "Connect to apps on this Mac";
+"Connect to apps on this PC" = "Connect to apps on this PC";
 "Edit files on this Mac" = "Edit files on this Mac";
+"Edit files on this PC" = "Edit files on this PC";
 "Use your camera" = "Use your camera";
 "Use your microphone" = "Use your microphone";
 "Open %@?" = "Open %@?";
@@ -3210,8 +3386,10 @@
 "Always allow pop-ups from this site" = "Always allow pop-ups from this site";
 "Stop allowing pop-ups from this site" = "Stop allowing pop-ups from this site";
 "Pop-ups were blocked on this page." = "Pop-ups were blocked on this page.";
+"Pop-ups are allowed on this site." = "Pop-ups are allowed on this site.";
 "Control and reprogram your MIDI devices" = "Control and reprogram your MIDI devices";
 "Know when you're using this Mac" = "Know when you're using this Mac";
+"Know when you're using this PC" = "Know when you're using this PC";
 "On %1$@, %2$@ wants to: %3$@" = "On %1$@, %2$@ wants to: %3$@";
 "Use its fonts" = "Use its fonts";
 "Connect to apps running on it" = "Connect to apps running on it";
@@ -3240,6 +3418,8 @@
 "Undo" = "Undo";
 "Import from Another Browser…" = "Import from Another Browser…";
 "Import from Another Browser" = "Import from Another Browser";
+"No Firefox profile to import from was found on this PC." = "No Firefox profile to import from was found on this PC.";
+"Chrome, Edge and other Chromium browsers aren't offered: on Windows they lock their cookies so that no other app can read them." = "Chrome, Edge and other Chromium browsers aren't offered: on Windows they lock their cookies so that no other app can read them.";
 "The sites you choose open signed in, in this task and in new tasks. Their cookies already in Yardlet are replaced." = "The sites you choose open signed in, in this task and in new tasks. Their cookies already in Yardlet are replaced.";
 "No browser to import from was found on this Mac. Sign-ins import from Chromium and Firefox browsers such as Whale, Chrome, Arc, Comet and Zen." = "No browser to import from was found on this Mac. Sign-ins import from Chromium and Firefox browsers such as Whale, Chrome, Arc, Comet and Zen.";
 "macOS doesn't let Yardlet read %@'s data until you allow it." = "macOS doesn't let Yardlet read %@'s data until you allow it.";
@@ -3259,6 +3439,8 @@
 "Nothing was imported: access to %@'s keychain item was not allowed." = "Nothing was imported: access to %@'s keychain item was not allowed.";
 "The browser's cookies could not be decrypted with its key." = "The browser's cookies could not be decrypted with its key.";
 "Yardlet's browser did not take the sign-ins. Try again." = "Yardlet's browser did not take the sign-ins. Try again.";
+"Opens web pages in Yardlet's browser." = "Opens web pages in Yardlet's browser.";
+"HTML document" = "HTML document";
 "The sites you choose open signed in, in new tasks. Their cookies already in Yardlet are replaced." = "The sites you choose open signed in, in new tasks. Their cookies already in Yardlet are replaced.";
 "Import visit history" = "Import visit history";
 "The profile's whole history from the last %lld days, up to %lld pages, not only the sites above. The address field suggests pages from it." = "The profile's whole history from the last %lld days, up to %lld pages, not only the sites above. The address field suggests pages from it.";
@@ -3285,6 +3467,7 @@
 "On this Mac · macOS asks once" = "On this Mac · macOS asks once";
 "API key (.p8 file)" = "API key (.p8 file)";
 "%lld keys" = "%lld keys";
+"%lld key" = "%lld key";
 "Key %@" = "Key %@";
 "%@ · while it's open with a project" = "%@ · while it's open with a project";
 "On this Mac" = "On this Mac";
@@ -3359,19 +3542,29 @@
 "The registry answered with an error (%lld)." = "The registry answered with an error (%lld).";
 "The registry's answer could not be read." = "The registry's answer could not be read.";
 "npx isn't on this Mac. Install Node.js (nodejs.org), then try again." = "npx isn't on this Mac. Install Node.js (nodejs.org), then try again.";
+"npx isn't on this PC. Install Node.js (nodejs.org), then try again." = "npx isn't on this PC. Install Node.js (nodejs.org), then try again.";
 "uvx isn't on this Mac. Install uv (docs.astral.sh/uv), then try again." = "uvx isn't on this Mac. Install uv (docs.astral.sh/uv), then try again.";
+"uvx isn't on this PC. Install uv (docs.astral.sh/uv), then try again." = "uvx isn't on this PC. Install uv (docs.astral.sh/uv), then try again.";
 "docker isn't on this Mac. Install Docker Desktop and start it, then try again." = "docker isn't on this Mac. Install Docker Desktop and start it, then try again.";
+"docker isn't on this PC. Install Docker Desktop and start it, then try again." = "docker isn't on this PC. Install Docker Desktop and start it, then try again.";
 "%@ isn't on this Mac anymore." = "%@ isn't on this Mac anymore.";
+"%@ isn't on this PC anymore." = "%@ isn't on this PC anymore.";
 "Yardlet no longer has what this program starts with. Remove it and add it again." = "Yardlet no longer has what this program starts with. Remove it and add it again.";
 "The program didn't answer within 3 minutes." = "The program didn't answer within 3 minutes.";
 "The program stopped: %@" = "The program stopped: %@";
+"The program answered with an error: %@" = "The program answered with an error: %@";
+"The server could not start: %@" = "The server could not start: %@";
+"The server stopped." = "The server stopped.";
 "From MCP registries" = "From MCP registries";
 "Matches in the GitHub MCP Registry and the official MCP Registry. A program that runs on this Mac shows what it runs before you add it." = "Matches in the GitHub MCP Registry and the official MCP Registry. A program that runs on this Mac shows what it runs before you add it.";
+"Matches in the GitHub MCP Registry and the official MCP Registry. A program that runs on this PC shows what it runs before you add it." = "Matches in the GitHub MCP Registry and the official MCP Registry. A program that runs on this PC shows what it runs before you add it.";
 "Servers listed in the GitHub MCP Registry that run at the service, those the service publishes itself first. Search to find more, including programs that run on this Mac." = "Servers listed in the GitHub MCP Registry that run at the service, those the service publishes itself first. Search to find more, including programs that run on this Mac.";
+"Servers listed in the GitHub MCP Registry that run at the service, those the service publishes itself first. Search to find more, including programs that run on this PC." = "Servers listed in the GitHub MCP Registry that run at the service, those the service publishes itself first. Search to find more, including programs that run on this PC.";
 "No registry server has that name." = "No registry server has that name.";
 "Review…" = "Review…";
 "API key in the %@ header" = "API key in the %@ header";
 "Runs on this Mac with %@ · %@" = "Runs on this Mac with %@ · %@";
+"Runs on this PC with %@ · %@" = "Runs on this PC with %@ · %@";
 "Uses the old SSE transport, which Yardlet doesn't support" = "Uses the old SSE transport, which Yardlet doesn't support";
 "Each account has its own address: add yours by URL below" = "Each account has its own address: add yours by URL below";
 "Needs several headers: add it by URL below with a token" = "Needs several headers: add it by URL below with a token";
@@ -3379,17 +3572,21 @@
 "Needs Docker options Yardlet doesn't use, such as mounting folders" = "Needs Docker options Yardlet doesn't use, such as mounting folders";
 "The registry gives nothing Yardlet can connect" = "The registry gives nothing Yardlet can connect";
 "Run %@ on this Mac?" = "Run %@ on this Mac?";
+"Run %@ on this PC?" = "Run %@ on this PC?";
 "From %@" = "From %@";
 "Source" = "Source";
 "This is a program, not a server at the service. It runs on this Mac with your access to files, the network, and other apps, so add only one you trust." = "This is a program, not a server at the service. It runs on this Mac with your access to files, the network, and other apps, so add only one you trust.";
+"This is a program, not a server at the service. It runs on this PC with your access to files, the network, and other apps, so add only one you trust." = "This is a program, not a server at the service. It runs on this PC with your access to files, the network, and other apps, so add only one you trust.";
 "What runs" = "What runs";
 "Values it needs" = "Values it needs";
 "Kept in your keychain. Yardlet gives them to this program only." = "Kept in your keychain. Yardlet gives them to this program only.";
+"Kept on this computer, sealed for your Windows account. Yardlet gives them to this program only." = "Kept on this computer, sealed for your Windows account. Yardlet gives them to this program only.";
 "Yardlet starts it when a task first uses one of its tools and stops it when Yardlet quits. Docker keeps the image after you remove the connector; remove it in Docker if you no longer want it." = "Yardlet starts it when a task first uses one of its tools and stops it when Yardlet quits. Docker keeps the image after you remove the connector; remove it in Docker if you no longer want it.";
 "Yardlet starts it when a task first uses one of its tools and stops it when Yardlet quits. Removing the connector also deletes what was downloaded for it." = "Yardlet starts it when a task first uses one of its tools and stops it when Yardlet quits. Removing the connector also deletes what was downloaded for it.";
 "Yardlet starts it when a task first uses one of its tools and stops it when Yardlet quits. The settings it came from stay as they are." = "Yardlet starts it when a task first uses one of its tools and stops it when Yardlet quits. The settings it came from stay as they are.";
 "%@ (optional)" = "%@ (optional)";
 "Run on this Mac" = "Run on this Mac";
+"Run on this PC" = "Run on this PC";
 "On this Mac · %@" = "On this Mac · %@";
 "%@'s settings no longer have %@." = "%@'s settings no longer have %@.";
 "This page" = "This page";
@@ -3442,12 +3639,20 @@
 "Sign Out of %@ and Delete It?" = "Sign Out of %@ and Delete It?";
 "The login and its folder stay." = "The login and its folder stay.";
 "The login and its folder stay. The %lld tasks on this account go on in that folder as before." = "The login and its folder stay. The %lld tasks on this account go on in that folder as before.";
+"The login and its folder stay. The %lld task on this account goes on in that folder as before." = "The login and its folder stay. The %lld task on this account goes on in that folder as before.";
 "%lld tasks on this account use its folder, so deleting it would stop them. Remove the account from the list instead; the folder stays." = "%lld tasks on this account use its folder, so deleting it would stop them. Remove the account from the list instead; the folder stays.";
+"%lld task on this account uses its folder, so deleting it would stop it. Remove the account from the list instead; the folder stays." = "%lld task on this account uses its folder, so deleting it would stop it. Remove the account from the list instead; the folder stays.";
 "The folder Yardlet made for this account goes to the Trash. Conversations and settings stay in the default folder." = "The folder Yardlet made for this account goes to the Trash. Conversations and settings stay in the default folder.";
 "The folder Yardlet made for this account goes to the Trash, with the conversations kept only there." = "The folder Yardlet made for this account goes to the Trash, with the conversations kept only there.";
+"The folder Yardlet made for this account goes to the Recycle Bin. Conversations stay in the default folder." = "The folder Yardlet made for this account goes to the Recycle Bin. Conversations stay in the default folder.";
+"The folder Yardlet made for this account goes to the Recycle Bin, with the conversations kept only there." = "The folder Yardlet made for this account goes to the Recycle Bin, with the conversations kept only there.";
+"Files this PC cannot link" = "Files this PC cannot link";
+"Windows links single files only when Developer Mode is on. Until then this account has its own settings files, such as settings.json and CLAUDE.md." = "Windows links single files only when Developer Mode is on. Until then this account has its own settings files, such as settings.json and CLAUDE.md.";
 "%@ could not sign out, so nothing was deleted." = "%@ could not sign out, so nothing was deleted.";
 "%lld tasks use this account. The login and its folder stay." = "%lld tasks use this account. The login and its folder stay.";
+"%lld task uses this account. The login and its folder stay." = "%lld task uses this account. The login and its folder stay.";
 "%lld tasks use this account, %lld of them archived. The login and its folder stay." = "%lld tasks use this account, %lld of them archived. The login and its folder stay.";
+"%lld archived task uses this account. The login and its folder stay." = "%lld archived task uses this account. The login and its folder stay.";
 "Move tasks to an account that shares their history" = "Move tasks to an account that shares their history";
 "Subscription payment required" = "Subscription payment required";
 "Tasks keep their conversations and continue under the selected account. Archived tasks move too." = "Tasks keep their conversations and continue under the selected account. Archived tasks move too.";
@@ -3461,6 +3666,7 @@
 "Move and Remove" = "Move and Remove";
 "Moving its tasks to %@…" = "Moving its tasks to %@…";
 "%lld tasks move to %@ when their turns end" = "%lld tasks move to %@ when their turns end";
+"%lld task moves to %@ when its turn ends" = "%lld task moves to %@ when its turn ends";
 "%lld tasks could not move, so they and this account stay: %@" = "%lld tasks could not move, so they and this account stay: %@";
 "Codex account" = "Codex account";
 "%@ (folder found)" = "%@ (folder found)";
@@ -3503,10 +3709,13 @@
 "A Zoom app of your own · reads only" = "A Zoom app of your own · reads only";
 "Google (Gmail, Calendar, Drive)" = "Google (Gmail, Calendar, Drive)";
 "%lld Microsoft accounts" = "%lld Microsoft accounts";
+"%lld Microsoft account" = "%lld Microsoft account";
 "Microsoft 365 · Outlook, OneDrive, Teams" = "Microsoft 365 · Outlook, OneDrive, Teams";
 "Sign in with Microsoft · personal and work accounts" = "Sign in with Microsoft · personal and work accounts";
 "Zoom · Meetings, Team Chat, Docs" = "Zoom · Meetings, Team Chat, Docs";
 "%lld products added" = "%lld products added";
+"%lld product added" = "%lld product added";
+"Connector added" = "Added";
 "Connect Microsoft 365" = "Connect Microsoft 365";
 "Connect Zoom" = "Connect Zoom";
 "Outlook, OneDrive, and Teams with one sign-in per account" = "Outlook, OneDrive, and Teams with one sign-in per account";
@@ -3621,9 +3830,9 @@
 "Sign in with ChatGPT in Accounts to use your dots." = "Sign in with ChatGPT in Accounts to use your dots.";
 "The ChatGPT account changed. Reconnect to load its dots." = "The ChatGPT account changed. Reconnect to load its dots.";
 "Dots are not available for this ChatGPT account." = "Dots are not available for this ChatGPT account.";
-"Dots could not be reached. Try again." = "Dots could not be reached. Try again.";
-"This Dots response cannot be displayed yet." = "This Dots response cannot be displayed yet.";
-"Could not connect to Dots. Check your connection and try again." = "Could not connect to Dots. Check your connection and try again.";
+"The agent could not be reached. Try again." = "The agent could not be reached. Try again.";
+"This response from the agent cannot be displayed yet." = "This response from the agent cannot be displayed yet.";
+"Could not connect to the agent. Check your connection and try again." = "Could not connect to the agent. Check your connection and try again.";
 
 "Delivery could not be confirmed. Refresh the conversation or retry the same message." = "Delivery could not be confirmed. Refresh the conversation or retry the same message.";
 
@@ -3769,6 +3978,7 @@
 "Add Card…" = "Add Card…";
 "Delete all saved addresses and cards?" = "Delete all saved addresses and cards?";
 "They are deleted from this Mac's keychain." = "They are deleted from this Mac's keychain.";
+"They are deleted from this PC." = "They are deleted from this PC.";
 "New address" = "New address";
 "Address" = "Address";
 "Organization" = "Organization";
@@ -3782,6 +3992,7 @@
 "New card" = "New card";
 "Name on card" = "Name on card";
 "Card number" = "Card number";
+"This isn't a card number." = "This isn't a card number.";
 "Expires" = "Expires";
 "Month" = "Month";
 "Year" = "Year";
@@ -3885,6 +4096,7 @@
 "Labels" = "Labels";
 "No mail here" = "No mail here";
 "%lld unread" = "%lld unread";
+"%lld drafts" = "%lld drafts";
 "Gmail deletes mail that has been in Spam for 30 days." = "Gmail deletes mail that has been in Spam for 30 days.";
 "Gmail deletes mail that has been in the Trash for 30 days." = "Gmail deletes mail that has been in the Trash for 30 days.";
 "Mail the service took for spam." = "Mail the service took for spam.";
@@ -3911,7 +4123,11 @@
 "Saved to Drafts" = "Saved to Drafts";
 "Attach files…" = "Attach files…";
 "Discard message" = "Discard message";
+"Discard this message?" = "Discard this message?";
+"What you wrote is deleted, also from Drafts." = "What you wrote is deleted, also from Drafts.";
 "Close and keep as draft" = "Close and keep as draft";
+"This message has not been sent yet. Check it and send it again." = "This message has not been sent yet. Check it and send it again.";
+"This message may already have been sent. Check your sent mail before you send it again." = "This message may already have been sent. Check your sent mail before you send it again.";
 "From" = "From";
 "Sending…" = "Sending…";
 "The original's files go with it." = "The original's files go with it.";
@@ -3961,14 +4177,18 @@
 "Install Proton Mail Bridge and sign in to it (paid Proton plans)." = "Install Proton Mail Bridge and sign in to it (paid Proton plans).";
 "Use the address and the password Bridge shows for your account, not your Proton password." = "Use the address and the password Bridge shows for your account, not your Proton password.";
 "In Bridge's settings, export its TLS certificate and add it to Keychain Access as trusted." = "In Bridge's settings, export its TLS certificate and add it to Keychain Access as trusted.";
+"In Bridge's settings, export its TLS certificate, open the file, and install it for your account under Trusted Root Certification Authorities." = "In Bridge's settings, export its TLS certificate, open the file, and install it for your account under Trusted Root Certification Authorities.";
 "Enter the address and the app password" = "Enter the address and the app password";
 "The app password the service made, not the password you sign in to its website with." = "The app password the service made, not the password you sign in to its website with.";
 "Yardlet signs in to the mail server once to check it, and keeps the password in your keychain." = "Yardlet signs in to the mail server once to check it, and keeps the password in your keychain.";
+"Yardlet signs in to the mail server once to check it, and keeps the password on this computer, sealed for your Windows account." = "Yardlet signs in to the mail server once to check it, and keeps the password on this computer, sealed for your Windows account.";
 "Yardlet signs in to your mail server itself with an app password, which stays in your keychain. Mail is read from the server and kept in memory only." = "Yardlet signs in to your mail server itself with an app password, which stays in your keychain. Mail is read from the server and kept in memory only.";
+"Yardlet signs in to your mail server itself with an app password, which stays on this computer, sealed for your Windows account. Mail is read from the server and kept in memory only." = "Yardlet signs in to your mail server itself with an app password, which stays on this computer, sealed for your Windows account. Mail is read from the server and kept in memory only.";
 "%@ accounts connect through their own sign-in, which reads them better. Choose %@ in the list of connectors." = "%1$@ accounts connect through their own sign-in, which reads them better. Choose %2$@ in the list of connectors.";
 "Set up a mail account" = "Set up a mail account";
 "Add another mail account" = "Add another mail account";
 "Agents read and draft with this account's tools, and sending asks you each time. Removing the account deletes its password from the keychain; delete the app password at the service too." = "Agents read and draft with this account's tools, and sending asks you each time. Removing the account deletes its password from the keychain; delete the app password at the service too.";
+"Agents read and draft with this account's tools, and sending asks you each time. Removing the account deletes its password from this computer; delete the app password at the service too." = "Agents read and draft with this account's tools, and sending asks you each time. Removing the account deletes its password from this computer; delete the app password at the service too.";
 "Mail service" = "Mail service";
 "Other IMAP server" = "Other IMAP server";
 "Email address" = "Email address";
@@ -3985,7 +4205,28 @@
 "Yardlet could not reach the mail server (%@)." = "Yardlet could not reach the mail server (%@).";
 "App password · iCloud, Naver, Daum, Kakao and others" = "App password · iCloud, Naver, Daum, Kakao and others";
 "%lld mail accounts" = "%lld mail accounts";
+"%lld mail account" = "%lld mail account";
 "The mail server refused the app password." = "The mail server refused the app password.";
+"The mail server refused the request: %@" = "The mail server refused the request: %@";
+"The mail server refused the message (%@): %@" = "The mail server refused the message (%@): %@";
+"The mail server did not accept the name and password: %@" = "The mail server did not accept the name and password: %@";
+"The mail server does not offer %@." = "The mail server does not offer %@.";
+"The mail server sent a reply that could not be read: %@" = "The mail server sent a reply that could not be read: %@";
+"“%@” is not an address a message can be sent to." = "“%@” is not an address a message can be sent to.";
+"The message has no recipients." = "The message has no recipients.";
+"Not an email address: %@" = "Not an email address: %@";
+"Give at least one recipient in to, cc, or bcc." = "Give at least one recipient in to, cc, or bcc.";
+"The attachments come to %@, over the 25 MB one message carries. Share large files as a link instead." = "The attachments come to %@, over the 25 MB one message carries. Share large files as a link instead.";
+"The server gave no STATUS for the folder." = "The server gave no STATUS for the folder.";
+"The server sent no greeting." = "The server sent no greeting.";
+"The server signed in before the connection was encrypted." = "The server signed in before the connection was encrypted.";
+"The connection is not encrypted, so the client did not sign in." = "The connection is not encrypted, so the client did not sign in.";
+"The server asked for more of a command that was complete." = "The server asked for more of a command that was complete.";
+"The server answered command %@ while %@ was waiting." = "The server answered command %@ while %@ was waiting.";
+"The response exceeds the size limit." = "The response exceeds the size limit.";
+"The message exceeds the size reported by the server." = "The message exceeds the size reported by the server.";
+"No attachment with that ID on this message." = "No attachment with that ID on this message.";
+"Attachment exceeds the download size limit." = "Attachment exceeds the download size limit.";
 "The account has no mail server settings." = "The account has no mail server settings.";
 "This account has no Drafts folder." = "This account has no Drafts folder.";
 "This message is no longer in the account." = "This message is no longer in the account.";
@@ -4017,6 +4258,8 @@
 "Browser page on %@" = "Browser page on %@";
 
 "Waiting until the task is available" = "Waiting until the task is available";
+"Waiting for the folder’s drive" = "Waiting for the folder’s drive";
+"Waiting for the network" = "Waiting for the network";
 
 "Missed: the task was unavailable for 24 hours" = "Missed: the task was unavailable for 24 hours";
 
@@ -4053,8 +4296,11 @@
 "API equivalent is an estimate at public API prices (%@), not what a subscription pays." = "API equivalent is an estimate at public API prices (%@), not what a subscription pays.";
 "Last 14 days, API equivalent" = "Last 14 days, API equivalent";
 "No price" = "No price";
+"Counting the transcripts on %@…" = "Counting the transcripts on %@…";
+"Counting this computer's transcripts…" = "Counting this computer's transcripts…";
 "Counting this Mac's transcripts…" = "Counting this Mac's transcripts…";
 "Count token usage" = "Count token usage";
+"Counts tokens from the records Claude Code, Codex, Antigravity CLI, OpenCode and Grok Build keep on this computer. Turning it off deletes the counts." = "Counts tokens from the records Claude Code, Codex, Antigravity CLI, OpenCode and Grok Build keep on this computer. Turning it off deletes the counts.";
 "Counts tokens from the records Claude Code, Codex, Antigravity CLI, OpenCode and Grok Build keep on this Mac. Turning it off deletes the counts." = "Counts tokens from the records Claude Code, Codex, Antigravity CLI, OpenCode and Grok Build keep on this Mac. Turning it off deletes the counts.";
 "Not started in Yardlet" = "Not started in Yardlet";
 
@@ -4090,6 +4336,7 @@
 "The host's remote terminal limit has been reached. Close an unused terminal." = "The host's remote terminal limit has been reached. Close an unused terminal.";
 
 "The command was not sent because the shell prompt could not be confirmed." = "The command was not sent because the shell prompt could not be confirmed.";
+"The command was not sent because it has characters this shell would take for keys, such as tabs." = "The command was not sent because it has characters this shell would take for keys, such as tabs.";
 
 "Restarting clears the terminal's output and stops any commands that are running." = "Restarting clears the terminal's output and stops any commands that are running.";
 
@@ -4112,6 +4359,7 @@
 "The host did not answer. Try again." = "The host did not answer. Try again.";
 
 "To change settings here, allow it in %@'s Settings › Remote › Paired devices." = "To change settings here, allow it in %@'s Settings › Remote › Paired devices.";
+"The instructions on %@ were changed while it was away. Edit the text here to save yours, or close settings to keep the others." = "The instructions on %@ were changed while it was away. Edit the text here to save yours, or close settings to keep the others.";
 
 "Turn off “Hide keys and tokens” on the Mac itself." = "Turn off “Hide keys and tokens” on the Mac itself.";
 
@@ -4188,6 +4436,7 @@
 "Nothing in the coming days" = "Nothing in the coming days";
 "Opens Settings › Connectors" = "Opens Settings › Connectors";
 "Connect Google Calendar, Outlook Calendar or Apple Calendar in Settings › Connectors to see your calendars here." = "Connect Google Calendar, Outlook Calendar or Apple Calendar in Settings › Connectors to see your calendars here.";
+"Connect Google Calendar or Outlook Calendar in Settings › Connectors to see your calendars here." = "Connect Google Calendar or Outlook Calendar in Settings › Connectors to see your calendars here.";
 "Shown" = "Shown";
 "Hidden" = "Hidden";
 "Mac Calendar" = "Mac Calendar";
@@ -4306,6 +4555,8 @@
 "There is no folder to put the Android SDK in." = "There is no folder to put the Android SDK in.";
 "An AVD named %@ is already there." = "An AVD named %@ is already there.";
 "%@ can't be read." = "%@ can't be read.";
+"This file can't be read now. Another program may have it open." = "This file can't be read now. Another program may have it open.";
+"This file can't be read. You may not have permission to open it." = "This file can't be read. You may not have permission to open it.";
 "%@ can't be written." = "%@ can't be written.";
 "The agent needs you on %@" = "The agent needs you on %@";
 "The agent handed this device to you" = "The agent handed this device to you";
@@ -4372,6 +4623,7 @@
 "Insert newline" = "Insert newline";
 "Keyboard shortcuts" = "Keyboard shortcuts";
 "Leave bash mode" = "Leave bash mode";
+"Leave shell mode" = "Leave shell mode";
 "Lock" = "Lock";
 "Move between groups" = "Move between groups";
 "Move between groups (backtab)" = "Move between groups (backtab)";
@@ -4446,6 +4698,7 @@
 "cookies, sign-ins, sessions, share logins" = "cookies, sign-ins, sessions, share logins";
 "address bar, Google, URL suggestions" = "address bar, Google, URL suggestions";
 "new tab, history, frequently visited" = "new tab, history, frequently visited";
+"sound, audio, mute, autoplay, speaker" = "sound, audio, mute, autoplay, speaker";
 "resume, restart, quit, update" = "resume, restart, quit, update";
 "lock screen, sleep, display, awake" = "lock screen, sleep, display, awake";
 "lid, clamshell, sleep, laptop, awake" = "lid, clamshell, sleep, laptop, awake";
@@ -4484,6 +4737,7 @@
 "theme color, custom color" = "theme color, custom color";
 "font, typeface, serif" = "font, typeface, serif";
 "allow notifications, notification permission, System Settings" = "allow notifications, notification permission, System Settings";
+"allow notifications, notification permission, Windows Settings" = "allow notifications, notification permission, Windows Settings";
 "monospace, programming font, terminal font" = "monospace, programming font, terminal font";
 "MCP server, custom connector, new connector" = "MCP server, custom connector, new connector";
 "Gmail, Google Calendar, Google Drive, Google Docs" = "Gmail, Google Calendar, Google Drive, Google Docs";
@@ -4491,12 +4745,14 @@
 "Slack workspace" = "Slack workspace";
 "Zoom meetings" = "Zoom meetings";
 "Chrome, Safari, Firefox, Whale, Edge, Arc, import passwords, browser sign-ins" = "Chrome, Safari, Firefox, Whale, Edge, Arc, import passwords, browser sign-ins";
+"profile, another account, separate sign-ins, private, incognito, temporary, cookies" = "profile, another account, separate sign-ins, private, incognito, temporary, cookies";
 "export passwords, back up passwords, encrypted backup, recovery key, move to another password manager" = "export passwords, back up passwords, encrypted backup, recovery key, move to another password manager";
 "CSV, 1Password, Bitwarden, Yardlet backup, import passwords" = "CSV, 1Password, Bitwarden, Yardlet backup, import passwords";
 "QR code, authenticator app" = "QR code, authenticator app";
 "new password, save password" = "new password, save password";
 "2FA, OTP, verification code, authenticator" = "2FA, OTP, verification code, authenticator";
 "QR code, phone, pairing link" = "QR code, phone, pairing link";
+"another computer, connection link, paired computers" = "another computer, connection link, paired computers";
 "remove device, device permissions" = "remove device, device permissions";
 "sign in, log in, another account" = "sign in, log in, another account";
 "CLI version, update now, use newest version" = "CLI version, update now, use newest version";
@@ -4504,6 +4760,8 @@
 "Lists running, unread and recent tasks and your usage from the menu bar." = "Lists running, unread and recent tasks and your usage from the menu bar.";
 "Lets agents open and use pages in the task's browser panel. Tasks follow a change from their next start or resume." = "Lets agents open and use pages in the task's browser panel. Tasks follow a change from their next start or resume.";
 "Yardlet already keeps your Mac from sleeping while a task works. Turn this on to keep the display awake and unlocked too, so computer use keeps working." = "Yardlet already keeps your Mac from sleeping while a task works. Turn this on to keep the display awake and unlocked too, so computer use keeps working.";
+"Yardlet already keeps this computer from sleeping while a task works. Turn this on to keep the display on and unlocked too." = "Yardlet already keeps this computer from sleeping while a task works. Turn this on to keep the display on and unlocked too.";
+"A Yardlet task is running" = "A Yardlet task is running";
 "Agents sign in with what is saved here in the browser panel, without seeing the passwords." = "Agents sign in with what is saved here in the browser panel, without seeing the passwords.";
 "Offers to save them from forms you send in the browser panel, and fills them there for you. Agents can't fill a card." = "Offers to save them from forms you send in the browser panel, and fills them there for you. Agents can't fill a card.";
 "Macs on your account" = "Macs on your account";
@@ -4517,6 +4775,7 @@
 "Find your Macs and connect from another device." = "Find your Macs and connect from another device.";
 "Check that both Macs are signed in to the same Yardlet account." = "Check that both Macs are signed in to the same Yardlet account.";
 "Couldn’t access the connection key. Unlock your keychain and try again." = "Couldn’t access the connection key. Unlock your keychain and try again.";
+"Couldn't read the connection key in Windows Credential Manager. Try again." = "Couldn't read the connection key in Windows Credential Manager. Try again.";
 "Mail and Calendar" = "Mail and Calendar";
 "Read and send mail, and read the calendar and answer invitations, with this Mac's accounts." = "Read and send mail, and read the calendar and answer invitations, with this Mac's accounts.";
 "Read and send mail, and read the calendar and answer invitations, with this computer's accounts." = "Read and send mail, and read the calendar and answer invitations, with this computer's accounts.";
@@ -4533,6 +4792,7 @@
 "Client ID" = "Client ID";
 "Connect a service on %@." = "Connect a service on %@.";
 "Connect local apps, Mac data, mail passwords, and App Store Connect keys on %@." = "Connect local apps, Mac data, mail passwords, and App Store Connect keys on %@.";
+"Connect local apps, that computer's own data, mail passwords, and App Store Connect keys on %@." = "Connect local apps, that computer's own data, mail passwords, and App Store Connect keys on %@.";
 "Connect services on %@ and sign in with this computer's browser." = "Connect services on %@ and sign in with this computer's browser.";
 "Connector name" = "Connector name";
 "Could not complete sign-in in this computer's browser. Try connecting again." = "Could not complete sign-in in this computer's browser. Try connecting again.";
@@ -4580,6 +4840,29 @@
 "The note could not be read. Shorten it and try again." = "The note could not be read. Shorten it and try again.";
 "The note could not be sent. Try again later." = "The note could not be sent. Try again later.";
 "The note could not be sent. Check your connection and try again." = "The note could not be sent. Check your connection and try again.";
+"The connection failed: %@" = "The connection failed: %@";
+"The server's answer is larger than %@, the most Yardlet takes here." = "The server's answer is larger than %@, the most Yardlet takes here.";
+"Yardlet couldn't get ready for the browser's sign-in: %@" = "Yardlet couldn't get ready for the browser's sign-in: %@";
+"This address can't be opened." = "This address can't be opened.";
+"The server's answer couldn't be read." = "The server's answer couldn't be read.";
+"Yardlet's task list couldn't be read or saved (%@)." = "Yardlet's task list couldn't be read or saved (%@).";
+"Can't reach %@." = "Can't reach %@.";
+"This PC's proxy settings couldn't be used. Check them in Windows' settings." = "This PC's proxy settings couldn't be used. Check them in Windows' settings.";
+"The server answered with a web page. Check the address, and whether this network wants a sign-in in the browser." = "The server answered with a web page. Check the address, and whether this network wants a sign-in in the browser.";
+"The server refused the request (HTTP %lld)." = "The server refused the request (HTTP %lld).";
+"The server can't answer right now (HTTP %lld). Try again later." = "The server can't answer right now (HTTP %lld). Try again later.";
+"A secure connection to the server couldn't be made." = "A secure connection to the server couldn't be made.";
+"The server's certificate has expired, or the date and time of this PC are wrong." = "The server's certificate has expired, or the date and time of this PC are wrong.";
+"The connection to the server was lost." = "The connection to the server was lost.";
+"The server took too long to answer." = "The server took too long to answer.";
+"Couldn't connect to the server." = "Couldn't connect to the server.";
+"The server couldn't be found. Check your internet connection." = "The server couldn't be found. Check your internet connection.";
+"The server couldn't be found. Check the address and your internet connection." = "The server couldn't be found. Check the address and your internet connection.";
+"This PC isn't connected to the internet." = "This PC isn't connected to the internet.";
+"This page sends the browser from one address to the next without end." = "This page sends the browser from one address to the next without end.";
+"Check the address and whether its server is running." = "Check the address and whether its server is running.";
+"The server sent an empty answer." = "The server sent an empty answer.";
+"The server answered with an error and sent no page." = "The server answered with an error and sent no page.";
 "Send Feedback" = "Send Feedback";
 "Send Problem Report" = "Send Problem Report";
 "Discard this note?" = "Discard this note?";
@@ -4708,6 +4991,8 @@
 "Open in Separate Window" = "Open in Separate Window";
 "Dock Back into Panel" = "Dock Back into Panel";
 "This browser is open in a separate window." = "This browser is open in a separate window.";
+"Show Here" = "Show Here";
+"This page is open in another window." = "This page is open in another window.";
 "Show Window" = "Show Window";
 "Basic" = "Basic";
 "Restrict features…" = "Restrict features…";
@@ -4736,16 +5021,14 @@
 "Choosing a file…" = "Choosing a file…";
 "Filling in…" = "Filling in…";
 "Shared" = "Shared";
-"Isolated" = "Isolated";
 "Private" = "Private";
 "This task uses the shared browser profile, with your sign-ins." = "This task uses the shared browser profile, with your sign-ins.";
-"This task has its own copy of the shared profile's cookies. Sites that keep sign-ins in local storage start signed out." = "This task has its own copy of the shared profile's cookies. Sites that keep sign-ins in local storage start signed out.";
 "This task starts with no cookies or site data, and they are gone once its tabs close." = "This task starts with no cookies or site data, and they are gone once its tabs close.";
 "This task uses the browser profile “%@”." = "This task uses the browser profile “%@”.";
 "Profile" = "Profile";
-"Isolated from Shared" = "Isolated from Shared";
 "Temporary (Private)" = "Temporary (Private)";
 "New Profile…" = "New Profile…";
+"Browser profile" = "Browser profile";
 "Browser profile: %@" = "Browser profile: %@";
 "Use your Touch ID passkeys" = "Use your Touch ID passkeys";
 "A new profile starts with no sign-ins. Import them from another browser, or sign in on its tabs." = "A new profile starts with no sign-ins. Import them from another browser, or sign in on its tabs.";
@@ -4755,6 +5038,7 @@
 "Rename Browser Profile" = "Rename Browser Profile";
 "Delete the profile “%@”?" = "Delete the profile “%@”?";
 "Its sign-ins and site data are deleted from this Mac. Tasks that use it move to Shared." = "Its sign-ins and site data are deleted from this Mac. Tasks that use it move to Shared.";
+"Its sign-ins and site data are deleted from this PC. Tasks that use it move to Shared." = "Its sign-ins and site data are deleted from this PC. Tasks that use it move to Shared.";
 "Used by 1 task" = "Used by 1 task";
 "Used by %lld tasks" = "Used by %lld tasks";
 "The sites you choose open signed in, in tasks that use the profile “%@”. Their cookies already in that profile are replaced." = "The sites you choose open signed in, in tasks that use the profile “%@”. Their cookies already in that profile are replaced.";
@@ -4777,6 +5061,8 @@
 "%@ (external agent)" = "%@ (external agent)";
 "External agents" = "External agents";
 "Let agents on this Mac use Yardlet" = "Let agents on this Mac use Yardlet";
+"Let agents on this PC use Yardlet" = "Let agents on this PC use Yardlet";
+"external agents, MCP bridge, Claude Desktop, Hermes, OpenClaw, local agent" = "external agents, MCP bridge, Claude Desktop, Hermes, OpenClaw, local agent";
 "Agents such as Claude Desktop, Hermes or OpenClaw can list and read your tasks through MCP. Starting a task or sending a message waits until you allow it once." = "Agents such as Claude Desktop, Hermes or OpenClaw can list and read your tasks through MCP. Starting a task or sending a message waits until you allow it once.";
 "Agent name" = "Agent name";
 "Shown on the approval card. Give each agent its own name." = "Shown on the approval card. Give each agent its own name.";
@@ -4838,7 +5124,6 @@
 "Connect automatically" = "Connect automatically";
 "Reconnect to %@" = "Reconnect to %@";
 "Can't start tasks on this computer" = "Can't start tasks on this computer";
-"Start on" = "Start on";
 "Show this computer's tasks" = "Show this computer's tasks";
 "Hide this computer's tasks" = "Hide this computer's tasks";
 
@@ -4848,6 +5133,8 @@
 "This copy of Yardlet was not installed, so it does not update itself." = "This copy of Yardlet was not installed, so it does not update itself.";
 "Version %@ is ready and installs when Yardlet quits." = "Version %@ is ready and installs when Yardlet quits.";
 "Yardlet checks for updates every four hours." = "Yardlet checks for updates every four hours.";
+"Yardlet checks for updates only when you ask." = "Yardlet checks for updates only when you ask.";
+"Windows did not keep this change" = "Windows did not keep this change";
 "Couldn't check for updates: %@" = "Couldn't check for updates: %@";
 "Find your computers and connect to them from here." = "Find your computers and connect to them from here.";
 "Computers signed in to this account can connect to this one." = "Computers signed in to this account can connect to this one.";
@@ -4868,3 +5155,22 @@
 "This account has more than one copy of the Codex conversation." = "This account has more than one copy of the Codex conversation.";
 "Codex can't safely copy the conversation between these folders." = "Codex can't safely copy the conversation between these folders.";
 "Another process is using this Codex conversation. Try again when it finishes." = "Another process is using this Codex conversation. Try again when it finishes.";
+"Press Enter to close this window" = "Press Enter to close this window";
+"Yardlet runs this official command in a terminal window. You can answer its questions there, and closing the window stops it." = "Yardlet runs this official command in a terminal window. You can answer its questions there, and closing the window stops it.";
+"Yardlet calls Apple's App Store Connect API itself with your API key, which stays on this computer, sealed for your Windows account. No other company's server holds it." = "Yardlet calls Apple's App Store Connect API itself with your API key, which stays on this computer, sealed for your Windows account. No other company's server holds it.";
+"Yardlet keeps the key on this computer, sealed for your Windows account, and reads your app list once to check it." = "Yardlet keeps the key on this computer, sealed for your Windows account, and reads your app list once to check it.";
+"Yardlet keeps the key on this computer, sealed for your Windows account. App Store Connect won't let you download it again, so keep a copy somewhere safe if you need one." = "Yardlet keeps the key on this computer, sealed for your Windows account. App Store Connect won't let you download it again, so keep a copy somewhere safe if you need one.";
+"Move to Recycle Bin" = "Move to Recycle Bin";
+"Move %@ to the Recycle Bin?" = "Move %@ to the Recycle Bin?";
+"Yardlet couldn't move the file to the Recycle Bin: %@" = "Yardlet couldn't move the file to the Recycle Bin: %@";
+"App Credentials → Client ID and Client Secret. The secret stays on this computer, sealed for your Windows account." = "App Credentials → Client ID and Client Secret. The secret stays on this computer, sealed for your Windows account.";
+"In the worktree of “%@”, %lld Git LFS files stay pointers: their content isn't on this PC." = "In the worktree of “%@”, %lld Git LFS files stay pointers: their content isn't on this PC.";
+"This address is on the dot's computer, so it cannot be opened on this PC." = "This address is on the dot's computer, so it cannot be opened on this PC.";
+"Hermes is not running on this PC. Try again to start it." = "Hermes is not running on this PC. Try again to start it.";
+"On this PC · %@" = "On this PC · %@";
+"Fill in this form on the PC." = "Fill in this form on the PC.";
+"This question takes a secret answer. Answer it on the PC." = "This question takes a secret answer. Answer it on the PC.";
+"Review this plan on the PC." = "Review this plan on the PC.";
+"Only on the PC: %@" = "Only on the PC: %@";
+"Turn off “Hide keys and tokens” on the PC itself." = "Turn off “Hide keys and tokens” on the PC itself.";
+"Claude Code could not find this saved conversation, so it cannot continue here. Start a new task to continue." = "Claude Code could not find this saved conversation, so it cannot continue here. Start a new task to continue.";

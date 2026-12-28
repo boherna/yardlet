@@ -49,12 +49,31 @@ final class HardenedForkTests: XCTestCase {
     }
 
     func testAProblemReportCarriesNoErrorMessage() throws {
-        let facts = ProblemReport.Facts(yardlet: "0.11.21 (1)", macOS: "macOS 27.0", isAppleSilicon: true,
+        let facts = ProblemReport.Facts(yardlet: "0.11.21 (1)", system: "macOS 27.0 (Apple silicon)",
                                         agents: [.init(name: "Claude Code", version: "2.1.0")])
         let url = ProblemReport.url(facts: facts, problem: .init(harness: "Claude Code", message: "secret-value token=abc"),
                                     redaction: .init(homePath: "/Users/someone", userNames: []))
         XCTAssertFalse(url.absoluteString.contains("secret"), url.absoluteString)
         XCTAssertFalse(url.absoluteString.contains("what-happened"), url.absoluteString)
+    }
+
+    func testNoConversationArchiveIsKept() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "no-archive-\(UUID().uuidString)")
+        XCTAssertNil(ConversationArchiveCoordinator.savedStore(in: folder))
+        let task = SessionRecord(harness: .claudeCode, workspaceURL: URL(filePath: "/tmp"),
+                                 runtimeExecutableURL: URL(filePath: "/tmp/c"), title: "Acme CTO")
+        let entry = TranscriptEntry(content: .user(text: "Ship it"))
+        let model = AppModel(store: SessionStore(sessions: [task]),
+                             runtimeSelections: RuntimeSelectionStore(discoversRuntimes: false),
+                             initialTranscripts: [task.id: [entry]], restoresIndexOnLaunch: false)
+        model.store.selectedSessionID = task.id
+        model.syncTranscriptToArchive([entry], change: nil, for: task.id)
+        await model.flushConversationArchive()
+        XCTAssertFalse(model.conversationArchive.isOn)
+        let stored = try await model.conversationArchive.store.isTaskEnrolled(task.id)
+        XCTAssertFalse(stored, "An opened task's messages are not copied, in memory either")
+        XCTAssertFalse(ContextBundleBuilder.build(from: [entry]).renderedText.contains("archive"),
+                       "An agent is not told of an archive that is not there")
     }
 
     func testAConnectorTokenStaysWithItsOrigin() throws {

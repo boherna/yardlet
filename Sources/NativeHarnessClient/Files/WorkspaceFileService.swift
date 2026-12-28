@@ -29,7 +29,11 @@ struct WorkspaceFileLocation: Equatable, Sendable {
     }
 
     static func normalizedPath(of url: URL) -> String {
+        #if os(Windows)
+        let file = resolvedWhereItExists(url.standardizedFileURL)
+        #else
         let file = url.standardizedFileURL.resolvingSymlinksInPath()
+        #endif
         #if os(macOS)
         if let path = try? file.resourceValues(forKeys: [.canonicalPathKey]).canonicalPath {
             return PathRules.current.nativePath(of: URL(filePath: path).standardizedFileURL)
@@ -37,6 +41,19 @@ struct WorkspaceFileLocation: Equatable, Sendable {
         #endif
         return PathRules.current.nativePath(of: file)
     }
+
+    #if os(Windows)
+    private static func resolvedWhereItExists(_ file: URL) -> URL {
+        guard !PathRules.current.isNetworkOrDevice(PathRules.current.path(of: file)) else { return file.resolvingSymlinksInPath() }
+        var found = file, missing: [String] = []
+        while !FileManager.default.fileExists(atPath: found.path(percentEncoded: false)) {
+            guard found.pathComponents.count > 3 else { return file }
+            missing.insert(found.lastPathComponent, at: 0)
+            found.deleteLastPathComponent()
+        }
+        return missing.reduce(found.resolvingSymlinksInPath()) { $0.appending(path: $1) }
+    }
+    #endif
 
     static func folder(_ url: URL, in workspace: URL) -> URL? {
         guard let path = try? target(of: url, in: workspace).path else { return nil }
@@ -49,9 +66,8 @@ struct WorkspaceFileLocation: Equatable, Sendable {
         guard url.isFileURL || url.scheme == nil, let workspace = workspace ?? (url.scheme == nil ? nil : URL(filePath: "/")),
               let path = try? target(of: url, in: workspace).path,
               webPageExtensions.contains(URL(filePath: path).pathExtension.lowercased()) else { return nil }
-        var isDirectory: ObjCBool = false
-        if FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue { return nil }
-        return URL(filePath: path).standardizedFileURL
+        let page = URL(filePath: path).standardizedFileURL
+        return DiskLook.isQuick(page) && DiskLook.holdsFolder(page) ? nil : page
     }
 
     static let webPageExtensions: Set<String> = ["html", "htm", "xhtml"]
@@ -61,21 +77,23 @@ struct WorkspaceFileLocation: Equatable, Sendable {
         guard let target = url.scheme == nil ? URL(string: url.relativeString, relativeTo: directory)?.absoluteURL : url else {
             throw WorkspaceFileError.outsideWorkspace
         }
-        guard target.isFileURL, target.host == nil || target.host == "" || target.host == "localhost" else {
+        let rules = PathRules.current
+        guard target.isFileURL, rules.isWindows || target.host == nil || target.host == "" || target.host == "localhost" else {
             throw WorkspaceFileError.outsideWorkspace
         }
-        var path = target.path(percentEncoded: false)
+        var path = rules.path(of: target)
+        guard names(aFileHere: path, from: workspace) else { throw WorkspaceFileError.outsideWorkspace }
         var line: Int?, column: Int?
         if let fragment = target.fragment,
            let match = fragment.firstMatch(of: /^L?([0-9]+)(?:C([0-9]+))?(?:-L?[0-9]+)?$/) {
             line = Int(match.1)
             column = match.2.flatMap { Int($0) }
         }
-        if !FileManager.default.fileExists(atPath: path),
-           let match = path.firstMatch(of: /:([0-9]+)(?::([0-9]+))?$/) {
-            line = line ?? Int(match.1)
-            column = column ?? match.2.flatMap { Int($0) }
-            path.removeSubrange(match.range)
+        if rules.isWindows || !FileManager.default.fileExists(atPath: path),
+           let written = TranscriptFileReference.split(path) {
+            line = line ?? written.line
+            column = column ?? written.column
+            path = written.path
         }
         return (path, line.map { max(1, $0) }, column.map { max(1, $0) })
     }
@@ -105,6 +123,20 @@ enum WorkspaceFileError: LocalizedError {
         case .notWritable: L10n.string("This file cannot be saved.")
         }
     }
+
+    static func words(for error: any Error) -> String {
+        #if os(Windows)
+        let failure = error as NSError
+        if failure.domain == NSCocoaErrorDomain {
+            let isMissing = [CocoaError.fileReadNoSuchFile, .fileNoSuchFile].contains { $0.rawValue == failure.code }
+            if isMissing { return L10n.string("This file doesn't exist.") }
+            if failure.userInfo[NSUnderlyingErrorKey] == nil {
+                return L10n.string("This file can't be read now. Another program may have it open.")
+            }
+        }
+        #endif
+        return error.localizedDescription
+    }
 }
 
 struct WorkspaceFileDocument: Sendable {
@@ -119,12 +151,14 @@ struct WorkspaceFileDocument: Sendable {
     let text: String
     let utf16Length: Int
     let lineStarts: [Int]
+    let paragraphStarts: [Int]
     private(set) var tokens: [TranscriptCodeSyntax.Token]
     private(set) var highlightID: UUID
     let sourceDigest: String?
     let encoding: WorkspaceFileEncoding
     let isPartial: Bool
     let isLossy: Bool
+    let hasGaps: Bool
     let isEditable: Bool
 
     init(id: UUID = UUID(), path: String, text: String, sourceDigest: String? = nil, encoding: WorkspaceFileEncoding = .utf8,
@@ -137,8 +171,9 @@ struct WorkspaceFileDocument: Sendable {
         self.encoding = encoding
         self.isPartial = isPartial
         self.isLossy = isLossy
+        hasGaps = isLossy && text.unicodeScalars.contains("\u{FFFD}")
         self.isEditable = isEditable && !isPartial && !isLossy
-        (utf16Length, lineStarts) = Self.lines(in: text)
+        (utf16Length, lineStarts, paragraphStarts) = Self.lines(in: text)
         switch highlight {
         case .now:
             tokens = Self.tokens(in: text, path: path, utf16Length: utf16Length, isPartial: isPartial)
@@ -162,10 +197,13 @@ struct WorkspaceFileDocument: Sendable {
         return TranscriptCodeSyntax.tokens(in: text, language: URL(filePath: path).pathExtension)
     }
 
-    private static func lines(in text: String) -> (length: Int, starts: [Int]) {
+    private static func lines(in text: String) -> (length: Int, starts: [Int], paragraphs: [Int]) {
+#if canImport(ObjectiveC)
         let string = text as NSString
         let length = string.length
         var starts = [0]
+        var paragraphs: [Int]?
+        var previous: unichar = 0
         let block = 1 << 16
         var buffer = [unichar](repeating: 0, count: block)
         var location = 0
@@ -173,11 +211,49 @@ struct WorkspaceFileDocument: Sendable {
             let count = min(block, length - location)
             buffer.withUnsafeMutableBufferPointer { units in
                 string.getCharacters(units.baseAddress!, range: NSRange(location: location, length: count))
-                for index in 0..<count where units[index] == 10 { starts.append(location + index + 1) }
+                for index in 0..<count {
+                    let unit = units[index]
+                    if previous == 13, unit != 10 {
+                        if paragraphs == nil { paragraphs = starts }
+                        paragraphs?.append(location + index)
+                    }
+                    if unit == 10 {
+                        starts.append(location + index + 1)
+                        paragraphs?.append(location + index + 1)
+                    } else if unit == 0x2029 {
+                        if paragraphs == nil { paragraphs = starts }
+                        paragraphs?.append(location + index + 1)
+                    }
+                    previous = unit
+                }
             }
             location += count
         }
-        return (length, starts)
+        if previous == 13 { paragraphs = (paragraphs ?? starts) + [length] }
+        return (length, starts, paragraphs ?? starts)
+#else
+        var text = text
+        return text.withUTF8 { bytes in
+            var starts = [0], paragraphs: [Int]?, length = 0, previous: UInt8 = 0
+            func addParagraph(at place: Int) {
+                if paragraphs == nil { paragraphs = starts }
+                paragraphs?.append(place)
+            }
+            for (index, byte) in bytes.enumerated() {
+                if previous == 13, byte != 10 { addParagraph(at: length) }
+                if byte & 0xC0 != 0x80 { length += byte < 0xF0 ? 1 : 2 }
+                if byte == 10 {
+                    starts.append(length)
+                    paragraphs?.append(length)
+                } else if byte == 0xA9, index > 1, previous == 0x80, bytes[index - 2] == 0xE2 {
+                    addParagraph(at: length)
+                }
+                previous = byte
+            }
+            if previous == 13 { addParagraph(at: length) }
+            return (length, starts, paragraphs ?? starts)
+        }
+#endif
     }
 
     func range(line: Int, column: Int? = nil) -> NSRange {
@@ -199,11 +275,16 @@ struct WorkspaceFileDocument: Sendable {
 }
 
 enum WorkspaceFileEncoding: String, Codable, Sendable {
-    case utf8, utf16LittleEndian, utf16BigEndian
+    case utf8, utf8WithMark, utf16LittleEndian, utf16BigEndian
+
+    static let utf8Mark = Data([0xef, 0xbb, 0xbf])
+
+    var isUTF8: Bool { self == .utf8 || self == .utf8WithMark }
 
     func data(_ text: String) -> Data? {
         switch self {
         case .utf8: text.data(using: .utf8)
+        case .utf8WithMark: text.data(using: .utf8).map { Self.utf8Mark + $0 }
         case .utf16LittleEndian: text.data(using: .utf16LittleEndian).map { Data([0xff, 0xfe]) + $0 }
         case .utf16BigEndian: text.data(using: .utf16BigEndian).map { Data([0xfe, 0xff]) + $0 }
         }
@@ -221,36 +302,40 @@ enum WorkspaceFileService {
     static let partialBytes = 2 * 1024 * 1024
     static let highlightedBytes = 2 * 1024 * 1024
     static let editableBytes = 2 * 1024 * 1024
-    private static let skippedDirectories: Set<String> = [".git", ".build", "node_modules", ".next", ".venv", "__pycache__", ".swiftpm"]
+    static let driveDirectories: Set<String> = ["$RECYCLE.BIN", "$Recycle.Bin", "System Volume Information"]
+    private static let skippedDirectories = driveDirectories.union([
+        ".git", ".build", "node_modules", ".next", ".venv", "__pycache__", ".swiftpm"
+    ])
 
     static func index(in workspace: URL, limit: Int = 20_000) throws -> WorkspaceFileIndex {
         let root = workspace.standardizedFileURL.resolvingSymlinksInPath()
-        guard (try? root.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { throw WorkspaceFileError.notAFile }
         let bound = min(max(1, limit), 20_000)
-        guard let enumerator = FileManager.default.enumerator(at: root,
-            includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey],
-            options: [.skipsPackageDescendants]) else { throw WorkspaceFileError.notAFile }
+        guard (try? root.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+              let walk = FolderWalk(root, reading: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey],
+                                    options: [.skipsPackageDescendants]) else { throw UnreachableFolder(folder: workspace) }
         var paths: [String] = []
         var visited = 0
         var limited = false
-        while let url = enumerator.nextObject() as? URL {
+        while let item = walk.next() {
             try Task.checkCancellation()
             visited += 1
             guard visited <= bound * 5 else { limited = true; break }
-            let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey])
-            if values?.isDirectory == true {
-                if skippedDirectories.contains(url.lastPathComponent) || values?.isSymbolicLink == true {
-                    enumerator.skipDescendants()
-                }
-            } else if values?.isRegularFile == true || values?.isSymbolicLink == true {
-                guard let location = try? WorkspaceFileLocation.resolve(url, in: root),
-                      (try? root.appending(path: location.relativePath).resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
-                paths.append(location.relativePath)
+            if item.isFolder {
+                if skippedDirectories.contains(item.url.lastPathComponent) || item.isLink { walk.skipDescendants() }
+            } else if item.isFile || item.isLink {
+                guard let path = walk.path(of: item, in: root) ?? fileInside(root, at: item.url) else { continue }
+                paths.append(path)
                 if paths.count >= bound { limited = true; break }
             }
         }
         return WorkspaceFileIndex(paths: Array(Set(paths)).sorted { $0.localizedStandardCompare($1) == .orderedAscending },
                                   isLimited: limited)
+    }
+
+    private static func fileInside(_ root: URL, at url: URL) -> String? {
+        guard let path = try? WorkspaceFileLocation.resolve(url, in: root).relativePath,
+              (try? root.appending(path: path).resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return nil }
+        return path
     }
 
     static func read(_ location: WorkspaceFileLocation, in workspace: URL) throws -> WorkspaceFileDocument {
@@ -263,29 +348,43 @@ enum WorkspaceFileService {
             let verified = try WorkspaceFileLocation.resolve(url, in: root)
             guard verified.relativePath == location.relativePath else { throw WorkspaceFileError.outsideWorkspace }
         }
+        #if os(Windows)
+        let folder = location.isOutsideWorkspace ? nil : workspace
+        let content = try WindowsFileOpening.read(url, inside: folder) { $0 > wholeTextBytes ? partialBytes : wholeTextBytes + 1 }
+        let size = content.size
+        var data = content.data
+        #else
         let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
         guard values.isRegularFile == true else { throw WorkspaceFileError.notAFile }
-        let handle = try FileHandle(forReadingFrom: url)
+        let handle = try FileHandle(forReadingFrom: url), size = values.fileSize ?? 0
         defer { try? handle.close() }
-        var data = try handle.read(upToCount: (values.fileSize ?? 0) > wholeTextBytes ? partialBytes : wholeTextBytes + 1) ?? Data()
+        var data = try handle.read(upToCount: size > wholeTextBytes ? partialBytes : wholeTextBytes + 1) ?? Data()
+        #endif
         try Task.checkCancellation()
-        let isPartial = (values.fileSize ?? 0) > wholeTextBytes || data.count > wholeTextBytes
+        let isPartial = size > wholeTextBytes || data.count > wholeTextBytes
         let encoding: WorkspaceFileEncoding = data.starts(with: [0xff, 0xfe]) ? .utf16LittleEndian
-            : data.starts(with: [0xfe, 0xff]) ? .utf16BigEndian : .utf8
-        let isBinary = encoding == .utf8 && data.withUnsafeBytes { bytes in
+            : data.starts(with: [0xfe, 0xff]) ? .utf16BigEndian
+            : data.starts(with: WorkspaceFileEncoding.utf8Mark) ? .utf8WithMark : .utf8
+        let isBinary = encoding.isUTF8 && data.withUnsafeBytes { bytes in
             bytes.baseAddress.map { memchr($0, 0, bytes.count) != nil } ?? false
         }
         if isPartial { data = beginning(of: data.prefix(partialBytes), encoding: encoding) }
         let decoded: String?
         var isLossy = false
-        if encoding != .utf8 {
+        let words = encoding == .utf8WithMark ? data.dropFirst(WorkspaceFileEncoding.utf8Mark.count) : data
+        if !encoding.isUTF8 {
             decoded = String(data: data, encoding: .utf16)
         } else if isBinary {
             decoded = nil
-        } else if let text = String(data: data, encoding: .utf8) {
+        } else if let text = String(data: words, encoding: .utf8) {
             decoded = text
         } else {
-            decoded = String(decoding: data, as: UTF8.self)
+            #if os(Windows)
+            let older = encoding == .utf8 ? WindowsLetters.olderText(words) : nil
+            #else
+            let older: String? = nil
+            #endif
+            decoded = older ?? String(decoding: words, as: UTF8.self)
             isLossy = true
         }
         guard let decoded else { throw WorkspaceFileError.unsupported }
@@ -298,7 +397,7 @@ enum WorkspaceFileService {
 
     private static func beginning(of data: Data, encoding: WorkspaceFileEncoding) -> Data {
         let bytes = [UInt8](data)
-        if encoding == .utf8 {
+        if encoding.isUTF8 {
             if let newline = bytes.lastIndex(of: 10) { return Data(bytes[...newline]) }
             var end = bytes.count
             var start = end - 1
@@ -329,8 +428,13 @@ enum WorkspaceFileService {
         let file = root.appending(path: path).standardizedFileURL
         let verified = try WorkspaceFileLocation.resolve(file, in: root)
         guard verified.relativePath == path, file.resolvingSymlinksInPath() == file else { throw WorkspaceFileError.outsideWorkspace }
+        #if os(Windows)
+        try WindowsFileOpening.checkIsFile(file)
+        guard FileManager.default.isWritableFile(atPath: file.path) else { throw WindowsFileOpening.refusal(toChange: file) }
+        #else
         let values = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
         guard values.isRegularFile == true, values.isSymbolicLink != true else { throw WorkspaceFileError.notAFile }
+        #endif
         guard FileManager.default.isWritableFile(atPath: file.path), let data = encoding.data(text) else { throw WorkspaceFileError.notWritable }
         guard data.count <= editableBytes else { throw WorkspaceFileError.tooLarge }
         try WorkspaceFileReplacement.replace(path: path, in: root, with: data, expectedDigest: expectedDigest,

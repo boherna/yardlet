@@ -55,7 +55,11 @@ struct GoogleWorkspaceMCPClient: Sendable {
         while true {
             let result = try await post("tools/call", params, token: &bearer, refreshToken: refreshToken)
             guard result["resultType"] == .string("input_required") else {
+#if os(Windows)
+                return try await GoogleWorkspaceMCPBridge.augmentResult(name: name, result: result, transport: transport)
+#else
                 return try await GoogleWorkspaceMCPBridge.augmentResult(name: name, result: result)
+#endif
             }
             guard let state = result["requestState"]?.stringValue, !state.isEmpty,
                   let inputs = result["inputRequests"]?.objectValue, !inputs.isEmpty else {
@@ -156,7 +160,8 @@ struct GoogleWorkspaceMCPClient: Sendable {
 
     private func roundTrip(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         try await withThrowingTaskGroup(of: (Data, HTTPURLResponse).self) { group in
-            group.addTask { try await transport.send(request) }
+            let watch = MCPReplyWatch(id: 1)
+            group.addTask { try await transport.send(request, until: { watch.isAnswered($0, $1) }) }
             group.addTask {
                 try await Task.sleep(for: .seconds(Self.roundTripTimeout))
                 throw URLError(.timedOut)
@@ -183,6 +188,11 @@ struct GoogleWorkspaceTransport: ConnectorHTTPTransport {
     }()
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         try await URLSessionConnectorTransport(session: Self.session).send(request)
+    }
+
+    func send(_ request: URLRequest,
+              until isAnswered: @escaping @Sendable (HTTPURLResponse, Data) -> Bool) async throws -> (Data, HTTPURLResponse) {
+        try await URLSessionConnectorTransport(session: Self.session).send(request, until: isAnswered)
     }
 
     func send(_ request: URLRequest, maximumBytes: Int) async throws -> (Data, HTTPURLResponse) {

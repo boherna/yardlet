@@ -214,7 +214,8 @@ struct SessionRailContent: Equatable {
             changes: hasChanges ? changes : nil,
             agents: SessionRailAgents.make(harness: session.harness, entries: entries, codexState: codexState,
                                            antigravitySubagents: antigravitySubagents,
-                                           runs: agentRuns, calls: agentCalls, children: childTasks),
+                                           runs: agentRuns, calls: agentCalls, children: childTasks,
+                                           isWorking: session.status == .running || session.status == .waitingForApproval),
             suggestions: suggestionResolution.map { resolution in
                 ConversationTaskSuggestionProjection.suggestions(in: entries, codexState: codexState)
                     .filter { resolution($0.id) == nil }
@@ -259,6 +260,7 @@ struct SessionRailContent: Equatable {
         var seen = Set<String>()
         var result: [Output] = []
         func add(_ url: URL, at date: Date?) {
+            guard WorkspaceFileLocation.isHere(url, from: [workspaceURL]) else { return }
             let url = url.standardized
             let path = url.path(percentEncoded: false)
             guard result.count < outputLimit, seen.insert(path).inserted else { return }
@@ -277,7 +279,7 @@ struct SessionRailContent: Equatable {
             guard result.count < outputLimit else { break }
             if let url = change.verifiedURL { add(url, at: nil) }
         }
-        for file in generatedFiles.prefix(outputLimit) {
+        for file in generatedFiles.prefix(outputLimit) where WorkspaceFileLocation.isHere(file.url, from: [workspaceURL]) {
             let url = file.url.standardized
             guard seen.insert(url.path(percentEncoded: false)).inserted else { continue }
             let place = result.firstIndex { ($0.writtenAt ?? .distantPast) < (file.writtenAt ?? .distantPast) }
@@ -332,7 +334,7 @@ struct SessionRailContent: Equatable {
             let measured = (usage?.windows ?? []).filter { $0.usedPercent != nil }
             if measured.count > 1 {
                 return measured.prefix(2).map { window in
-                    "\(Self.shortWindowName(window.name)) \(Int64(window.usedPercent!.rounded()))%"
+                    "\(Self.shortWindowName(window.name)) \(Int64(saturating: window.usedPercent!.rounded()))%"
                 }.joined(separator: " · ")
             }
             guard let window = usage?.windows.first, let used = window.usedPercent else { return nil }

@@ -17,6 +17,19 @@ extension RemoteHostModel {
         send(.taskAction(taskID: session.id.uuidString, action: action))
     }
 
+    func openOriginalConversation(of session: SessionRecord) async {
+        if let id = await originalConversation(of: session) { select(.task(id)) }
+    }
+
+    func originalConversation(of session: SessionRecord) async -> String? {
+        let answer = await response(to: .openOriginalConversation(taskID: session.id.uuidString))
+        guard answer.ok, let id = answer.taskId else {
+            commandError = Self.message(for: answer.error, host: name)
+            return nil
+        }
+        return id
+    }
+
     func projectMoveOptions(_ session: SessionRecord) -> TaskProjectMove.Options {
         return .init(destinations: sidebar.projects.filter { $0.id != session.projectID },
                      removableFrom: tasks.first { $0.id == session.id.uuidString }?.canReturnToChats == true
@@ -24,15 +37,21 @@ extension RemoteHostModel {
     }
 
     func loadArchivedTasks(reset: Bool = true) async {
-        guard taskActions, !readingArchive else { return }
-        readingArchive = true
-        defer { readingArchive = false }
-        let answer = await response(to: .archivedTasks(cursor: reset ? nil : archiveCursor))
-        if !answer.ok, answer.error?.code == .invalidCursor, !reset {
-            readingArchive = false
-            await loadArchivedTasks()
+        guard taskActions else { return }
+        guard !readingArchive else {
+            if reset { dirtyArchive = true }
             return
         }
+        readingArchive = true
+        defer { readingArchive = false }
+        var reset = reset
+        var answer: RemoteResponse
+        repeat {
+            if dirtyArchive { reset = true }
+            dirtyArchive = false
+            answer = await response(to: .archivedTasks(cursor: reset ? nil : archiveCursor))
+            if !answer.ok, answer.error?.code == .invalidCursor, !reset { dirtyArchive = true }
+        } while dirtyArchive && isConnected
         guard answer.ok else { commandError = Self.message(for: answer.error, host: name); return }
         if reset { archiveProjectNames = [:] }
         let rows = (answer.archivedTasks ?? []).compactMap { archived -> ArchivedSessionRecord? in
@@ -47,11 +66,44 @@ extension RemoteHostModel {
         archiveCursor = answer.cursor
     }
 
+    func loadArchivedTasks(upTo pages: Int, while isMissing: @MainActor () -> Bool) async {
+        for _ in 0..<pages {
+            guard let cursor = archiveCursor, isMissing() else { return }
+            await loadArchivedTasks(reset: false)
+            guard archiveCursor != cursor else { return }
+        }
+    }
+
     func restoreTask(_ record: ArchivedSessionRecord) async {
         restoringArchived.insert(record.id)
         defer { restoringArchived.remove(record.id) }
         if await perform(.taskAction(taskID: record.id.uuidString, action: .init(.unarchive))) {
+            archivedTasks?.removeAll { $0.id == record.id }
             await loadArchivedTasks()
         }
+    }
+
+    func suggestionActions(in conversation: RemoteConversationModel,
+                           openTask: @escaping @MainActor (UUID) -> Void) -> TaskSuggestionActions {
+        let taskID = conversation.taskID
+        func act(_ id: String, _ action: RemoteSuggestionAction) {
+            send(.actOnSuggestion(taskID: taskID, suggestionID: id, action: action))
+        }
+        let offersOptions = offersSuggestionOptions
+        return TaskSuggestionActions(
+            resolution: { conversation.suggestions[$0].flatMap(RemoteSuggestionState.resolution) },
+            progress: { id in conversation.suggestions[id].flatMap { RemoteSuggestionState.progress($0, host: self.name) } },
+            start: { act($0.id, .start) },
+            doHere: { act($0.id, .here) },
+            optionsContext: { suggestion in
+                guard offersOptions else { return nil }
+                let options = RemoteSuggestionOptions(host: self, taskID: taskID, suggestion: suggestion)
+                Task { await options.read() }
+                return options
+            },
+            optionsUnavailable: offersOptions ? nil : L10n.format("It starts with the choices set on %@.", name),
+            dismiss: { act($0, .dismiss) },
+            openTask: openTask,
+            canOpenTask: { self.task($0.uuidString) != nil })
     }
 }

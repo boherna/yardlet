@@ -185,7 +185,7 @@ struct ConnectionCenterContent: View {
     var continuesAtUsageLimit: Binding<Bool>?
     var movesTasksToAccountWithRoom: Binding<Bool>?
     @State private var pendingLogout: PendingSignOut?
-    @State private var shareRequest: AccountHomeShareSheet.Request?
+    @State private var shareRequest: AccountHomeSharing?
     @State private var pendingRemoval: (connection: ProviderConnection, kind: AccountRemoval)?
     @State private var movingRemoval: AccountRemovalSheet.Request?
     @State private var accountNote: String?
@@ -279,12 +279,12 @@ struct ConnectionCenterContent: View {
             showsConnectionDetails = harness.map { runtimeSelections.selectedURL(for: $0) == nil } ?? false
             if harness == .pi { piProviderID = HarnessAccountBroker.piConfiguredProvider(homePath: nil) ?? "" }
         }
-        .alert(disconnectConfirmationTitle, isPresented: Binding(
+        .alert(signOutConfirmation?.title ?? "", isPresented: Binding(
             get: { pendingLogout != nil },
             set: { if !$0 { pendingLogout = nil } }
         )) {
             Button(L10n.string("Cancel"), role: .cancel) { pendingLogout = nil }
-            Button(disconnectConfirmationAction, role: .destructive) {
+            Button(signOutConfirmation?.action ?? "", role: .destructive) {
                 guard let pending = pendingLogout else { return }
                 pendingLogout = nil
                 Task { await model.logout(
@@ -294,7 +294,7 @@ struct ConnectionCenterContent: View {
                 ) }
             }
         } message: {
-            Text(disconnectConfirmationMessage)
+            Text(signOutConfirmation?.message ?? "")
         }
         .sheet(item: $movingRemoval) { request in
             AccountRemovalSheet(request: request,
@@ -316,20 +316,19 @@ struct ConnectionCenterContent: View {
                 onKeep: { shareRequest = nil; finishSharing(request, links: false) },
                 onCancel: { shareRequest = nil })
         }
-        .alert(removalTitle, isPresented: Binding(
+        .alert(removalConfirmation?.title ?? "", isPresented: Binding(
             get: { pendingRemoval != nil },
             set: { if !$0 { pendingRemoval = nil } }
         )) {
             Button(L10n.string("Cancel"), role: .cancel) { pendingRemoval = nil }
             if let pending = pendingRemoval {
-                if pending.kind == .signOutAndDelete, tasksUsing(pending.connection) == 0 {
-                    Button(L10n.string("Sign Out and Delete"), role: .destructive) { remove(pending.connection, .signOutAndDelete) }
-                } else {
-                    Button(L10n.string("Remove from List"), role: .destructive) { remove(pending.connection, .fromList) }
+                Button(removalConfirmation?.action ?? "", role: .destructive) {
+                    remove(pending.connection,
+                           AccountConfirmation.performed(pending.kind, tasks: tasksUsing(pending.connection)))
                 }
             }
         } message: {
-            Text(removalMessage)
+            Text(removalConfirmation?.message ?? "")
         }
         .alert(L10n.string("Accounts"), isPresented: Binding(
             get: { accountNote != nil },
@@ -382,23 +381,21 @@ struct ConnectionCenterContent: View {
     }
 
     private func addFound(_ found: DiscoveredAccountHome) {
-        if let plan = connections.sharingPlan(for: found.connection), plan.hasChanges || !plan.sharesConversations {
-            shareRequest = AccountHomeShareSheet.Request(connection: found.connection, found: found, plan: plan)
+        if let sharing = connections.sharingChoice(for: found) {
+            shareRequest = sharing
         } else {
-            finishSharing(AccountHomeShareSheet.Request(connection: found.connection, found: found,
-                plan: ClaudeAccountHome.Plan()), links: false)
+            finishSharing(AccountHomeSharing(connection: found.connection, found: found, plan: ClaudeAccountHome.Plan()),
+                          links: false)
         }
     }
 
     private func share(_ connection: ProviderConnection) {
-        guard let plan = connections.sharingPlan(for: connection) else { return }
-        shareRequest = AccountHomeShareSheet.Request(connection: connection, found: nil, plan: plan)
+        if let sharing = connections.sharing(of: connection) { shareRequest = sharing }
     }
 
-    private func finishSharing(_ request: AccountHomeShareSheet.Request, links: Bool) {
+    private func finishSharing(_ request: AccountHomeSharing, links: Bool) {
         do {
-            if let found = request.found { try connections.add(found) }
-            if links { try connections.share(request.connection, plan: request.plan) }
+            try connections.finish(request, links: links)
         } catch {
             accountNote = error.localizedDescription
         }
@@ -422,28 +419,9 @@ struct ConnectionCenterContent: View {
         }, tasks: tasks, title: connections.displayName(of: connection))
     }
 
-    private var removalTitle: String {
-        guard let pending = pendingRemoval else { return "" }
-        return L10n.format(pending.kind == .fromList ? "Remove %@ from the List?" : "Sign Out of %@ and Delete It?", connections.displayName(of: pending.connection))
-    }
-
-    private var removalMessage: String {
-        guard let pending = pendingRemoval else { return "" }
-        let connection = pending.connection
-        let tasks = tasksUsing(connection)
-        switch pending.kind {
-        case .fromList:
-            return tasks == 0 ? L10n.string("The login and its folder stay.")
-                : L10n.format("The login and its folder stay. The %lld tasks on this account go on in that folder as before.",
-                              Int64(tasks))
-        case .signOutAndDelete:
-            guard tasks == 0 else {
-                return L10n.format("%lld tasks on this account use its folder, so deleting it would stop them. Remove the account from the list instead; the folder stays.",
-                                   Int64(tasks))
-            }
-            return L10n.string(connections.keepsConversationsInDefaultFolder(connection)
-                ? "The folder Yardlet made for this account goes to the Trash. Conversations and settings stay in the default folder."
-                : "The folder Yardlet made for this account goes to the Trash, with the conversations kept only there.")
+    private var removalConfirmation: AccountConfirmation? {
+        pendingRemoval.map {
+            AccountConfirmation.removal($0.kind, of: $0.connection, tasks: tasksUsing($0.connection), store: connections)
         }
     }
 
@@ -466,17 +444,8 @@ struct ConnectionCenterContent: View {
     }
 
     private var filteredHarnesses: [HarnessDescriptor] {
-        let withAccounts = Set(connections.connections.map(\.harness))
-            .union(connections.defaultSnapshots.values.filter { $0.state == .signedIn }.map(\.harness))
-        let withTasks = harnessUsage?.withTasks ?? []
-        return HarnessCatalog.builtIns.filter { descriptor in
-            HarnessCenterListingProjection.isListed(descriptor,
-                installed: runtimeSelections.knownURL(for: descriptor.id) != nil,
-                hasAccounts: withAccounts.contains(descriptor.id), hasTasks: withTasks.contains(descriptor.id))
-                && HarnessCenterListingProjection.matches(descriptor, snapshot: connections.defaultSnapshots[descriptor.id],
-                    query: searchText, filter: .all)
-                && (filter == .all || (filter == .connected) == (runtimeSelections.knownURL(for: descriptor.id) != nil))
-        }
+        HarnessCenterListingProjection.installs(query: searchText, filter: filter, withTasks: harnessUsage?.withTasks ?? [],
+                                                store: connections, runtimeSelections: runtimeSelections)
     }
 
     private func recheckAccounts(of harness: HarnessKind, activeConnection: ProviderConnection?, didCompleteSignIn: Bool) async {
@@ -533,7 +502,7 @@ struct ConnectionCenterContent: View {
                 HStack(spacing: ParitySpace.s12) {
                     Picker(L10n.string("Connection status"), selection: $filter) {
                         ForEach(HarnessCenterFilter.allCases) { item in
-                            Text(L10n.string(item == .all ? "All" : item == .connected ? "Installed" : "Not installed")).tag(item)
+                            Text(item.installTitle).tag(item)
                         }
                     }
                     .pickerStyle(.segmented)
@@ -692,7 +661,8 @@ struct ConnectionCenterContent: View {
                         .accessibilityElement(children: .combine)
                         .accessibilityLabel(descriptor.displayName)
                         .accessibilityValue(hasSavedAccounts
-                            ? ([accountsStatus(accounts)] + accounts.map(\.title)).joined(separator: ", ")
+                            ? ([AccountConnectionPresentation.status(of: accounts)] + accounts.map(\.title))
+                                .joined(separator: ", ")
                             : AccountAccessibilityProjection.value(for: snapshot))
                         if hasSavedAccounts, let snapshot {
                             HStack(spacing: ParitySpace.s8) {
@@ -706,8 +676,8 @@ struct ConnectionCenterContent: View {
 
                     Spacer()
                     if hasSavedAccounts {
-                        let state = accountsState(accounts)
-                        Label(accountsStatus(accounts), systemImage: stateSymbol(state))
+                        let state = AccountConnectionPresentation.state(of: accounts)
+                        Label(AccountConnectionPresentation.status(of: accounts), systemImage: stateSymbol(state))
                             .font(.parity(.caption, scale: 1))
                             .foregroundStyle(stateColor(state))
                             .accessibilityHidden(true)
@@ -749,10 +719,7 @@ struct ConnectionCenterContent: View {
                 .parityCard()
 
                 if let snapshot, !snapshot.usage.isEmpty {
-                    let quotas = snapshot.usage.filter { $0.evidence == .exactQuota }
-                    let totals = snapshot.usage.filter {
-                        $0.evidence != .exactQuota && !$0.id.hasPrefix(HarnessAccountBroker.dailyUsageIDPrefix)
-                    }
+                    let quotas = snapshot.quotas
                     VStack(alignment: .leading, spacing: ParitySpace.s8) {
                         HStack(alignment: .firstTextBaseline) {
                             Text(L10n.string("Usage"))
@@ -772,7 +739,7 @@ struct ConnectionCenterContent: View {
                             AccountLimitWindowList(metrics: quotas, reset: .absolute, fontSize: ParityType.caption.size,
                                                    rowSpacing: ParitySpace.s8)
                         }
-                        ForEach(totals) { metric in
+                        ForEach(snapshot.usageTotals) { metric in
                             usageRow(metric, leadingPadding: 0)
                         }
                     }
@@ -830,16 +797,6 @@ struct ConnectionCenterContent: View {
                 ProgressView().controlSize(.small)
             }
         }
-    }
-
-    private func accountsState(_ accounts: [AccountChoice]) -> AccountAuthState {
-        accounts.contains { $0.snapshot?.state == .signedIn } ? .signedIn
-            : accounts.compactMap(\.snapshot?.state).first ?? .unknown
-    }
-
-    private func accountsStatus(_ accounts: [AccountChoice]) -> String {
-        let state = accountsState(accounts)
-        return state == .signedIn ? L10n.string("Connected") : state.displayName
     }
 
     @ViewBuilder
@@ -1065,29 +1022,8 @@ struct ConnectionCenterContent: View {
         return snapshot.state == .signedIn ? accountLabel(snapshot) : nil
     }
 
-    private var disconnectConfirmationTitle: String {
-        guard let pendingLogout else { return L10n.string("Sign out?") }
-        if pendingLogout.signsInAfter { return L10n.string("Sign in with another account?") }
-        return AccountConnectionPresentation.usesProviderLanguage(pendingLogout.descriptor.id)
-            ? L10n.string("Disconnect provider?")
-            : L10n.string("Sign out?")
-    }
-
-    private var disconnectConfirmationAction: String {
-        guard let pendingLogout else { return L10n.string("Sign out") }
-        return AccountConnectionPresentation.disconnectAction(for: pendingLogout.descriptor.id)
-    }
-
-    private var disconnectConfirmationMessage: String {
-        guard let pendingLogout else {
-            return L10n.string("The selected CLI will remove its own stored account credentials.")
-        }
-        if pendingLogout.signsInAfter {
-            return L10n.string("The selected CLI will remove its own stored account credentials, then open its sign-in.")
-        }
-        return AccountConnectionPresentation.usesProviderLanguage(pendingLogout.descriptor.id)
-            ? L10n.string("The selected CLI will remove its own stored provider credentials.")
-            : L10n.string("The selected CLI will remove its own stored account credentials.")
+    private var signOutConfirmation: AccountConfirmation? {
+        pendingLogout.map { AccountConfirmation.signOut(of: $0.descriptor.id, signsInAfter: $0.signsInAfter) }
     }
 
     private func usageRow(
@@ -1265,7 +1201,7 @@ struct ConnectionCenterContent: View {
                             .textSelection(.enabled)
                     }
                     Spacer()
-                    Button(L10n.string("Copy code")) {
+                    Button(L10n.string("Copy sign-in code")) {
                         model.loginController.copyDetectedCode()
                     }
                     .controlSize(.small)

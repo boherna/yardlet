@@ -168,7 +168,7 @@ final class RemoteClientWebSocket: @unchecked Sendable {
         }
     }
 }
-#elseif !os(Linux)
+#elseif !os(Linux) && !os(Windows)
 
 typealias RemoteClientWebSocket = URLSessionWebSocketTask
 
@@ -178,5 +178,11 @@ extension URLSessionWebSocketTask {
         task.maximumMessageSize = maximumMessageSize
         return task
     }
+}
+#endif
+
+#if !os(Linux) && !os(Windows)
+extension RemoteClientWebSocket {
+    var closeNumber: Int? { closeCode == .invalid ? nil : closeCode.rawValue }
 }
 #endif

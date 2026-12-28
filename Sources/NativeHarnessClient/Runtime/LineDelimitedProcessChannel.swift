@@ -19,14 +19,15 @@ final class LineDelimitedProcessChannel: @unchecked Sendable {
     let events: AsyncStream<Event>
 
     private let process: Process
+    private let exit: ProcessExit
     private let input: FileHandle
     private let output: Output
 
     init(_ launch: Launch, stderrLimit: Int, lineLimit: Int? = nil, drainGrace: Duration = .seconds(1)) throws {
         let process = Process()
         let stdinPipe = Pipe.childInput()
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
+        let stdoutPipe = Pipe.childOutput()
+        let stderrPipe = Pipe.childOutput()
         process.executableURL = launch.executableURL
         process.arguments = launch.arguments
         if let directory = launch.currentDirectoryURL { process.currentDirectoryURL = directory }
@@ -45,23 +46,20 @@ final class LineDelimitedProcessChannel: @unchecked Sendable {
         self.output = output
 
         output.startReading()
-        process.terminationHandler = { process in
-            output.processExited(process.processIdentifier, code: process.terminationStatus, drainGrace: drainGrace)
-        }
-        do {
-            try NativeProcessTree.run(process, asAgent: true)
-        } catch {
+        do { exit = try ProcessExit(running: process, asAgent: true) } catch {
             output.stopReading()
             throw error
         }
-        output.processStarted(process.processIdentifier)
+        let processID = process.processIdentifier
+        output.processStarted(processID)
+        exit.whenEnded { [exit] in output.processExited(processID, code: exit.status, drainGrace: drainGrace) }
     }
 
-    var isRunning: Bool { process.isRunning }
+    var isRunning: Bool { !exit.hasEnded }
 
     var processIdentifier: Int32 { process.processIdentifier }
 
-    var exitCode: Int32? { process.isRunning ? nil : process.terminationStatus }
+    var exitCode: Int32? { exit.end?.status }
 
     var stderrText: String { output.stderrText }
 
@@ -79,11 +77,11 @@ final class LineDelimitedProcessChannel: @unchecked Sendable {
     }
 
     func end(after grace: Duration) {
-        try? input.close()
         let process = process
         Self.endings.asyncAfter(deadline: .now() + grace / .seconds(1)) {
             NativeProcessTree.terminate(process: process)
         }
+        try? input.close()
     }
 
     private static let endings = DispatchQueue(label: "Yardlet process channel endings", attributes: .concurrent)
@@ -169,7 +167,7 @@ final class LineDelimitedProcessChannel: @unchecked Sendable {
             lock.withLock {
                 guard !finished else { return }
                 stderrTail.append(chunk)
-                if stderrTail.count > stderrLimit { stderrTail = Data(stderrTail.suffix(stderrLimit)) }
+                if stderrTail.count > stderrLimit { stderrTail = Data(stderrTail.suffix(stderrLimit).drop { $0 & 0xC0 == 0x80 }) }
             }
         }
 

@@ -1,18 +1,6 @@
 import AppKit
 import SwiftUI
 
-struct ConnectorSetupProgress {
-    static let key = "YardletConnectorSetupOpened"
-
-    static func decode(_ text: String) -> Set<ConnectorSetupAssistant.StepID> {
-        Set(text.split(separator: ",").compactMap { ConnectorSetupAssistant.StepID(rawValue: String($0)) })
-    }
-
-    static func encode(_ steps: Set<ConnectorSetupAssistant.StepID>) -> String {
-        steps.map(\.rawValue).sorted().joined(separator: ",")
-    }
-}
-
 struct ConnectorSetupHeader: View {
     let title: String
     let assistant: ConnectorSetupAssistant
@@ -107,6 +95,45 @@ struct ConnectorSetupStepRow<Content: View>: View {
         .allowsHitTesting(onToggle != nil)
         .help(onToggle == nil ? "" : (step.isDone ? L10n.string("Mark as not done") : L10n.string("Mark as done")))
         .accessibilityLabel(step.isDone ? L10n.string("Mark as not done") : L10n.string("Mark as done"))
+    }
+}
+
+struct ConnectorManageButtons: View {
+    let center: ConnectorCenter
+    let record: ConnectorRecord
+    var onAct: () -> Void = {}
+    @State private var confirmsRemoval = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if ConnectorSettingsProjection.menu(record, in: center).contains(.disconnect) {
+                Button(L10n.string("Disconnect")) {
+                    onAct()
+                    center.disconnect(record.id)
+                }
+                    .accessibilityLabel(L10n.format("Disconnect %@", record.displayName))
+            }
+            Button(L10n.string("Remove…"), role: .destructive) { confirmsRemoval = true }
+                .accessibilityLabel(L10n.format("Remove %@", record.displayName))
+        }
+        .controlSize(.small)
+        .fixedSize()
+        .confirmsConnectorRemoval(record, in: center, isPresented: $confirmsRemoval, onRemove: onAct)
+    }
+}
+
+extension View {
+    func confirmsConnectorRemoval(_ record: ConnectorRecord, in center: ConnectorCenter,
+                                  isPresented: Binding<Bool>, onRemove: @escaping () -> Void = {}) -> some View {
+        confirmationDialog(L10n.format("Remove %@?", record.displayName), isPresented: isPresented) {
+            Button(L10n.string("Remove"), role: .destructive) {
+                onRemove()
+                center.remove(record.id)
+            }
+            Button(L10n.string("Cancel"), role: .cancel) {}
+        } message: {
+            Text(ConnectorSettingsProjection.removalMessage(record, in: center))
+        }
     }
 }
 

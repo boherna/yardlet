@@ -3,6 +3,7 @@ import Foundation
 import FoundationNetworking
 #endif
 import YardletAgentTools
+import YardletRemote
 
 struct GmailAPI: Sendable {
     let base: URL
@@ -15,8 +16,8 @@ struct GmailAPI: Sendable {
 
         var errorDescription: String? {
             switch self {
-            case .http(let status, let message): message.isEmpty ? "HTTP \(status)" : "\(message) (HTTP \(status))"
-            case .unreadableAnswer: "Gmail's answer could not be read."
+            case .http(let status, let message): message.isEmpty ? ConnectionWords.status(status) : "\(message) (HTTP \(status))"
+            case .unreadableAnswer: L10n.string("The server's answer couldn't be read.")
             case .invalidID(let id): "Not a Gmail ID: \(id)"
             }
         }
@@ -209,6 +210,12 @@ struct GmailMessage {
         }?["value"]?.stringValue
     }
 
+    var subject: String? { header("Subject").map(MIMEWords.decode) }
+
+    func addresses(_ name: String) -> [MailAddress] {
+        MailAddressList.parse(header(name) ?? "").map { MailAddress(name: $0.name.map(MIMEWords.decode), address: $0.address) }
+    }
+
     var internalDate: Date? {
         let raw: Double? = switch json["internalDate"] {
         case .string(let text)?: Double(text)
@@ -229,10 +236,11 @@ struct GmailMessage {
 
     static let maximumPartDepth = 32
 
-    struct Attachment {
+    struct Attachment: Sendable {
         let partID: String
         let file: MailAttachment
         let content: String?
+        var contentID: String? = nil
     }
 
     static func parts(_ payload: ToolJSON?, readText: Bool = true, includeUnnamed: Bool = false)
@@ -243,7 +251,7 @@ struct GmailMessage {
         func walk(_ part: ToolJSON, position: String, depth: Int) {
             guard depth < maximumPartDepth else { return }
             let mimeType = part["mimeType"]?.stringValue?.lowercased() ?? "application/octet-stream"
-            let filename = part["filename"]?.stringValue ?? ""
+            let filename = MIMEWords.decode(part["filename"]?.stringValue ?? "")
             let body = part["body"]
             let externalID = body?["attachmentId"]?.stringValue
             let unnamedFile = includeUnnamed && (externalID != nil || (body != nil && !mimeType.hasPrefix("text/")))
@@ -256,7 +264,8 @@ struct GmailMessage {
                 default: -1
                 }
                 let file = MailAttachment(id: id, name: filename.isEmpty ? "attachment" : filename, size: size, mimeType: mimeType)
-                attachments.append(Attachment(partID: partID, file: file, content: body?["data"]?.stringValue))
+                attachments.append(Attachment(partID: partID, file: file, content: body?["data"]?.stringValue,
+                                              contentID: header("content-id", of: part)))
             } else if readText, (mimeType == "text/plain" && plain == nil || mimeType == "text/html" && html == nil),
                       let data = body?["data"]?.stringValue, let decoded = decode(data, charset: charset(of: part)) {
                 if mimeType == "text/plain" { plain = decoded } else { html = decoded }
@@ -269,10 +278,12 @@ struct GmailMessage {
         return (plain, html, attachments)
     }
 
+    private static func header(_ name: String, of part: ToolJSON) -> String? {
+        part["headers"]?.arrayValue?.first { $0["name"]?.stringValue?.lowercased() == name }?["value"]?.stringValue
+    }
+
     private static func charset(of part: ToolJSON) -> String? {
-        let contentType = part["headers"]?.arrayValue?.first {
-            $0["name"]?.stringValue?.lowercased() == "content-type"
-        }?["value"]?.stringValue ?? ""
+        let contentType = header("content-type", of: part) ?? ""
         guard let range = contentType.range(of: "charset=", options: .caseInsensitive) else { return nil }
         let rest = contentType[range.upperBound...]
         let value = rest.prefix { $0 != ";" }.trimmingCharacters(in: CharacterSet(charactersIn: "\"' "))
@@ -284,20 +295,7 @@ struct GmailMessage {
         text = text.filter { !$0.isWhitespace }
         while text.count % 4 != 0 { text.append("=") }
         guard let data = Data(base64Encoded: text) else { return nil }
-        if let charset {
-            #if canImport(Darwin)
-            let cf = CFStringConvertIANACharSetNameToEncoding(charset as CFString)
-            if cf != kCFStringEncodingInvalidId,
-               let decoded = String(data: data, encoding: String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(cf))) {
-                return decoded
-            }
-            #else
-            if let encoding = String.Encoding(ianaName: charset), let decoded = String(data: data, encoding: encoding) {
-                return decoded
-            }
-            #endif
-        }
-        return String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1)
+        return MIMECharset.string(data, charset: charset)
     }
 }
 
@@ -392,12 +390,12 @@ struct GmailOutgoingMessage: Equatable {
 
         var errorDescription: String? {
             switch self {
-            case .invalidAddress(let address): "Not an email address: \(address)"
-            case .noRecipients: "Give at least one recipient in to, cc, or bcc."
+            case .invalidAddress(let address): L10n.format("Not an email address: %@", address)
+            case .noRecipients: L10n.string("Give at least one recipient in to, cc, or bcc.")
             case .unattachable(let path, let reason): "Cannot attach \(path): \(reason)"
             case .attachmentsTooLarge(let bytes):
-                "The attachments come to \(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)), "
-                    + "over the 25 MB one message carries. Share large files as a link instead."
+                L10n.format("The attachments come to %@, over the 25 MB one message carries. Share large files as a link instead.",
+                            ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))
             }
         }
     }
@@ -512,11 +510,12 @@ enum GmailAttachmentFiles {
     struct File: Equatable, Sendable {
         var name: String
         var size: Int?
+        var place: String? = nil
     }
 
     static func roots(taskFolders: [URL], home: URL = FileManager.default.homeDirectoryForCurrentUser,
                       temporary: URL = FileManager.default.temporaryDirectory) -> [URL] {
-        taskFolders + [URL(filePath: "/tmp"), temporary] + ["Desktop", "Documents", "Downloads"].map { home.appending(path: $0) }
+        taskFolders + [URL(filePath: "/tmp"), temporary] + PersonalFolder.allCases.flatMap { $0.places(home: home) }
     }
 
     struct Checked: Equatable {
@@ -564,15 +563,15 @@ enum GmailAttachmentFiles {
         guard PathRules.current.isAbsolute(expanded) else {
             throw GmailOutgoingMessage.Problem.unattachable(path: path, reason: "give an absolute path.")
         }
+        guard WorkspaceFileLocation.names(aFileHere: expanded, from: roots) else {
+            throw outside(path)
+        }
         guard let url = canonical(expanded) else {
             throw GmailOutgoingMessage.Problem.unattachable(path: path, reason: "there is no such file.")
         }
         let holding = roots.compactMap { canonical($0.path(percentEncoded: false)) }
             .filter { BrowserAgentWorkspaceFile.contains($0, url) }
-        guard !holding.isEmpty else {
-            throw GmailOutgoingMessage.Problem.unattachable(path: path, reason: "files come from the task's folders, "
-                + "the temporary folder, Desktop, Documents, or Downloads.")
-        }
+        guard !holding.isEmpty else { throw outside(path) }
         guard holding.contains(where: { root in
             !(PathRules.current.relativePath(of: url, in: root) ?? ".").split(separator: "/").contains { $0.hasPrefix(".") }
         }) else {
@@ -581,18 +580,40 @@ enum GmailAttachmentFiles {
         return url
     }
 
+    private static func outside(_ path: String) -> GmailOutgoingMessage.Problem {
+        .unattachable(path: path, reason: "files come from the task's folders, the temporary folder, Desktop, Documents, "
+            + "or Downloads.")
+    }
+
     static func describe(_ paths: [String]) -> [File] {
         paths.map { path in
-            let size = canonical(expandingHome(path)).flatMap {
-                try? $0.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-            }.flatMap { $0.isRegularFile == true ? $0.fileSize : nil }
-            return File(name: displayName(path), size: size)
+            let named = expandingHome(path)
+            let url = WorkspaceFileLocation.names(aFileHere: named, from: []) ? canonical(named) : nil
+            return File(name: displayName(path), size: url.flatMap(size), place: url.map(place))
         }
     }
 
+    static func fromElsewhere(_ paths: [String], taskFolders: [URL]) -> [File] {
+        let own = taskFolders.compactMap { canonical($0.path(percentEncoded: false)) }
+        let roots = Self.roots(taskFolders: taskFolders)
+        return paths.compactMap { path in
+            guard let url = try? resolve(path, roots: roots),
+                  !own.contains(where: { BrowserAgentWorkspaceFile.contains($0, url) }) else { return nil }
+            return File(name: displayName(url.path(percentEncoded: false)), size: size(url), place: place(url))
+        }
+    }
+
+    private static func size(_ url: URL) -> Int? {
+        let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        return values?.isRegularFile == true ? values?.fileSize : nil
+    }
+
+    private static func place(_ url: URL) -> String {
+        RemoteFileDownload.visible(url.deletingLastPathComponent().nativePath)
+    }
+
     static func displayName(_ path: String) -> String {
-        let name = (expandingHome(path) as NSString).lastPathComponent.precomposedStringWithCanonicalMapping
-        return String(String.UnicodeScalarView(name.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }))
+        RemoteFileDownload.visible((expandingHome(path) as NSString).lastPathComponent.precomposedStringWithCanonicalMapping)
     }
 
     private static func expandingHome(_ path: String) -> String {

@@ -8,6 +8,39 @@ enum MarkdownReviewDiff {
         extensions.contains(URL(filePath: path).pathExtension.lowercased())
     }
 
+    struct Place: Sendable {
+        let scope: GitDiffScope
+        let target: GitDiffTarget?
+        let repository: URL
+        let root: URL
+
+        func loadID(of file: DiffFile, sections: [DiffFile]) -> String {
+            "\(scope.rawValue)|\(String(describing: target))|\(file.path)|\(sections.hashValue)"
+        }
+    }
+
+    static func outcome(
+        of file: DiffFile, sections: [DiffFile], at place: Place, using reading: any GitDiffReading
+    ) async -> Outcome {
+        var new: String? = ""
+        if let path = file.newPath, let url = file.url(in: place.root) {
+            let revision: String? = switch place.target {
+            case nil, .unstaged?: nil
+            case .staged?: ""
+            case let .commit(hash)?: hash
+            case .branch?: "HEAD"
+            }
+            if let revision {
+                new = try? await reading.fileText(workspaceURL: place.repository, revision: revision, path: path)
+            } else {
+                new = try? await reading.workingText(url)
+            }
+        }
+        return await Task.detached(priority: .userInitiated) { [new] in
+            outcome(new: new, sections: sections, afterTurn: place.scope == .lastTurn)
+        }.value
+    }
+
     static func oldText(new: String, sections: [DiffFile]) -> String? {
         var lines = Lines(new)
         for section in sections.reversed() {
@@ -36,12 +69,12 @@ enum MarkdownReviewDiff {
                 guard let start = UnifiedDiffParser.hunkStart(line.text).1 else { continue }
                 hunks.append(Hunk(newStart: start))
             case .context:
-                hunks[hunks.count - 1].oldSide.append(String(line.text.dropFirst()))
-                hunks[hunks.count - 1].newSide.append(String(line.text.dropFirst()))
+                hunks[hunks.count - 1].oldSide.append(words(of: line))
+                hunks[hunks.count - 1].newSide.append(words(of: line))
             case .deletion:
-                hunks[hunks.count - 1].oldSide.append(String(line.text.dropFirst()))
+                hunks[hunks.count - 1].oldSide.append(words(of: line))
             case .addition:
-                hunks[hunks.count - 1].newSide.append(String(line.text.dropFirst()))
+                hunks[hunks.count - 1].newSide.append(words(of: line))
             case .fileHeader, .metadata:
                 continue
             }
@@ -49,15 +82,19 @@ enum MarkdownReviewDiff {
         return hunks
     }
 
+    private static func words(of line: DiffLine) -> String {
+        line.text.dropFirst().withoutTrailingReturn
+    }
+
     private struct Lines {
         var items: [String]
         let endsWithNewline: Bool
 
         init(_ text: String) {
-            var items = text.components(separatedBy: "\n")
-            if text.hasSuffix("\n") || text.isEmpty { items.removeLast() }
+            var items = text.linesAtLineFeeds.map(\.withoutTrailingReturn)
+            endsWithNewline = text.utf8.last == 0x0A || text.isEmpty
+            if endsWithNewline { items.removeLast() }
             self.items = items
-            endsWithNewline = text.hasSuffix("\n") || text.isEmpty
         }
 
         var text: String {
@@ -151,6 +188,10 @@ enum MarkdownReviewDiff {
     }
 
     static func blocks(_ source: String) -> [String] {
+        TranscriptNesting.read(source, plain: [source]) { parsedBlocks(source) }
+    }
+
+    private static func parsedBlocks(_ source: String) -> [String] {
         let document = Document(parsing: source, options: [.disableSmartOpts])
         let lines = source.split(omittingEmptySubsequences: false) { $0 == "\r" || $0 == "\n" || $0 == "\r\n" }
         func text(_ range: SourceRange?) -> String? {
@@ -183,7 +224,7 @@ enum MarkdownReviewDiff {
     }
 
     private static func comparable(_ block: String) -> String {
-        block.split(separator: "\n", omittingEmptySubsequences: false)
+        block.linesAtLineFeeds
             .map { $0.replacing(/[ \t\r]+$/, with: "") }
             .joined(separator: "\n")
     }

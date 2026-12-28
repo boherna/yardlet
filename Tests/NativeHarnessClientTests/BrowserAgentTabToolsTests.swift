@@ -25,7 +25,7 @@ final class BrowserAgentTabToolsTests: XCTestCase {
             let reply = String(decoding: (try? JSONEncoder().encode(JSONValue.object(["id": .integer(id), "result": result]))) ?? Data(),
                                as: UTF8.self)
             DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated { self?.eventHandler?(.devTools(tab: tab, message: reply)) }
+                MainActor.assumeIsolated { self?.eventHandler?(.devTools(tab: tab, message: .text(reply))) }
             }
         }
         func terminate() {}
@@ -89,9 +89,9 @@ final class BrowserAgentTabToolsTests: XCTestCase {
         client.profileSummary = { _ in BrowserProfileSummary(kind: .named, name: "Client") }
         let named = try await listing()
         XCTAssertEqual(named["profile"], .object(["kind": .string("named"), "name": .string("Client")]))
-        client.profileSummary = { _ in BrowserProfileSummary(kind: .taskIsolated) }
-        let isolated = try await listing()
-        XCTAssertEqual(isolated["profile"], .object(["kind": .string("task_isolated")]))
+        client.profileSummary = { _ in BrowserProfileSummary(kind: .ephemeral) }
+        let privateProfile = try await listing()
+        XCTAssertEqual(privateProfile["profile"], .object(["kind": .string("ephemeral")]))
         client.profileSummary = nil
         let emptyText = text(await run(AgentToolCatalog.tabList))
         XCTAssertTrue(emptyText.contains("no browser tab yet"))

@@ -84,6 +84,14 @@ enum YardletInterfaceSizePreference: String, CaseIterable, Identifiable {
         case .large: L10n.string("Large")
         }
     }
+
+    var scale: CGFloat {
+        switch self {
+        case .compact: 0.94
+        case .standard: 1
+        case .large: 1.08
+        }
+    }
 }
 
 enum InterfaceZoom {
@@ -155,9 +163,15 @@ enum SendShortcut: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
+#if os(Windows)
+        case .return: "Enter"
+        case .commandReturnForMultiline: L10n.string("Ctrl+Enter for multiline")
+        case .commandReturn: L10n.string("Always Ctrl+Enter")
+#else
         case .return: L10n.string("Return")
         case .commandReturnForMultiline: L10n.string("⌘Return for multiline")
         case .commandReturn: L10n.string("Always ⌘Return")
+#endif
         }
     }
 

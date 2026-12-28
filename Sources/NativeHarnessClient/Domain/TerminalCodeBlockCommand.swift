@@ -1,9 +1,15 @@
 import Foundation
 
 enum TerminalCodeBlockCommand {
-    static let shellLanguages: Set<String> = ["sh", "bash", "zsh", "shell", "shellscript", "terminal"]
-    static let sessionLanguages: Set<String> = ["console", "shell-session"]
+    private static let unixShells: Set<String> = ["sh", "bash", "zsh", "shell", "shellscript", "terminal"]
+    static let powerShells: Set<String> = ["powershell", "pwsh", "ps1"]
     static let plainLanguages: Set<String> = ["", "text", "plaintext", "txt"]
+    static let sessionLanguages: Set<String> = ["console", "shell-session"]
+#if os(Windows)
+    static let shellLanguages = unixShells.union(powerShells)
+#else
+    static let shellLanguages = unixShells
+#endif
 
     static let commonTools: Set<String> = [
         "aws", "brew", "bun", "bunx", "cargo", "cd", "chmod", "claude", "cp", "curl", "deno", "docker", "gcloud",
@@ -11,17 +17,22 @@ enum TerminalCodeBlockCommand {
         "python3", "rg", "rm", "sed", "ssh", "tar", "uv", "wget", "yarn"
     ]
 
+    static func name(of language: String?) -> String {
+        (language ?? "").split(whereSeparator: \.isWhitespace).first.map { $0.lowercased() } ?? ""
+    }
+
     static func command(language: String?, code: String) -> String? {
-        let language = (language ?? "").split(whereSeparator: \.isWhitespace).first.map { $0.lowercased() } ?? ""
+        let language = name(of: language)
         guard !hasHiddenCharacters(code) else { return nil }
-        let lines = code.components(separatedBy: "\n").map { $0.hasSuffix("\r") ? String($0.dropLast()) : $0 }
+        let lines = code.linesAtLineFeeds.map(\.withoutTrailingReturn)
         let firstLine = lines.first { !$0.trimmingCharacters(in: .whitespaces).isEmpty } ?? ""
         let command: String?
         if sessionLanguages.contains(language) || firstLine.hasPrefix("$ ") {
             guard shellLanguages.contains(language) || sessionLanguages.contains(language)
                     || plainLanguages.contains(language) else { return nil }
             let commands = promptedCommands(lines)
-            if plainLanguages.contains(language), !commands.allSatisfy(readsAsCommand) { return nil }
+            if plainLanguages.contains(language) || powerShells.contains(language),
+               !commands.allSatisfy(readsAsCommand) { return nil }
             command = commands.isEmpty ? nil : commands.joined(separator: "\n")
         } else if shellLanguages.contains(language) {
             command = lines.joined(separator: "\n")

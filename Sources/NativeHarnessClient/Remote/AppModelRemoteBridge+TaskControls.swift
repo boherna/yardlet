@@ -214,7 +214,11 @@ extension AppModelRemoteBridge {
             return .failure(RemoteError(.notAllowed, "/\(name) takes nothing after it"))
         }
         if model.isHeld(session, by: TaskBlocker.holdingOffActions) {
-            return .failure(RemoteError(.busy, "The task is changing on the Mac", reason: .changing))
+            return .failure(RemoteError(.busy, "The task is changing on the \(HostWords.kind)", reason: .changing))
+        }
+        if Self.speaksToTheAgent(name),
+           model.composerDrafts.tasks.existingDraft(for: session.id)?.editState != nil {
+            return .failure(RemoteError(.busy, "A message is being edited on the \(HostWords.kind)", reason: .editing))
         }
         switch model.sendRefusal(for: session) {
         case .heldElsewhere?: return .failure(RemoteError(.busy, "Another app holds this conversation", reason: .otherApp))
@@ -234,7 +238,7 @@ extension AppModelRemoteBridge {
             switch codex {
             case let .skill(name, path):
                 let draft = CodexComposerDraft(inputs: [.text(arguments ?? "", textElements: []), .skill(name: name, path: URL(filePath: path))])
-                Task { await model.submitCodex(draft, action: .automatic, to: session) }
+                Task { await model.submitCodex(draft, action: .automatic, to: session, returning: .queue) }
                 return .success(nil)
             case .fork, .newChat:
                 let point: BranchPoint = codex == .fork ? .latest : .start
@@ -243,9 +247,6 @@ extension AppModelRemoteBridge {
                 }
                 return .success(started.id.uuidString)
             case .compact:
-                if model.composerDrafts.tasks.draft(for: session.id).editState != nil {
-                    return .failure(RemoteError(.busy, "A message is being edited on the Mac", reason: .editing))
-                }
                 if !model.followUps.queue(for: session.id).isEmpty {
                     return .failure(RemoteError(.busy, "Messages wait in the task's queue", reason: .queue))
                 }
@@ -263,11 +264,15 @@ extension AppModelRemoteBridge {
                 return .success(started.id.uuidString)
             }
             let text = ["/\(name)", arguments].compactMap { $0 }.joined(separator: " ")
-            Task { await model.send(HarnessUserInput(text: text), to: session) }
+            Task { await model.send(HarnessUserInput(text: text), to: session, returning: .queue) }
             return .success(nil)
         default:
             return .failure(RemoteError(.notAllowed))
         }
+    }
+
+    static func speaksToTheAgent(_ command: String) -> Bool {
+        !["clear", "fork", "new", "plan-mode"].contains(command) && !command.hasPrefix("service-tier:")
     }
 
     private static func isRunning(_ session: SessionRecord) -> Bool {
@@ -315,10 +320,10 @@ extension AppModelRemoteBridge {
             return RemoteError(.notAllowed, "This message can no longer be edited")
         }
         if model.composerDrafts.tasks.existingDraft(for: session.id)?.editState != nil {
-            return RemoteError(.busy, "A message is being edited on the Mac", reason: .editing)
+            return RemoteError(.busy, "A message is being edited on the \(HostWords.kind)", reason: .editing)
         }
         if model.isHeld(session, by: TaskBlocker.holdingOffActions) {
-            return RemoteError(.busy, "The task is changing on the Mac", reason: .changing)
+            return RemoteError(.busy, "The task is changing on the \(HostWords.kind)", reason: .changing)
         }
         guard model.followUps.queue(for: session.id).isEmpty else {
             return RemoteError(.busy, "Messages wait in the task's queue", reason: .queue)

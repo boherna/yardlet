@@ -220,6 +220,11 @@ final class AgentRun: Identifiable {
     @ObservationIgnored var idleSince: ContinuousClock.Instant?
     @ObservationIgnored var idleExpiry: Task<Void, Never>?
     @ObservationIgnored var recordedForEvaluation = false
+    @ObservationIgnored fileprivate var keptWrite: UUID?
+    @ObservationIgnored fileprivate var isKept = false
+    @ObservationIgnored private(set) var finishes = 0
+    private(set) var hasLetGoOfTranscript = false
+    @ObservationIgnored var leavesOnceKept = false
 
     var isIdle: Bool { idleSince != nil }
 
@@ -314,9 +319,22 @@ final class AgentRun: Identifiable {
         }
         return requests.map { request in
             var request = request
+            request.id = Self.requestID(request.id, of: id)
             request.title = L10n.format("%@: %@", name, request.title)
             return request
         }
+    }
+
+    nonisolated static let requestIDPrefix = "yardlet-agent-request-"
+
+    nonisolated static func requestID(_ providerID: String, of runID: UUID) -> String {
+        "\(requestIDPrefix)\(runID.uuidString):\(providerID)"
+    }
+
+    func providerRequestID(_ requestID: String) -> String? {
+        let prefix = Self.requestID("", of: id)
+        guard requestID.hasPrefix(prefix), pendingRequests.contains(where: { $0.id == requestID }) else { return nil }
+        return String(requestID.dropFirst(prefix.count))
     }
 
     func finishTranscript(_ entries: [TranscriptEntry]) {
@@ -327,6 +345,15 @@ final class AgentRun: Identifiable {
         }
         self.entries = expired
         pendingPermissionEntries = []
+        finishes += 1
+    }
+
+    func letGoOfTranscript() {
+        builder = TranscriptBuilder()
+        entries = []
+        pendingPermissionEntries = []
+        if storedCodexState != nil { codexState = nil }
+        hasLetGoOfTranscript = true
     }
 }
 
@@ -340,18 +367,349 @@ final class SessionToolCenter {
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let madeTasksKey = "Yardlet.sessionTools.depth"
     @ObservationIgnored var runDirectory: URL?
+    @ObservationIgnored var letsGoOfFinishedRuns = false
     let keptRunWriter = StateFileWriter()
     @ObservationIgnored private var pendingRunWrites: [URL: UUID] = [:]
     @ObservationIgnored var waitCeilingOverride: Duration?
     @ObservationIgnored var selfArchiveWaitOverride: Duration?
     @ObservationIgnored var idleAgentRunLifeOverride: Duration?
     @ObservationIgnored var steeredTurnWaitOverride: Duration?
+    struct PendingTurnReport: Codable, Equatable, Sendable {
+        var id: UUID = UUID()
+        var callerTaskID: UUID
+        var armedAt: Date
+        var priorTurnID: String?
+        var requiresTurnAdvance: Bool = false
+        var awaitsNewTurn: Bool = false
+        var messagedCaller: Bool = false
+        var failedBeforeNewTurn: Bool = false
+        var isOld: Bool?
+    }
+
+    struct HeldReply: Codable, Equatable, Sendable {
+        var id: UUID = UUID()
+        var callerTaskID: UUID
+        var senderID: UUID
+        var senderName: String?
+        var body: String
+        var waitsForPerson: Bool?
+        var heldAt: Date?
+    }
+
     @ObservationIgnored private(set) var archivingSelf: Set<UUID> = []
     @ObservationIgnored var reportedToParent: Set<UUID> = []
     @ObservationIgnored var relayedPeerMessages: Set<String> = []
+    @ObservationIgnored var activePersonTurnSessionIDs: Set<UUID> = []
+    @ObservationIgnored private(set) var pendingTurnReports: [UUID: PendingTurnReport] = [:]
+    @ObservationIgnored private(set) var deliveredTurnIDs: [UUID: String] = [:]
+    @ObservationIgnored private var turnEndWatchers: [UUID: (token: UUID, task: Task<Void, Never>)] = [:]
+    @ObservationIgnored private var deliveringTurnReports: Set<UUID> = []
+    @ObservationIgnored private var pendingAgentRunDeliveries: [UUID: Set<UUID>] = [:]
+    @ObservationIgnored private var taskWaiters: [UUID: [UUID: Int]] = [:]
+    @ObservationIgnored private let pendingTurnReportsKey = "Yardlet.sessionTools.pendingTurnReports"
+    @ObservationIgnored private let deliveredTurnIDsKey = "Yardlet.sessionTools.deliveredTurnIDs"
+    @ObservationIgnored private(set) var heldReplies: [HeldReply] = []
+    @ObservationIgnored private var replySenders: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var callersThatTookNoReply = Set<UUID>()
+    @ObservationIgnored private let heldRepliesKey = "Yardlet.sessionTools.heldReplies"
 
     init(defaults: UserDefaults = .yardlet) {
         self.defaults = defaults
+        loadTurnEndReportState()
+        if let data = defaults.data(forKey: heldRepliesKey) {
+            heldReplies = (try? JSONDecoder().decode([HeldReply].self, from: data)) ?? []
+        }
+    }
+
+    func hold(_ reply: HeldReply, now: Date = Date()) {
+        var reply = reply
+        reply.heldAt = now
+        heldReplies.append(reply)
+        persistHeldReplies()
+    }
+
+    func holdUndelivered(_ reply: HeldReply, untilChange: Bool, now: Date = Date()) {
+        var reply = reply
+        reply.heldAt = reply.heldAt ?? now
+        heldReplies.insert(reply, at: 0)
+        if untilChange { callersThatTookNoReply.insert(reply.callerTaskID) }
+        persistHeldReplies()
+    }
+
+    func tookNoReply(_ callerTaskID: UUID) -> Bool { callersThatTookNoReply.contains(callerTaskID) }
+
+    func mayTakeReplies(_ callerTaskID: UUID) -> Bool { callersThatTookNoReply.remove(callerTaskID) != nil }
+
+    func markOldTurnReport(for taskID: UUID) {
+        guard pendingTurnReports[taskID] != nil else { return }
+        pendingTurnReports[taskID]?.isOld = true
+        persistPendingTurnReports()
+    }
+
+    func keepOldRepliesForPerson(now: Date = Date()) {
+        let old = heldReplies.indices.filter { index in
+            heldReplies[index].waitsForPerson != true
+                && heldReplies[index].heldAt.map { now >= $0.addingTimeInterval(RestartResumePolicy.maxAge) } == true
+        }
+        guard !old.isEmpty else { return }
+        for index in old { heldReplies[index].waitsForPerson = true }
+        persistHeldReplies()
+    }
+
+    func nextReply(to callerTaskID: UUID) -> HeldReply? {
+        guard !callersThatTookNoReply.contains(callerTaskID) else { return nil }
+        return heldReplies.first { $0.callerTaskID == callerTaskID && $0.waitsForPerson != true }
+    }
+
+    func releaseReplies(to callerTaskID: UUID) -> Bool {
+        var released = false
+        for index in heldReplies.indices
+            where heldReplies[index].callerTaskID == callerTaskID && heldReplies[index].waitsForPerson == true {
+            heldReplies[index].waitsForPerson = nil
+            released = true
+        }
+        if released { persistHeldReplies() }
+        return released
+    }
+
+    func takeReply(_ id: UUID) -> HeldReply? {
+        guard let index = heldReplies.firstIndex(where: { $0.id == id }) else { return nil }
+        let reply = heldReplies.remove(at: index)
+        persistHeldReplies()
+        return reply
+    }
+
+    func forgetReplies(to callerTaskID: UUID, from senderID: UUID? = nil) {
+        let kept = heldReplies.filter { $0.callerTaskID != callerTaskID || (senderID != nil && $0.senderID != senderID) }
+        guard kept.count != heldReplies.count else { return }
+        heldReplies = kept
+        if !kept.contains(where: { $0.callerTaskID == callerTaskID }) { callersThatTookNoReply.remove(callerTaskID) }
+        persistHeldReplies()
+    }
+
+    private func persistHeldReplies() {
+        if heldReplies.isEmpty {
+            defaults.removeObject(forKey: heldRepliesKey)
+        } else if let data = try? JSONEncoder().encode(heldReplies) {
+            defaults.set(data, forKey: heldRepliesKey)
+        }
+    }
+
+    func isSendingReplies(to callerTaskID: UUID) -> Bool {
+        replySenders[callerTaskID] != nil
+    }
+
+    func setReplySender(_ task: Task<Void, Never>?, to callerTaskID: UUID) {
+        replySenders[callerTaskID] = task
+    }
+
+    func pendingTurnReport(for taskID: UUID) -> PendingTurnReport? {
+        pendingTurnReports[taskID]
+    }
+
+    func armTurnEndReport(for taskID: UUID, callerTaskID: UUID, priorTurnID: String?,
+                          requiresTurnAdvance: Bool, awaitsNewTurn: Bool, armedAt: Date = Date()) {
+        pendingTurnReports[taskID] = PendingTurnReport(
+            callerTaskID: callerTaskID,
+            armedAt: armedAt,
+            priorTurnID: priorTurnID,
+            requiresTurnAdvance: requiresTurnAdvance,
+            awaitsNewTurn: awaitsNewTurn,
+            messagedCaller: false,
+            failedBeforeNewTurn: false
+        )
+        persistPendingTurnReports()
+    }
+
+    func clearReported(from taskID: UUID) {
+        reportedToParent.remove(taskID)
+        if pendingTurnReports[taskID]?.messagedCaller == true {
+            pendingTurnReports[taskID]?.messagedCaller = false
+            persistPendingTurnReports()
+        }
+    }
+
+    func noteReported(from taskID: UUID, to targetID: UUID, isParent: Bool, reachedImmediately: Bool) {
+        if reachedImmediately && isParent {
+            reportedToParent.insert(taskID)
+        }
+        if pendingTurnReports[taskID]?.callerTaskID == targetID {
+            pendingTurnReports[taskID]?.messagedCaller = true
+            persistPendingTurnReports()
+        }
+    }
+
+    func noteNewTurnStarted(in taskID: UUID, priorTurnID: String? = nil) {
+        guard var report = pendingTurnReports[taskID] else { return }
+        var changed = false
+        if report.awaitsNewTurn {
+            report.awaitsNewTurn = false
+            if let priorTurnID { report.priorTurnID = priorTurnID }
+            changed = true
+        }
+        if report.messagedCaller {
+            report.messagedCaller = false
+            changed = true
+        }
+        if report.failedBeforeNewTurn {
+            report.failedBeforeNewTurn = false
+            changed = true
+        }
+        guard changed else { return }
+        pendingTurnReports[taskID] = report
+        persistPendingTurnReports()
+    }
+
+    func noteQueuedFollowUpFailed(in taskID: UUID, currentTurnID: String?) {
+        guard var report = pendingTurnReports[taskID] else { return }
+        report.awaitsNewTurn = false
+        report.failedBeforeNewTurn = true
+        if report.requiresTurnAdvance, let currentTurnID {
+            report.priorTurnID = currentTurnID
+        }
+        pendingTurnReports[taskID] = report
+        persistPendingTurnReports()
+        taskMayHaveSettled?(taskID)
+    }
+
+    func beginAgentRunDelivery(_ runID: UUID, forHost hostTaskID: UUID) {
+        pendingAgentRunDeliveries[hostTaskID, default: []].insert(runID)
+    }
+
+    func endAgentRunDelivery(_ runID: UUID, forHost hostTaskID: UUID) {
+        guard var runs = pendingAgentRunDeliveries[hostTaskID] else { return }
+        runs.remove(runID)
+        pendingAgentRunDeliveries[hostTaskID] = runs.isEmpty ? nil : runs
+    }
+
+    func hasPendingAgentRunDelivery(forHost hostTaskID: UUID) -> Bool {
+        pendingAgentRunDeliveries[hostTaskID]?.isEmpty == false
+    }
+
+    func beginDeliveringTurnReport(for taskID: UUID) -> Bool {
+        deliveringTurnReports.insert(taskID).inserted
+    }
+
+    func endDeliveringTurnReport(for taskID: UUID) {
+        deliveringTurnReports.remove(taskID)
+    }
+
+    func recordDeliveredTurn(_ turnID: String?, for taskID: UUID) {
+        guard let turnID, !turnID.isEmpty, deliveredTurnIDs[taskID] != turnID else { return }
+        deliveredTurnIDs[taskID] = turnID
+        persistDeliveredTurnIDs()
+    }
+
+    func hasDeliveredTurn(_ turnID: String?, for taskID: UUID) -> Bool {
+        guard let turnID, !turnID.isEmpty else { return false }
+        return deliveredTurnIDs[taskID] == turnID
+    }
+
+    func clearDeliveredTurn(for taskID: UUID) {
+        guard deliveredTurnIDs.removeValue(forKey: taskID) != nil else { return }
+        persistDeliveredTurnIDs()
+    }
+
+    func pruneDeliveredTurnIDs(keeping activeIDs: Set<UUID>) {
+        let filtered = deliveredTurnIDs.filter { activeIDs.contains($0.key) }
+        guard filtered.count != deliveredTurnIDs.count else { return }
+        deliveredTurnIDs = filtered
+        persistDeliveredTurnIDs()
+    }
+
+    func clearPendingTurnReport(for taskID: UUID, matching reportID: UUID? = nil, cancelWatcher: Bool = true) {
+        if let reportID, pendingTurnReports[taskID]?.id != reportID { return }
+        let removed = pendingTurnReports.removeValue(forKey: taskID)
+        if removed != nil { persistPendingTurnReports() }
+        if cancelWatcher {
+            turnEndWatchers.removeValue(forKey: taskID)?.task.cancel()
+        }
+        if let callerTaskID = removed?.callerTaskID {
+            taskMayHaveSettled?(callerTaskID)
+        }
+    }
+
+    func cancelPendingTurnReports(forCaller callerTaskID: UUID) {
+        let targets = pendingTurnReports.compactMap { $0.value.callerTaskID == callerTaskID ? $0.key : nil }
+        for taskID in targets {
+            clearPendingTurnReport(for: taskID)
+        }
+    }
+
+    func setTurnEndWatcher(_ task: Task<Void, Never>, token: UUID, for taskID: UUID) {
+        turnEndWatchers.removeValue(forKey: taskID)?.task.cancel()
+        turnEndWatchers[taskID] = (token, task)
+    }
+
+    func clearTurnEndWatcher(for taskID: UUID, token: UUID) {
+        guard turnEndWatchers[taskID]?.token == token else { return }
+        turnEndWatchers.removeValue(forKey: taskID)
+    }
+
+    func hasTurnEndWatcher(for taskID: UUID) -> Bool {
+        turnEndWatchers[taskID] != nil
+    }
+
+    func cancelTurnEndWatchers() {
+        for entry in turnEndWatchers.values { entry.task.cancel() }
+        turnEndWatchers.removeAll()
+        for sender in replySenders.values { sender.cancel() }
+        replySenders.removeAll()
+    }
+
+    func beginWaiting(callerTaskID: UUID, for targetTaskID: UUID) {
+        taskWaiters[targetTaskID, default: [:]][callerTaskID, default: 0] += 1
+    }
+
+    func endWaiting(callerTaskID: UUID, for targetTaskID: UUID) {
+        guard var counts = taskWaiters[targetTaskID], let current = counts[callerTaskID] else { return }
+        if current <= 1 {
+            counts.removeValue(forKey: callerTaskID)
+        } else {
+            counts[callerTaskID] = current - 1
+        }
+        taskWaiters[targetTaskID] = counts.isEmpty ? nil : counts
+    }
+
+    func isCallerWaiting(_ callerTaskID: UUID, for targetTaskID: UUID) -> Bool {
+        (taskWaiters[targetTaskID]?[callerTaskID] ?? 0) > 0
+    }
+
+    private func loadTurnEndReportState() {
+        if let data = defaults.data(forKey: pendingTurnReportsKey),
+           let decoded = try? JSONDecoder().decode([String: PendingTurnReport].self, from: data) {
+            pendingTurnReports = Dictionary(uniqueKeysWithValues: decoded.compactMap { key, value in
+                UUID(uuidString: key).map { ($0, value) }
+            })
+        }
+        if let data = defaults.data(forKey: deliveredTurnIDsKey),
+           let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
+            deliveredTurnIDs = Dictionary(uniqueKeysWithValues: decoded.compactMap { key, value in
+                UUID(uuidString: key).map { ($0, value) }
+            })
+        }
+    }
+
+    private func persistPendingTurnReports() {
+        if pendingTurnReports.isEmpty {
+            defaults.removeObject(forKey: pendingTurnReportsKey)
+            return
+        }
+        let encoded = Dictionary(uniqueKeysWithValues: pendingTurnReports.map { ($0.key.uuidString, $0.value) })
+        if let data = try? JSONEncoder().encode(encoded) {
+            defaults.set(data, forKey: pendingTurnReportsKey)
+        }
+    }
+
+    private func persistDeliveredTurnIDs() {
+        if deliveredTurnIDs.isEmpty {
+            defaults.removeObject(forKey: deliveredTurnIDsKey)
+            return
+        }
+        let encoded = Dictionary(uniqueKeysWithValues: deliveredTurnIDs.map { ($0.key.uuidString, $0.value) })
+        if let data = try? JSONEncoder().encode(encoded) {
+            defaults.set(data, forKey: deliveredTurnIDsKey)
+        }
     }
 
     func beginArchivingSelf(_ taskID: UUID) -> Bool {
@@ -364,6 +722,28 @@ final class SessionToolCenter {
 
     func isArchivingSelf(_ taskID: UUID) -> Bool {
         archivingSelf.contains(taskID)
+    }
+
+    @ObservationIgnored private var answering: Set<String> = []
+
+    func beginAnswering(_ requestID: String, in taskID: UUID) -> Bool {
+        answering.insert("\(taskID.uuidString) \(requestID)").inserted
+    }
+
+    func endAnswering(_ requestID: String, in taskID: UUID) {
+        answering.remove("\(taskID.uuidString) \(requestID)")
+    }
+
+    func hasSettled(_ requestID: String, in taskID: UUID) -> Bool {
+        requestID.hasPrefix(SessionToolApproval.idPrefix) ? approval(requestID) == nil
+            : requestID.hasPrefix(AgentRun.requestIDPrefix) && agentRequest(requestID, in: taskID) == nil
+    }
+
+    func agentRequest(_ requestID: String, in taskID: UUID) -> (run: AgentRun, providerID: String)? {
+        for run in runs(hostedBy: taskID) {
+            if let providerID = run.providerRequestID(requestID) { return (run, providerID) }
+        }
+        return nil
     }
 
     func approvals(for taskID: UUID) -> [SessionToolApproval] {
@@ -580,6 +960,10 @@ final class SessionToolCenter {
         runs.values.compactMap { run in run.idleSince.map { (run, $0) } }.sorted { $0.1 < $1.1 }.map(\.0)
     }
 
+    var hostsOfUnfinishedRuns: Set<UUID> {
+        Set(runs.values.lazy.filter { !$0.state.isFinished }.map(\.hostTaskID))
+    }
+
     func runs(hostedBy taskID: UUID) -> [AgentRun] {
         runs.values.filter { $0.hostTaskID == taskID }.sorted { $0.startedAt < $1.startedAt }
     }
@@ -602,9 +986,30 @@ final class SessionToolCenter {
 
     var allStarted: [UUID] { Array(starters.keys) }
 
+    @ObservationIgnored private var stops: [UUID: Int] = [:]
+
+    func noteStop(of taskID: UUID) { stops[taskID, default: 0] += 1 }
+
+    func stops(of taskID: UUID) -> Int { stops[taskID] ?? 0 }
+
+    @ObservationIgnored private var knownRequests: [UUID: [String]] = [:]
+
+    func newRequests(among ids: [String], in taskID: UUID) -> [String] {
+        let known = knownRequests[taskID] ?? []
+        let new = ids.filter { !known.contains($0) }
+        knownRequests[taskID] = ids.isEmpty ? nil : known.filter(ids.contains) + new
+        return new
+    }
+
+    func newestRequest(among ids: [String], in taskID: UUID) -> String? {
+        let known = knownRequests[taskID] ?? []
+        return ids.last { !known.contains($0) } ?? known.last(where: ids.contains)
+    }
+
     struct QueuedStart {
         let id: UUID
         let callerID: UUID
+        var hostTaskID: UUID?
         let firstMessage: String?
         var laterMessages: [String] = []
         let start: @MainActor (QueuedStart) async -> Void
@@ -645,20 +1050,31 @@ final class SessionToolCenter {
         return true
     }
 
-    func keptQueuedChildren() -> [(id: UUID, callerID: UUID, firstMessage: String, laterMessages: [String])] {
+    struct KeptQueuedChild: Equatable {
+        let id: UUID
+        let callerID: UUID
+        let hostTaskID: UUID?
+        let firstMessage: String
+        let laterMessages: [String]
+    }
+
+    func keptQueuedChildren() -> [KeptQueuedChild] {
         (defaults.array(forKey: queueKey) as? [[String: Any]] ?? []).compactMap { item in
             guard let id = (item["id"] as? String).flatMap(UUID.init(uuidString:)),
                   let caller = (item["caller"] as? String).flatMap(UUID.init(uuidString:)),
                   let first = item["first"] as? String else { return nil }
-            return (id, caller, first, item["later"] as? [String] ?? [])
+            return KeptQueuedChild(id: id, callerID: caller, hostTaskID: (item["host"] as? String).flatMap(UUID.init(uuidString:)),
+                                   firstMessage: first, laterMessages: item["later"] as? [String] ?? [])
         }
     }
 
     private func persistQueue() {
         let kept: [[String: Any]] = queue.compactMap { start in
             guard let first = start.firstMessage else { return nil }
-            return ["id": start.id.uuidString, "caller": start.callerID.uuidString, "first": first,
-                    "later": start.laterMessages]
+            var item: [String: Any] = ["id": start.id.uuidString, "caller": start.callerID.uuidString, "first": first,
+                                       "later": start.laterMessages]
+            if let host = start.hostTaskID { item["host"] = host.uuidString }
+            return item
         }
         if kept.isEmpty { defaults.removeObject(forKey: queueKey) } else { defaults.set(kept, forKey: queueKey) }
     }
@@ -673,11 +1089,24 @@ final class SessionToolCenter {
         defaults.dictionary(forKey: madeTasksKey)?[taskID.uuidString] != nil
     }
 
-    func keptRun(_ id: UUID, hostTaskID: UUID) -> KeptAgentRun? {
-        guard let runDirectory else { return nil }
-        let url = runDirectory.appending(path: hostTaskID.uuidString.lowercased(), directoryHint: .isDirectory)
+    private func keptRunFile(_ id: UUID, hostTaskID: UUID) -> URL? {
+        runDirectory?.appending(path: hostTaskID.uuidString.lowercased(), directoryHint: .isDirectory)
             .appending(path: "\(id.uuidString.lowercased()).json")
+    }
+
+    func keptRun(_ id: UUID, hostTaskID: UUID) -> KeptAgentRun? {
+        guard let url = keptRunFile(id, hostTaskID: hostTaskID) else { return nil }
         if pendingRunWrites[url] != nil { keptRunWriter.flush() }
+        return Self.keptRun(in: url)
+    }
+
+    func readKeptRun(_ id: UUID, hostTaskID: UUID) async -> KeptAgentRun? {
+        guard let url = keptRunFile(id, hostTaskID: hostTaskID) else { return nil }
+        if pendingRunWrites[url] != nil { await keptRunWriter.flushed() }
+        return await Task.detached(priority: .userInitiated) { Self.keptRun(in: url) }.value
+    }
+
+    private nonisolated static func keptRun(in url: URL) -> KeptAgentRun? {
         guard let data = try? Data(contentsOf: url) else { return nil }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -687,36 +1116,62 @@ final class SessionToolCenter {
     func forget(_ taskID: UUID) {
         var stored = defaults.dictionary(forKey: madeTasksKey) ?? [:]
         if stored.removeValue(forKey: taskID.uuidString) != nil { defaults.set(stored, forKey: madeTasksKey) }
+        clearPendingTurnReport(for: taskID)
+        cancelPendingTurnReports(forCaller: taskID)
+        forgetReplies(to: taskID)
+        clearDeliveredTurn(for: taskID)
+        stops[taskID] = nil
+        pendingAgentRunDeliveries.removeValue(forKey: taskID)
         dequeue(taskID)
+        keepRunning { $0.hostTaskID != taskID }
         for run in runs(hostedBy: taskID) {
             dequeue(run.id)
             runs[run.id] = nil
         }
         if let folder = runDirectory?.appending(path: taskID.uuidString.lowercased(), directoryHint: .isDirectory) {
             keptRunWriter.flush()
+            keptRunWriter.giveUp(in: folder)
             try? FileManager.default.removeItem(at: folder)
         }
     }
 
-    func keep(_ run: AgentRun) {
-        guard let runDirectory else { return }
-        let folder = runDirectory.appending(path: run.hostTaskID.uuidString.lowercased(), directoryHint: .isDirectory)
-        let file = folder.appending(path: "\(run.id.uuidString.lowercased()).json")
+    func keep(_ run: AgentRun, codexTurns: [KeptCodexTurn]? = nil) {
+        guard !run.hasLetGoOfTranscript, let file = keptRunFile(run.id, hostTaskID: run.hostTaskID) else { return }
         let record = KeptAgentRun(id: run.id, callerID: run.callerID, harness: run.harness.rawValue,
                                   model: run.model, prompt: run.prompt, workspacePath: run.workspaceURL.path(percentEncoded: false),
                                   startedAt: run.startedAt, state: run.state.word, answer: run.answer,
-                                  entries: run.entries)
+                                  entries: run.entries, codexTurns: codexTurns)
         let writeID = UUID()
         pendingRunWrites[file] = writeID
-        keptRunWriter.write(file, done: { [weak self] _ in
+        run.keptWrite = writeID
+        run.isKept = false
+        keptRunWriter.write(file, done: { [weak self, weak run] saved in
             if self?.pendingRunWrites[file] == writeID { self?.pendingRunWrites[file] = nil }
-        }) { [codexState = run.codexState] in
+            guard saved, let run, run.keptWrite == writeID else { return }
+            run.isKept = true
+            self?.letGo(of: run)
+            if run.leavesOnceKept { self?.runs[run.id] = nil }
+        }) { [codexState = run.codexState, keepsWork = letsGoOfFinishedRuns] in
             var snapshot = record
-            if let codexState { snapshot.entries = CodexTranscriptSnapshotProjection.entries(from: codexState) }
+            if let codexState {
+                snapshot.entries = CodexTranscriptSnapshotProjection.entries(from: codexState)
+                if keepsWork { snapshot.codexTurns = codexState.thread?.turns.map(KeptCodexTurn.init) }
+            }
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             try StateFile.write(encoder.encode(snapshot), to: file, isPrivate: true)
         }
+    }
+
+    func letGoOfRuns(hostedBy taskID: UUID) {
+        for run in runs(hostedBy: taskID) where run.state.isFinished {
+            if run.isKept { runs[run.id] = nil } else { run.leavesOnceKept = true }
+        }
+    }
+
+    func letGo(of run: AgentRun) {
+        guard letsGoOfFinishedRuns, run.isKept, run.state.isFinished, !run.isIdle, !run.hasLetGoOfTranscript else { return }
+        run.letGoOfTranscript()
     }
 
     private nonisolated static let antigravityConversationsName = "antigravity-conversations.json"
@@ -754,20 +1209,61 @@ extension SessionToolCenter {
     }
 
     private static let interruptedKey = "Yardlet.sessionTools.interrupted"
+    private static let runningKey = "Yardlet.sessionTools.running"
+
+    func noteRunning(_ run: AgentRun, now: Date = Date()) {
+        guard !run.isEvaluationJudge, !run.state.isFinished else { return }
+        let noted = InterruptedRun(id: run.id, hostTaskID: run.hostTaskID, interruptedAt: now, tellsCaller: run.notifiesCaller)
+        saveNotes(notes(Self.runningKey).filter { $0.id != run.id } + [noted], under: Self.runningKey)
+        keep(run)
+    }
+
+    func noteEnded(_ id: UUID) {
+        keepRunning { $0.id != id }
+    }
+
+    private func keepRunning(where stays: (InterruptedRun) -> Bool) {
+        let running = notes(Self.runningKey)
+        let left = running.filter(stays)
+        if left.count != running.count { saveNotes(left, under: Self.runningKey) }
+    }
+
+    private func notes(_ key: String) -> [InterruptedRun] {
+        guard let data = defaults.data(forKey: key) else { return [] }
+        return (try? JSONDecoder().decode([InterruptedRun].self, from: data)) ?? []
+    }
+
+    private func saveNotes(_ runs: [InterruptedRun], under key: String) {
+        guard !runs.isEmpty, let data = try? JSONEncoder().encode(runs) else { return defaults.removeObject(forKey: key) }
+        defaults.set(data, forKey: key)
+    }
 
     func noteInterrupted(_ runs: [InterruptedRun]) {
-        guard !runs.isEmpty, let data = try? JSONEncoder().encode(runs) else { return }
-        defaults.set(data, forKey: Self.interruptedKey)
+        guard !runs.isEmpty else { return }
+        let known = Set(runs.map(\.id))
+        saveNotes(notes(Self.interruptedKey).filter { !known.contains($0.id) } + runs, under: Self.interruptedKey)
+    }
+
+    func forgetInterrupted(_ id: UUID) {
+        saveNotes(notes(Self.interruptedKey).filter { $0.id != id }, under: Self.interruptedKey)
     }
 
     func takeInterrupted() -> [InterruptedRun] {
-        defer { defaults.removeObject(forKey: Self.interruptedKey) }
-        guard let data = defaults.data(forKey: Self.interruptedKey) else { return [] }
-        return (try? JSONDecoder().decode([InterruptedRun].self, from: data)) ?? []
+        defer {
+            defaults.removeObject(forKey: Self.interruptedKey)
+            defaults.removeObject(forKey: Self.runningKey)
+        }
+        let quit = notes(Self.interruptedKey)
+        let known = Set(quit.map(\.id))
+        return quit + notes(Self.runningKey).filter { !known.contains($0.id) }
     }
 }
 
 struct KeptAgentRun: Codable, Equatable {
+    static let cutOffStates = Set([AgentRun.State.queued, .starting, .running, .waitingForApproval, .interrupted].map(\.word))
+
+    var wasCutOff: Bool { Self.cutOffStates.contains(state) }
+
     var id: UUID
     var callerID: UUID
     var harness: String
@@ -778,6 +1274,16 @@ struct KeptAgentRun: Codable, Equatable {
     var state: String
     var answer: String?
     var entries: [TranscriptEntry]
+    var codexTurns: [KeptCodexTurn]?
+}
+
+extension [TranscriptEntry] {
+    func permissionState(of requestID: String) -> TranscriptPermissionState? {
+        for entry in reversed() {
+            if case let .permission(request, state) = entry.content, request.id == requestID { return state }
+        }
+        return nil
+    }
 }
 
 extension ConversationPresentation {

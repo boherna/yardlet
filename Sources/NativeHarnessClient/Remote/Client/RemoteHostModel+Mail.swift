@@ -3,19 +3,17 @@ import YardletRemote
 
 extension RemoteHostModel {
     func followHostMail() async {
+        if let state = mailCalendarState, !state.permitted { mailbox.forgetEverything() }
         guard offersHostMail, let state = mailCalendarState, state.mailbox else {
             mailbox.setEnabled(false)
             return
         }
         mailbox.setEnabled(true)
-        guard state.permitted else {
-            mailbox.stopWatching()
-            if !mailbox.accounts.isEmpty { mailbox.setAccounts([]) }
-            return
-        }
+        guard state.permitted else { return }
+        let current = mailCalendarReads
         let answer = await response(to: .mail(action: "accounts", data: nil))
         guard answer.ok, let read = try? RemoteMailWire.decode(RemoteMailWire.Accounts.self, answer.data),
-              mailbox.isEnabled else { return }
+              current == mailCalendarReads, mailbox.isEnabled else { return }
         if read.accounts != mailbox.accounts {
             mailbox.setAccounts(read.accounts.map { account in
                 (account, RemoteMailTransport(accountID: account.id) { [weak self] action, data, files in
@@ -24,6 +22,7 @@ extension RemoteHostModel {
                 })
             })
             await mailbox.refresh()
+            guard current == mailCalendarReads else { return }
         }
         mailbox.startWatching()
     }

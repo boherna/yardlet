@@ -144,6 +144,7 @@ function Finish([string] $result) {
 $summary = [ordered]@{ name = $Name }
 $eventLog = Join-Path $OutDirectory "$Name-events.log"
 $env:YARDLET_QA_EVENT_LOG = $eventLog
+$env:YARDLET_QA_LOG_CONTENTS = '1'
 $standardError = Join-Path $OutDirectory "$Name-stderr.txt"
 $started = Get-Date
 $process = Start-Process -FilePath $Executable -WorkingDirectory (Split-Path $Executable) -PassThru `
@@ -159,13 +160,8 @@ $field = $null
 $deadline = (Get-Date).AddSeconds(30)
 while (-not $field -and (Get-Date) -lt $deadline) {
     $summary.connectTries += 1
-    $chosen = Wait-For { $found = Find-Item $main 'Settings'; if ($found) {
-        if ($summary.connectTries % 2 -eq 0) {
-            $found.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-        } else {
-            Select-Item $found
-        }
-        $true } } 10
+    $chosen = Wait-For { $found = Find-Named $main 'Settings' ([System.Windows.Automation.ControlType]::Button)
+        if ($found) { Select-Item $found; $true } } 10
     if (-not $chosen) { Finish 'no Settings item' }
     [void](Wait-For { Select-Section $main 'Remote' } 5)
     $field = Wait-For { Find-Named $main 'Connection link' ([System.Windows.Automation.ControlType]::Edit) } 4
@@ -217,19 +213,25 @@ $summary.hostWindowKeptOwnSelection = [bool]$found -and -not (Test-Selected $fou
 Start-Sleep -Seconds 1
 Save-Screen 'main-inline-task'
 $button = [System.Windows.Automation.ControlType]::Button
-$summary.inlineReviewButton = [bool](Find-Named $main 'Review' $button)
+$panelButton = Wait-For { Find-Named $main 'Show side panel' $button } 10
+if (-not $panelButton) { Finish 'no side panel button on the inline task' }
+$panelButton.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+if (-not (Wait-For { (Read-Events) -contains 'side panel: new tab' } 10)) { Finish 'the inline task''s side panel did not open' }
 $filesButton = Wait-For { Find-Named $main 'Files' $button } 10
-if (-not $filesButton) { Finish 'no Files button on the inline task' }
+$summary.inlineReviewButton = [bool](Find-Named $main 'Review' $button)
+if (-not $filesButton) { Finish 'no Files in the inline task''s side panel' }
 $filesButton.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
 if (-not (Wait-For { (Read-Events) -contains 'side panel: files' } 10)) { Finish 'the inline task''s Files did not open' }
-$summary.inlineFiles = "$(Wait-For { Read-Events | Where-Object { $_ -like 'files: *' } | Select-Object -Last 1 } 30)"
+$summary.inlineFiles = "$(Wait-For { Read-Events | Where-Object { $_ -match '^files: \d+$' } | Select-Object -Last 1 } 30)"
 Start-Sleep -Seconds 1
 Save-Screen 'main-inline-files'
-$filesButton.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+$closePanel = Wait-For { Find-Named $main 'Close panel' $button } 10
+if ($closePanel) { $closePanel.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() }
 $summary.inlineFilesClosed = [bool](Wait-For { (Read-Events) -contains 'side panel: closed' } 10)
 $mainHome = Wait-For { $found = Find-Item $main 'Home'; if ($found) { Select-Item $found; $true } } 10
 if ($mainHome) {
-    $summary.newTaskHosts = [bool](Wait-For { Find-Named $main 'This PC' ([System.Windows.Automation.ControlType]::Button) } 10)
+    $summary.newTaskHosts = [bool](Wait-For { $item = Find-Named $main 'Computer' ([System.Windows.Automation.ControlType]::Button)
+        $item -and $item.Current.ItemStatus -eq 'This PC' } 10)
     Start-Sleep -Seconds 1
     Save-Screen 'main-new-task-hosts'
 }
@@ -320,7 +322,7 @@ $found = Wait-For { Find-Item $hostWindow $approval } 10
 if (-not $found) { Finish 'no approval task' }
 Select-Item $found
 [void](Wait-For { (Read-Events) -contains "remote showing: $approval" } 10)
-$standing = Wait-For { Find-Named $hostWindow 'Always allow in this project (saved to .claude/settings.local.json)' ([System.Windows.Automation.ControlType]::Button) } 10
+$standing = Wait-For { Find-Named $hostWindow 'Always allow in this project (saved to .claude/settings.local.json)' ([System.Windows.Automation.ControlType]::SplitButton) } 10
 if ($standing) {
     $standing.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
     $summary.standingAsked = [bool](Wait-For { Read-Events | Where-Object { $_ -like 'remote asks: *' } } 10)
@@ -382,13 +384,8 @@ $tries = 0
 $deadline = (Get-Date).AddSeconds(30)
 while (-not $remove -and (Get-Date) -lt $deadline) {
     $tries += 1
-    [void](Wait-For { $found = Find-Item $main 'Settings'; if ($found) {
-        if ($tries % 2 -eq 0) {
-            $found.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-        } else {
-            Select-Item $found
-        }
-        $true } } 10)
+    [void](Wait-For { $found = Find-Named $main 'Settings' ([System.Windows.Automation.ControlType]::Button)
+        if ($found) { Select-Item $found; $true } } 10)
     [void](Wait-For { Select-Section $main 'Remote' } 5)
     $remove = Wait-For { Find-Named $main $removeName ([System.Windows.Automation.ControlType]::Button) } 4
 }
@@ -410,8 +407,8 @@ $closed = Wait-For { -not $UIA::RootElement.FindFirst($Scope::Children, (New-Obj
     (New-Object System.Windows.Automation.PropertyCondition($UIA::NameProperty, $hostName)))))) } 10
 if (-not $closed) { Finish 'host window still open' }
 if (-not (Wait-For { -not (Find-Named $main $removeName ([System.Windows.Automation.ControlType]::Button)) } 15)) { Finish 'host still listed' }
-$summary.connectChosen = [bool](Wait-For { $item = Find-Item $main 'Settings'
-    $item -and $item.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected } 10)
+$summary.connectChosen = [bool](Wait-For { $item = Find-Named $main 'Settings' ([System.Windows.Automation.ControlType]::Button)
+    $item -and $item.Current.ItemStatus -eq 'Selected' } 10)
 if (-not $summary.connectChosen) { Finish 'Settings no longer chosen' }
 $summary.removed = $true
 Save-Screen 'removed'

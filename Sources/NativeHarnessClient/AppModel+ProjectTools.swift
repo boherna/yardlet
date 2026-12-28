@@ -18,15 +18,19 @@ extension AppModel {
         var note: String
     }
 
+    static func toolPath(_ folder: URL) -> String {
+        PathRules.current.nativePath(ProjectSidebarPresentation.normalizedPath(for: folder))
+    }
+
     func listProjects(caller: SessionToolCaller) -> AgentToolResult {
         let shown = projects.visibleGroups(sessions: store.sessions).compactMap(\.project)
         let hidden = caller.externalClient == nil ? projects.projects.filter(\.isHidden) : []
         let counts = Dictionary(grouping: store.sessions.compactMap { project(for: $0)?.id }) { $0 }.mapValues(\.count)
         let entries = (shown + hidden).map { project in
-            let others = project.additionalRoots.map { ProjectSidebarPresentation.normalizedPath(for: $0) }
+            let others = project.additionalRoots.map(Self.toolPath)
             return ProjectToolEntry(
                 projectId: project.id.uuidString, name: project.name,
-                folder: ProjectSidebarPresentation.normalizedPath(for: project.primaryRoot),
+                folder: Self.toolPath(project.primaryRoot),
                 otherFolders: others.isEmpty ? nil : others, tasks: counts[project.id] ?? 0,
                 pinned: project.isPinned ? true : nil, hidden: project.isHidden ? true : nil,
                 containsThisTask: project.id == caller.projectID ? true : nil)
@@ -43,8 +47,10 @@ extension AppModel {
         guard Self.isSessionToolPath(value) else {
             return .error("Nothing was added: folder must be an absolute or ~ path.")
         }
-        guard let folder = Self.sessionToolFolder(value) else {
-            return .error("Nothing was added: no folder at \(value).")
+        let folder: URL
+        switch sessionToolFolder(value, caller: caller) {
+        case let .success(found): folder = found
+        case let .failure(error): return .error("Nothing was added: \(error.message)")
         }
         let existing = projects.project(containingRoot: folder)
         if let existing, !existing.isHidden {
@@ -54,7 +60,7 @@ extension AppModel {
         let title = existing == nil ? L10n.string("Add a project to the sidebar?")
             : L10n.string("Show a hidden project in the sidebar again?")
         let detail = (existing.map { L10n.format("Project: %@", $0.name) + "\n" } ?? "")
-            + L10n.format("Folder: %@", ProjectSidebarPresentation.normalizedPath(for: folder))
+            + L10n.format("Folder: %@", Self.toolPath(folder))
         guard await projectChangeAllowed(title: title, detail: detail, caller: caller) else {
             return Self.projectChangeDeclined(SessionToolCatalog.createProject)
         }
@@ -80,9 +86,21 @@ extension AppModel {
         guard projects.project(id: project.id)?.isHidden == false else {
             return .text("Project \"\(project.name)\" (projectId: \(project.id.uuidString)) is already hidden.")
         }
-        projects.hide(project.id)
+        hide(project)
         return .text("Project \"\(project.name)\" (projectId: \(project.id.uuidString)) is hidden from the sidebar"
             + taskCountWords(project) + ". Its folder, tasks and schedules stay; show_project shows it again.")
+    }
+
+    func removeProject(_ id: UUID) {
+        guard let project = projects.project(id: id) else { return }
+        hide(project)
+        splitWindows.leave(Set(store.sessions.filter { self.project(for: $0)?.id == id }.map(\.id)))
+    }
+
+    private func hide(_ project: Project) {
+        projects.hide(project.id)
+        let draft = composerDrafts.home
+        if draft.projectID == nil, let folder = draft.workspaceURL, project.contains(root: folder) { draft.projectID = project.id }
     }
 
     func showProject(_ arguments: JSONValue, caller: SessionToolCaller) async -> AgentToolResult {
@@ -113,7 +131,7 @@ extension AppModel {
 
     private func projectCardDetail(_ project: Project) -> String {
         L10n.format("Project: %@", project.name) + "\n"
-            + L10n.format("Folder: %@", ProjectSidebarPresentation.normalizedPath(for: project.primaryRoot))
+            + L10n.format("Folder: %@", Self.toolPath(project.primaryRoot))
     }
 
     private static func projectChangeDeclined(_ tool: String) -> AgentToolResult {

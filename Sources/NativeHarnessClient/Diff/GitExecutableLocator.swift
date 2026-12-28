@@ -21,9 +21,17 @@ enum GitExecutableLocator {
         URL(filePath: candidates.first(where: isExecutableFile) ?? fallbackPath)
     }
 
+    static func current(_ url: URL, preferred: () -> URL = { preferredURL() }) -> URL {
+        isMissing(url) ? preferred() : url
+    }
+
+    static func isMissing(_ url: URL) -> Bool {
+        !isExecutableFile(ExecutableLookup.current.nativePath(url))
+    }
+
     static func defaultCandidates() -> [String] {
         #if os(Windows)
-        return windowsCandidates(environment: ProcessInfo.processInfo.environment)
+        return windowsCandidates(environment: RuntimeProcessEnvironment.app)
         #else
         return standardPaths
         #endif
@@ -54,16 +62,27 @@ enum GitExecutableLocator {
         #endif
     }
 
+    static let quietVariables = [
+        "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "", "SSH_ASKPASS_REQUIRE": "never",
+        "GCM_INTERACTIVE": "never"
+    ]
+
     static func environment(for executableURL: URL, overrides: [String: String] = [:]) -> [String: String] {
-        withFileSystemMonitorOff(RuntimeProcessEnvironment.values(executableURL: executableURL, overrides: overrides))
+        withOwnSettings(RuntimeProcessEnvironment.values(executableURL: executableURL,
+                                                         overrides: quietVariables.merging(overrides) { $1 }))
     }
 
-    static func withFileSystemMonitorOff(_ environment: [String: String]) -> [String: String] {
+    static func withOwnSettings(_ environment: [String: String]) -> [String: String] {
         var environment = environment
         let count = max(0, environment["GIT_CONFIG_COUNT"].flatMap(Int.init) ?? 0)
         environment["GIT_CONFIG_KEY_\(count)"] = "core.fsmonitor"
         environment["GIT_CONFIG_VALUE_\(count)"] = "false"
         environment["GIT_CONFIG_COUNT"] = String(count + 1)
+        #if os(Windows)
+        environment["GIT_CONFIG_KEY_\(count + 1)"] = "core.longpaths"
+        environment["GIT_CONFIG_VALUE_\(count + 1)"] = "true"
+        environment["GIT_CONFIG_COUNT"] = String(count + 2)
+        #endif
         return environment
     }
 

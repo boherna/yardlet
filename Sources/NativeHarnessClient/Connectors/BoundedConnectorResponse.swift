@@ -6,7 +6,10 @@ import FoundationNetworking
 struct ConnectorResponseLimit: LocalizedError {
     let maximumBytes: Int
 
-    var errorDescription: String? { "The response exceeds the \(maximumBytes)-byte limit." }
+    var errorDescription: String? {
+        L10n.format("The server's answer is larger than %@, the most Yardlet takes here.",
+                    ByteCountFormatter.string(fromByteCount: Int64(maximumBytes), countStyle: .file))
+    }
 }
 
 extension URLSessionConnectorTransport {
@@ -60,7 +63,7 @@ private final class BoundedConnectorResponse: NSObject, URLSessionDataDelegate, 
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         if let error {
-            completion.finish(throwing: error)
+            completion.finish(throwing: ProxySignIn.named(error))
         } else if let response = task.response as? HTTPURLResponse {
             completion.yield((body, response))
             completion.finish()

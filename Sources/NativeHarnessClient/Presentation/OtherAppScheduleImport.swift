@@ -30,6 +30,11 @@ struct ImportableSchedule: Identifiable, Equatable, Sendable {
         if case let .once(moment) = trigger { return moment > now }
         return true
     }
+
+    func stateText(now: Date) -> String {
+        if case let .once(moment)? = trigger, moment <= now { return L10n.string("Past") }
+        return isEnabled ? L10n.string("On") : L10n.string("Off")
+    }
 }
 
 enum OtherAppScheduleImport {
@@ -68,7 +73,7 @@ enum OtherAppScheduleImport {
     }
 
     static func skillPrompt(_ text: String) -> (name: String?, model: String?, prompt: String) {
-        var lines = text.components(separatedBy: "\n")
+        var lines = text.linesAtLineFeeds.map(\.withoutTrailingReturn)
         var fields: [String: String] = [:]
         if lines.first?.trimmingCharacters(in: .whitespaces) == "---",
            let end = lines.dropFirst().firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == "---" }) {

@@ -86,10 +86,8 @@ enum L10n {
 
     #if os(Windows)
     private static let windowsLocalization: (languages: [String], chosen: String?, words: [String: String]) = {
-        let languages = windowsDisplayLanguages()
-        guard (UserDefaults.standard.array(forKey: AppLanguagePreference.key) ?? []).isEmpty else {
-            return (languages, nil, [:])
-        }
+        let preferred = UserDefaults.yardlet.stringArray(forKey: AppLanguagePreference.key) ?? []
+        let languages = preferred.isEmpty ? windowsDisplayLanguages() : preferred
         let lists = [activeBundle.resourceURL, activeBundle.bundleURL].compactMap { $0 }.map { folder in
             (folder, ((try? FileManager.default.contentsOfDirectory(atPath: folder.path(percentEncoded: false))) ?? [])
                 .filter { $0.hasSuffix(".lproj") }
@@ -98,7 +96,7 @@ enum L10n {
         guard let found = lists.first(where: { !$0.1.isEmpty }) else { return (languages, nil, [:]) }
         let (folder, available) = found
         let chosen = preferredLocalization(from: available, forWindowsLanguages: languages)
-        guard let chosen, chosen != activeBundle.developmentLocalization,
+        guard let chosen, !preferred.isEmpty || chosen != activeBundle.developmentLocalization,
               let data = FileManager.default.contents(
                 atPath: folder.appending(path: "\(chosen).lproj/Localizable.strings").path(percentEncoded: false)),
               let words = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: String]
@@ -111,7 +109,7 @@ enum L10n {
         return "\(localization.chosen ?? "none") (\(localization.words.count) words) from \(localization.languages.joined(separator: ", "))"
     }
 
-    private static func windowsDisplayLanguages() -> [String] {
+    fileprivate static func windowsDisplayLanguages() -> [String] {
         var count: ULONG = 0
         var length: ULONG = 0
         guard GetUserPreferredUILanguages(DWORD(MUI_LANGUAGE_NAME), &count, nil, &length), length > 0 else { return [] }
@@ -183,7 +181,13 @@ enum L10n {
         return keys
     }()
 
-    static var shownLocalization: String? { activeBundle.preferredLocalizations.first }
+    static var shownLocalization: String? {
+        #if os(Windows)
+        windowsLocalization.chosen
+        #else
+        activeBundle.preferredLocalizations.first
+        #endif
+    }
 
     static func localization(preferring languages: [String]) -> String? {
         Bundle.preferredLocalizations(from: activeBundle.localizations, forPreferences: languages).first
@@ -266,9 +270,18 @@ enum L10n {
         return ("en-US", "en-US,en")
     }
 
-    static func format(_ key: String, _ arguments: CVarArg...) -> String {
-        String(
-            format: string(key),
+    private static let showsKorean = shownLocalization?.lowercased().hasPrefix("ko") ?? false
+
+    static func format(_ key: String, _ arguments: CVarArg...) -> String { filled(key, arguments) }
+
+    static func counted(_ count: Int, _ one: String, _ many: String, _ arguments: CVarArg...) -> String {
+        filled(count == 1 ? one : many, [Int64(count)] + arguments)
+    }
+
+    private static func filled(_ key: String, _ arguments: [CVarArg]) -> String {
+        let words = string(key)
+        return String(
+            format: showsKorean ? KoreanParticles.fitted(words, arguments) : words,
             locale: Locale.current,
             arguments: arguments
         )
@@ -307,18 +320,28 @@ enum AppLanguagePreference: String, CaseIterable, Identifiable {
 
     static func stored(in defaults: UserDefaults = .standard,
                        domain: String = Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.processName) -> Self {
-        guard let languages = defaults.persistentDomain(forName: domain)?[key] as? [String], !languages.isEmpty
-        else { return .system }
+#if os(Windows)
+        let stored = defaults.stringArray(forKey: key)
+#else
+        let stored = defaults.persistentDomain(forName: domain)?[key] as? [String]
+#endif
+        guard let languages = stored, !languages.isEmpty else { return .system }
         let codes = availableCases.filter { $0 != .system }.map(\.rawValue)
         return Bundle.preferredLocalizations(from: codes, forPreferences: languages).first
             .flatMap(Self.init(rawValue:)) ?? .system
     }
 
     func changesShownLanguage(in defaults: UserDefaults = .standard) -> Bool {
+#if os(Windows)
+        let languages = self == .system ? L10n.windowsDisplayLanguages() : [rawValue]
+        let next = L10n.preferredLocalization(from: L10n.bundledLocalizations, forWindowsLanguages: languages)
+        return next?.lowercased() != L10n.shownLocalization?.lowercased()
+#else
         let languages = self == .system
             ? defaults.persistentDomain(forName: UserDefaults.globalDomain)?[Self.key] as? [String] ?? Locale.preferredLanguages
             : [rawValue]
         return L10n.localization(preferring: languages) != L10n.shownLocalization
+#endif
     }
 
     static func store(_ preference: Self, in defaults: UserDefaults = .standard) {

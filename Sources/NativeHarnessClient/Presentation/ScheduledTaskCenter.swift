@@ -12,7 +12,12 @@ enum ScheduleStartResult: Equatable, Sendable {
 final class ScheduledTaskCenter {
     private(set) var schedules: [ScheduledTask]
     private(set) var startingIDs: Set<UUID> = []
-    @ObservationIgnored private var startingSlots: [UUID: Date] = [:]
+    private struct Starting {
+        let slot: Date
+        let updatedAt: Date
+    }
+
+    @ObservationIgnored private var startingSlots: [UUID: Starting] = [:]
     private(set) var lastCheck = Date()
     private(set) var continuingByTaskID: [UUID: [ScheduledTask]] = [:]
 
@@ -25,8 +30,11 @@ final class ScheduledTaskCenter {
     @ObservationIgnored var calendar: () -> Calendar = { Calendar.autoupdatingCurrent }
     @ObservationIgnored var start: ((ScheduledTask, ScheduledTaskRun.Trigger, Date?) async -> ScheduleStartResult)?
     @ObservationIgnored var busyReason: ((ScheduledTask) -> ScheduledTaskRun.SkipReason?)?
+    @ObservationIgnored var waitReason: ((ScheduledTask) async -> ScheduleWait.Reason?)?
     @ObservationIgnored var turnsChanged: (() -> Void)?
+    @ObservationIgnored var browserProfiles: BrowserTaskProfiles?
     @ObservationIgnored var checkInterval: Duration = .seconds(60)
+    @ObservationIgnored var settlingAfterWake: Duration = .seconds(15)
 
     @ObservationIgnored private let repository: any ScheduledTaskRepository
     private struct RunningTurn {
@@ -34,17 +42,46 @@ final class ScheduledTaskCenter {
         let start: Date
         var runID: UUID?
         var endedAt: Date?
+        var ending: ScheduledTaskRun.Ending?
     }
 
     @ObservationIgnored private var runningTurns: [UUID: RunningTurn] = [:]
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var sleeper: Task<Void, Never>?
+    @ObservationIgnored private var isUnread = false
+    @ObservationIgnored private var isAsleep = false
+    @ObservationIgnored private var looksAgain = false
+    @ObservationIgnored private var settlesUntil: ContinuousClock.Instant?
 
     init(repository: any ScheduledTaskRepository = InMemoryScheduledTaskRepository()) {
         self.repository = repository
-        schedules = repository.load()?.schedules ?? []
+        let read = Result { try repository.load()?.schedules ?? [] }
+        schedules = (try? read.get()) ?? []
         ScheduleNameDirectory.shared.update(schedules)
         indexContinuing()
+        if case .failure = read {
+            isUnread = true
+            takeSavedLater()
+        }
+    }
+
+    private func takeSavedLater() {
+        let repository = repository
+        Task { [weak self] in
+            await repository.waitUntilReadable()
+            self?.takeSaved()
+        }
+    }
+
+    private func takeSaved() {
+        guard isUnread else { return }
+        guard let saved = try? Result(catching: { try repository.load()?.schedules ?? [] }).get() else {
+            return takeSavedLater()
+        }
+        isUnread = false
+        let added = schedules
+        schedules = saved + added
+        if added.isEmpty { schedulesChanged() } else { persist() }
     }
 
     func isRunningScheduledTurn(in taskID: UUID) -> Bool {
@@ -105,19 +142,22 @@ final class ScheduledTaskCenter {
     }
 
     @discardableResult
-    func turnEnded(in taskID: UUID, at date: Date) -> Bool {
+    func turnEnded(in taskID: UUID, at date: Date, as ending: ScheduledTaskRun.Ending? = nil) -> Bool {
         guard var turn = runningTurns[taskID], turn.endedAt == nil else { return false }
         guard let runID = turn.runID else {
             turn.endedAt = date
+            turn.ending = ending
             runningTurns[taskID] = turn
             turnsChanged?()
             return true
         }
         runningTurns[taskID] = nil
-        guard let index = schedules.firstIndex(where: { $0.state.runs.contains { $0.id == runID } }),
-              let run = schedules[index].state.runs.firstIndex(where: { $0.id == runID }) else { return false }
-        schedules[index].state.runs[run].endedAt = date
-        persist()
+        if let index = schedules.firstIndex(where: { $0.state.runs.contains { $0.id == runID } }),
+           let run = schedules[index].state.runs.firstIndex(where: { $0.id == runID }) {
+            schedules[index].state.runs[run].endedAt = date
+            schedules[index].state.runs[run].ending = ending
+            persist()
+        }
         turnsChanged?()
         return true
     }
@@ -200,42 +240,79 @@ final class ScheduledTaskCenter {
         let now = now()
         let calendar = calendar()
         lastCheck = now
+        looksAgain = false
+        if isAsleep { computerWoke() }
         for schedule in schedules where !startingIDs.contains(schedule.id) {
             guard !Task.isCancelled else { return }
             switch ScheduleRunPolicy.decide(schedule, now: now, calendar: calendar) {
             case .wait:
-                continue
+                setWait(nil, for: schedule.id)
             case let .expire(slot):
                 replace(ScheduleRunPolicy.expire(schedule, slot: slot))
-            case let .run(slot, trigger):
-                await execute(schedule, slot: slot, trigger: trigger)
+            case .run:
+                await runWhenReachable(schedule, calendar: calendar)
             }
         }
     }
 
-    private func execute(_ schedule: ScheduledTask, slot: Date?, trigger: ScheduledTaskRun.Trigger) async {
-        if let reason = busyReason?(schedule) {
-            if let slot, schedule.destination.mode == .continueTask, reason == .targetBusy {
-                guard !schedule.state.runs.contains(where: { $0.outcome == .deferred }) else { return }
-                if now() < ScheduleRunPolicy.deferralDeadline(of: schedule, slot: slot, calendar: calendar()) {
-                    record(ScheduledTaskRun(slot: slot, at: now(), trigger: trigger, outcome: .deferred), for: schedule.id)
-                    return
-                }
-                if case .once = schedule.trigger {
-                    record(ScheduledTaskRun(slot: slot, at: now(), trigger: trigger, outcome: .expired), for: schedule.id)
-                    if let current = self.schedule(id: schedule.id) {
-                        replace(ScheduleRunPolicy.expire(current, slot: slot))
-                    }
-                    return
-                }
+    private func runWhenReachable(_ due: ScheduledTask, calendar: Calendar) async {
+        var asked = due
+        while true {
+            let reason = settlingLeft == nil ? await waitReason?(asked) : .network
+            guard !Task.isCancelled, let current = schedule(id: asked.id) else { return }
+            guard case let .run(slot, trigger) = ScheduleRunPolicy.decide(current, now: now(), calendar: calendar) else {
+                return setWait(nil, for: asked.id)
             }
-            record(ScheduledTaskRun(slot: slot, at: now(), trigger: trigger, outcome: .skipped, skipReason: reason),
-                   for: schedule.id)
-            return
+            guard current.updatedAt == asked.updatedAt else {
+                asked = current
+                continue
+            }
+            setWait(reason, for: asked.id)
+            guard reason == nil, !startingIDs.contains(asked.id), let ready = schedule(id: asked.id) else { return }
+            return await execute(ready, slot: slot, trigger: trigger)
         }
+    }
+
+    private func setWait(_ reason: ScheduleWait.Reason?, for id: UUID) {
+        guard var current = schedule(id: id), current.state.wait?.reason != reason else { return }
+        current.state.wait = reason.map { ScheduleWait(reason: $0, since: now()) }
+        replace(current)
+    }
+
+    private var settlingLeft: Duration? {
+        settlesUntil.map { ContinuousClock.now.duration(to: $0) }.flatMap { $0 > .zero ? $0 : nil }
+    }
+
+    func computerSleeps() {
+        isAsleep = true
+    }
+
+    func computerWoke() {
+        isAsleep = false
+        settlesUntil = .now + settlingAfterWake
+        for schedule in schedules { setWait(nil, for: schedule.id) }
+        sleeper?.cancel()
+    }
+
+    func networkChanged() {
+        if schedules.contains(where: { $0.state.wait != nil }) { sleeper?.cancel() }
+    }
+
+    func taskMayBeFree(_ id: UUID) {
+        guard schedules(continuing: id).contains(where: { $0.isEnabled && Self.waitsForItsTask($0) }) else { return }
+        looksAgain = true
+        sleeper?.cancel()
+    }
+
+    private static func waitsForItsTask(_ schedule: ScheduledTask) -> Bool {
+        schedule.state.runs.contains { $0.outcome == .deferred }
+    }
+
+    private func execute(_ schedule: ScheduledTask, slot: Date?, trigger: ScheduledTaskRun.Trigger) async {
+        if let reason = busyReason?(schedule) { return holdOff(schedule, slot: slot, trigger: trigger, reason: reason) }
         guard let start else { return }
         startingIDs.insert(schedule.id)
-        startingSlots[schedule.id] = slot
+        startingSlots[schedule.id] = slot.map { Starting(slot: $0, updatedAt: schedule.updatedAt) }
         let at = now()
         let result = await start(schedule, trigger, slot)
         startingSlots[schedule.id] = nil
@@ -247,6 +324,7 @@ final class ScheduledTaskCenter {
             if let turn = runningTurns[taskID], turn.scheduleID == schedule.id, turn.runID == nil {
                 if let ended = turn.endedAt {
                     run.endedAt = ended
+                    run.ending = turn.ending
                     runningTurns[taskID] = nil
                 } else {
                     runningTurns[taskID]?.runID = run.id
@@ -257,15 +335,54 @@ final class ScheduledTaskCenter {
             record(ScheduledTaskRun(slot: slot, at: at, trigger: trigger, outcome: .failed, failure: message,
                                     taskID: taskID), for: schedule.id)
         case .cancelled:
-            break
+            guard !Task.isCancelled, let current = self.schedule(id: schedule.id), current.updatedAt == schedule.updatedAt,
+                  let reason = busyReason?(current) else { return }
+            holdOff(current, slot: slot, trigger: trigger, reason: reason)
         }
     }
 
-    func claimStartingSlot(of id: UUID) {
-        guard let slot = startingSlots.removeValue(forKey: id), var current = schedule(id: id) else { return }
+    private func holdOff(_ schedule: ScheduledTask, slot: Date?, trigger: ScheduledTaskRun.Trigger,
+                         reason: ScheduledTaskRun.SkipReason) {
+        if let slot, schedule.destination.mode == .continueTask, reason == .targetBusy {
+            guard !schedule.state.runs.contains(where: { $0.outcome == .deferred }) else { return }
+            if now() < ScheduleRunPolicy.deferralDeadline(of: schedule, slot: slot, calendar: calendar()) {
+                record(ScheduledTaskRun(slot: slot, at: now(), trigger: trigger, outcome: .deferred), for: schedule.id)
+                return
+            }
+            if case .once = schedule.trigger {
+                record(ScheduledTaskRun(slot: slot, at: now(), trigger: trigger, outcome: .expired), for: schedule.id)
+                if let current = self.schedule(id: schedule.id) {
+                    replace(ScheduleRunPolicy.expire(current, slot: slot))
+                }
+                return
+            }
+        }
+        record(ScheduledTaskRun(slot: slot, at: now(), trigger: trigger, outcome: .skipped, skipReason: reason),
+               for: schedule.id)
+    }
+
+    func claimStartingSlot(of id: UUID) async -> Bool {
+        guard var current = schedule(id: id) else { return false }
+        let starting = startingSlots.removeValue(forKey: id)
+        guard busyReason?(current) == nil else { return false }
+        guard let starting else { return true }
+        guard current.updatedAt == starting.updatedAt else { return false }
+        let slot = starting.slot
+        let unclaimed = current.state
         current.state.lastSlot = max(current.state.lastSlot ?? slot, slot)
+        current.state.wait = nil
         current.state.runs.removeAll { $0.outcome == .deferred && $0.slot == slot }
         replace(current)
+        await repository.settle()
+        guard var kept = schedule(id: id) else { return false }
+        guard Task.isCancelled || kept.updatedAt != starting.updatedAt || busyReason?(kept) != nil else { return true }
+        if kept.state == current.state {
+            let isEnabled = kept.isEnabled
+            kept.state = unclaimed
+            kept.isEnabled = true
+            replace(ScheduleRunPolicy.setEnabled(isEnabled, kept, now: kept.updatedAt))
+        }
+        return false
     }
 
     private func record(_ run: ScheduledTaskRun, for id: UUID) {
@@ -280,7 +397,11 @@ final class ScheduledTaskCenter {
     }
 
     private func persist() {
-        repository.save(ScheduleSnapshot(schedules: schedules))
+        if !isUnread { repository.save(ScheduleSnapshot(schedules: schedules)) }
+        schedulesChanged()
+    }
+
+    private func schedulesChanged() {
         ScheduleNameDirectory.shared.update(schedules)
         indexContinuing()
         sleeper?.cancel()
@@ -315,13 +436,16 @@ final class ScheduledTaskCenter {
         sleeper?.cancel()
     }
 
-    private func delayUntilNextLook() -> Duration {
+    func delayUntilNextLook() -> Duration {
+        guard !looksAgain else { return .milliseconds(10) }
         let now = now()
         let calendar = calendar()
-        let next = schedules.compactMap { ScheduleRunPolicy.nextRun(of: $0, now: now, calendar: calendar) }.min()
-        guard let next else { return checkInterval }
+        let longest = min(checkInterval, settlingLeft.map { $0 + .milliseconds(100) } ?? checkInterval)
+        let next = schedules.filter { $0.state.wait == nil }
+            .compactMap { ScheduleRunPolicy.nextLook(at: $0, now: now, calendar: calendar) }.min()
+        guard let next else { return longest }
         let seconds = max(1, next.timeIntervalSince(now) + 1)
-        return min(checkInterval, .milliseconds(Int(seconds * 1_000)))
+        return min(longest, .milliseconds(Int(seconds * 1_000)))
     }
 
     private func sleep(for delay: Duration) async {

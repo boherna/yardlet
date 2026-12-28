@@ -20,15 +20,17 @@ on:
       - '!Sources/NativeHarnessClient/Platform/Linux/**'
       - '!Sources/NativeHarnessClient/Platform/POSIX/**'
       - '!Sources/NativeHarnessClient/NativeHarnessClientApp.swift'
-      - '!Sources/NativeHarnessClient/Resources/Mermaid/**'
       - '!Sources/NativeHarnessClient/Platform/Portable/PortableProcesses.swift'
       - '!Sources/NativeHarnessClient/Platform/Portable/PortableRemoteHost.swift'
       - '!Sources/NativeHarnessClient/Platform/Portable/PortableNotifications.swift'
       - '!Sources/NativeHarnessClient/Platform/Portable/PortableAccounts.swift'
       - '!Sources/NativeHarnessClient/Platform/Portable/PortableScopedFiles.swift'
+      - '!Sources/NativeHarnessClient/Platform/Portable/PortableShell.swift'
+      - '!Sources/NativeHarnessClient/Platform/Portable/PortableTerminalSession.swift'
       - '!Sources/NativeHarnessClient/Platform/Portable/PortableWorkspaceFileReplacement.swift'
       - 'Sources/CSQLiteWindows/**'
       - 'Sources/YardletAgentTools/**'
+      - 'Sources/YardletMCP/**'
       - 'Sources/YardletRemote/**'
       - '!Sources/YardletRemote/RemoteSecureListener.swift'
       - 'Sources/YardletRemoteFixture/**'
@@ -85,7 +87,7 @@ jobs:
     needs: tested-in-pull-request
     if: ${{ !cancelled() && needs.tested-in-pull-request.outputs.passed != 'true' && (github.event_name != 'pull_request' || !startsWith(github.head_ref, 'windows-')) }}
     runs-on: windows-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     steps:
       - name: Allow long paths
         run: git config --global core.longpaths true
@@ -121,15 +123,19 @@ jobs:
         run: python -I scripts/source-times.py Windows/Bindings/Generated
       # Swift 6.4.1's build sometimes stops while it plans on a Windows runner: it waits for the clang processes that
       # report the compiler's macros (`clang -v -E -dM`), and they wait for it to read their output. A rerun plans
-      # as usual, so each build step ends at a limit well above its usual time (about 30 minutes here, one minute for
-      # the fixture host) rather than at the job's two hours.
+      # as usual, so each build step ends at a limit well above its usual time (about 50 minutes here, one minute for
+      # the fixture host) rather than at the job's three hours.
       - name: Build
-        timeout-minutes: 50
+        timeout-minutes: 100
         shell: pwsh
         run: |
           $started = Get-Date
           swift build -c release --product NativeHarnessClient --force-resolved-versions 2>&1 | Tee-Object -FilePath build.log
           $code = $LASTEXITCODE
+          if ($code -eq 0) {
+            swift build -c release --product yardlet-mcp --force-resolved-versions 2>&1 | Tee-Object -FilePath build.log -Append
+            $code = $LASTEXITCODE
+          }
           "BUILD_SECONDS=$([math]::Round(((Get-Date) - $started).TotalSeconds))" | Add-Content $env:GITHUB_ENV
           if ($code -eq 0) { "APP_BIN=$(swift build -c release --show-bin-path)" | Add-Content $env:GITHUB_ENV }
           exit $code
@@ -139,6 +145,11 @@ jobs:
       - name: Open the app
         shell: powershell
         run: Windows/scripts/check-window.ps1 -Executable "$env:APP_BIN\NativeHarnessClient.exe" -Name app -OutDirectory window-check
+      # The browser host with pages of its own: a page out of sight drawn and clicked, windows, questions, a download, a
+      # page that fails, one that crashes, profiles, and the browser ended and started again.
+      - name: Open pages in the app's browser
+        shell: pwsh
+        run: Windows/scripts/check-browser.ps1 -Executable "$env:APP_BIN\NativeHarnessClient.exe" -OutDirectory window-check
       # Its limit is the one the Build step explains.
       - name: Build the fixture host
         timeout-minutes: 10
@@ -216,13 +227,14 @@ jobs:
         run: |
           $out = New-Item -ItemType Directory -Force windows-app-bin
           Get-ChildItem $env:APP_BIN -File |
-            Where-Object { $_.Name -eq 'NativeHarnessClient.exe' -or $_.Extension -in '.dll', '.pri', '.winmd' } |
+            Where-Object { $_.Name -in 'NativeHarnessClient.exe', 'yardlet-mcp.exe' -or $_.Extension -in '.dll', '.pri', '.winmd' } |
             Copy-Item -Destination $out
           Get-ChildItem $env:APP_BIN -Directory | Where-Object Name -match 'resources|bundle|^WindowsAppRuntime$' |
             Copy-Item -Destination $out -Recurse
           $runtime = Get-ChildItem "$env:LOCALAPPDATA\Programs\Swift\Runtimes\*\usr\bin" -Directory | Select-Object -First 1
           Copy-Item "$runtime\*.dll" $out
           Windows/scripts/place-relay.ps1 -Destination $out
+          Windows/scripts/place-sign-ins.ps1 -Destination $out
           Get-ChildItem $out -Recurse -File | Measure-Object -Property Length -Sum | ForEach-Object { "$($_.Count) files, $([math]::Round($_.Sum / 1MB, 1)) MB" }
           Get-ChildItem $out -Directory | ForEach-Object { "folder: $($_.Name)" }
       # The first launch uses the shipped MSIX packages. Exercise the same build after a servicing update.
@@ -283,7 +295,7 @@ jobs:
     name: Keep main's release build
     if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/'))
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 150
     steps:
       - name: Allow long paths
         run: git config --global core.longpaths true
@@ -314,10 +326,12 @@ jobs:
         run: python -I scripts/source-times.py Windows/Bindings/Generated
       # The two builds the job above makes, in its order; its limits are the ones it explains.
       - name: Build
-        timeout-minutes: 60
+        timeout-minutes: 110
         shell: pwsh
         run: |
           swift build -c release --product NativeHarnessClient --force-resolved-versions
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          swift build -c release --product yardlet-mcp --force-resolved-versions
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           swift build -c release --product yardlet-remote-fixture --force-resolved-versions
           exit $LASTEXITCODE

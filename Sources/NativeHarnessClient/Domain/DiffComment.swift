@@ -177,4 +177,14 @@ extension DiffComment {
     static func countTitle(_ count: Int) -> String {
         count == 1 ? L10n.string("1 attached comment") : L10n.format("%lld attached comments", count)
     }
+
+    static func help(_ comments: [DiffComment]) -> String {
+        comments.map { $0.summary(limit: 160) }.joined(separator: "\n")
+    }
+
+    func summary(limit: Int) -> String {
+        let words = body.split(whereSeparator: \.isNewline).joined(separator: " ")
+        let snippet = words.count > limit ? String(words.prefix(limit - 1)) + "…" : words
+        return "\(path):\(linesLabel) — \(snippet)"
+    }
 }

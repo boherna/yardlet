@@ -15,6 +15,19 @@ open class XamlApplication: Application, IXamlMetadataProvider {
         super.init()
     }
 
+    @MainActor public static var keyDown: (@MainActor (MSG) -> Bool)?
+    @MainActor public static var turned: (@MainActor (_ busy: Bool) -> Void)?
+
+    @MainActor private static var isRunningMainQueue = false
+
+    @MainActor
+    public static func runMainQueue() {
+        guard !isRunningMainQueue else { return }
+        isRunningMainQueue = true
+        defer { isRunningMainQueue = false }
+        _dispatch_main_queue_callback_4CF(nil)
+    }
+
     open class func willStart() {}
 
     open func launched() {}
@@ -91,23 +104,38 @@ open class XamlApplication: Application, IXamlMetadataProvider {
         return unsafeBitCast(address, to: PreTranslate.self)
     }()
 
+    @MainActor
+    private static func takesKey(_ message: MSG) -> Bool {
+        guard let keyDown, message.message == UINT(WM_KEYDOWN) || message.message == UINT(WM_SYSKEYDOWN) else { return false }
+        return keyDown(message)
+    }
+
+    private static let longestMessageRun: ULONGLONG = 50
+
+    @MainActor
     private static func runMessageLoop() -> Int32 {
         var mainQueue: HANDLE? = _dispatch_get_main_queue_handle_4CF()
         var message = MSG()
         while true {
+            var mainQueueRan = GetTickCount64()
             while PeekMessageW(&message, nil, 0, 0, UINT(PM_REMOVE)) {
                 if message.message == UINT(WM_QUIT) { return Int32(message.wParam) }
-                if !(preTranslate?(&message) ?? false) {
+                if !takesKey(message), !(preTranslate?(&message) ?? false) {
                     TranslateMessage(&message)
                     DispatchMessageW(&message)
                 }
+                guard let mainQueue, GetTickCount64() - mainQueueRan >= longestMessageRun else { continue }
+                if WaitForSingleObject(mainQueue, 0) == 0 { runMainQueue() }
+                mainQueueRan = GetTickCount64()
             }
             let next = RunLoop.main.limitDate(forMode: .default)
             let timeout = next.map { DWORD(max(0, min($0.timeIntervalSinceNow * 1000, 3_600_000))) } ?? DWORD(INFINITE)
+            turned?(false)
             let woken = MsgWaitForMultipleObjectsEx(mainQueue == nil ? 0 : 1, &mainQueue, timeout, DWORD(QS_ALLINPUT),
                                                     DWORD(MWMO_INPUTAVAILABLE))
+            turned?(true)
             if mainQueue != nil, woken == 0 {
-                _dispatch_main_queue_callback_4CF(nil)
+                runMainQueue()
             }
         }
     }

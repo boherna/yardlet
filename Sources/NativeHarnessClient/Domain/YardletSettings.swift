@@ -160,6 +160,9 @@ struct YardletSettingsContext {
     var hasConnectors = false
     var hasUsage = false
     var lidHelper: LidSleepHelper?
+#if os(Windows)
+    var updateChecks: YardletSettingSwitch?
+#endif
     var launchAtLogin: LaunchAtLogin?
 }
 
@@ -229,7 +232,7 @@ struct YardletSetting: Identifiable {
     }
 
     func isShown(in context: YardletSettingsContext) -> Bool {
-        guard offered?(context) ?? true else { return false }
+        guard !YardletSettingCatalog.withoutEffectHere.contains(id), offered?(context) ?? true else { return false }
         if case let .app(read, _) = storage, read(context) == nil { return false }
         guard let parent = shownWhileOn else { return true }
         return YardletSettingCatalog.setting(parent)?.value(in: context) == Self.on
@@ -292,10 +295,20 @@ extension YardletSetting {
                       }),
         keywords: "locale, Korean, English")
 
+#if os(Windows)
+    private static let showInMenuBarWords = (
+        title: "Show in notification area",
+        detail: "Lists running, unread and recent tasks and your usage. Closing the window keeps Yardlet and its tasks running there.",
+        control: "Show in notification area")
+#else
+    private static let showInMenuBarWords = (
+        title: "Show in menu bar", detail: "Lists running, unread and recent tasks and your usage from the menu bar.",
+        control: "Show Yardlet in the menu bar")
+#endif
+
     static let showInMenuBar = YardletSetting(
-        id: "show_in_menu_bar", section: .general, generalGroup: .app, symbol: "menubar.rectangle", title: L10n.string("Show in menu bar"),
-        detail: L10n.string("Lists running, unread and recent tasks and your usage from the menu bar."),
-        controlLabel: L10n.string("Show Yardlet in the menu bar"),
+        id: "show_in_menu_bar", section: .general, generalGroup: .app, symbol: "menubar.rectangle", title: L10n.string(showInMenuBarWords.title),
+        detail: L10n.string(showInMenuBarWords.detail), controlLabel: L10n.string(showInMenuBarWords.control),
         values: .onOff, storage: .flag(key: MenuBarPreference.key, defaultValue: true),
         keywords: "status bar, menu bar icon, tray")
 
@@ -339,9 +352,15 @@ extension YardletSetting {
         asksEveryTime: true,
         keywords: "browser control, web, browser tools")
 
+#if os(Windows)
+    private static let shareTerminalDetail = "Agents can read a task's terminal tabs but can't type in them."
+#else
+    private static let shareTerminalDetail = "Agents can read a task's terminal tabs but can't type in them. ⌘⇧L attaches a terminal selection to your message."
+#endif
+
     static let shareTerminal = YardletSetting(
         id: "share_terminal", section: .general, generalGroup: .terminal, symbol: "terminal", title: L10n.string("Share the terminal with agents"),
-        detail: L10n.string("Agents can read a task's terminal tabs but can't type in them. ⌘⇧L attaches a terminal selection to your message."),
+        detail: L10n.string(shareTerminalDetail),
         values: .onOff, storage: .flag(key: TerminalSharingPreference.key, defaultValue: true), asksEveryTime: true,
         keywords: "terminal, shell, agents read the terminal")
 
@@ -358,10 +377,9 @@ extension YardletSetting {
         values: .onOff,
         storage: appSwitch({ $0.vault?.hidesCredentials }, { context, hides in
             guard let vault = context.vault, vault.isAllowedBuild else {
-                return L10n.string("Always on in a build that is not team-signed.")
+                return HostWords.keyHidingFixed
             }
-            await vault.setHidesCredentials(hides)
-            return nil
+            return await vault.setHidesCredentials(hides)
         }),
         asksEveryTime: true,
         keywords: "secrets, API key, token, privacy, redact, mask")
@@ -371,14 +389,6 @@ extension YardletSetting {
         detail: L10n.string("Shows the server's localhost address beside the task's title."),
         values: .onOff, storage: .flag(key: TaskServersPreference.key, defaultValue: true),
         keywords: "localhost, port, dev server")
-
-    static let keepCookies = YardletSetting(
-        id: "keep_cookies", section: .browser, symbol: "person.2.badge.key", title: L10n.string("Keep cookies"),
-        detail: L10n.string("Tasks share your sign-ins. A task whose agent signs in to a site itself keeps that sign-in to itself. Sign-ins saved in the password manager work in every task"),
-        values: choices(BrowserTaskProfiles.Storage.self, title: \.title),
-        storage: .choice(key: BrowserTaskProfiles.storageKey, defaultValue: BrowserTaskProfiles.Storage.perTask.rawValue),
-        asksEveryTime: true,
-        keywords: "cookies, sign-ins, sessions, share logins")
 
     static let searchSuggestions = YardletSetting(
         id: "search_suggestions", section: .browser, symbol: "magnifyingglass",
@@ -408,10 +418,16 @@ extension YardletSetting {
         values: .onOff, storage: .flag(key: RestartResumePreference.key, defaultValue: true),
         keywords: "resume, restart, quit, update")
 
+#if os(Windows)
+    private static let keepScreenUnlockedDetail = "Yardlet already keeps this computer from sleeping while a task works. Turn this on to keep the display on and unlocked too."
+#else
+    private static let keepScreenUnlockedDetail = "Yardlet already keeps your Mac from sleeping while a task works. Turn this on to keep the display awake and unlocked too, so computer use keeps working."
+#endif
+
     static let keepScreenUnlocked = YardletSetting(
         id: "keep_screen_unlocked", section: .general, generalGroup: .tasks, symbol: "lock.open.display",
         title: L10n.string("Keep the screen unlocked while tasks work"),
-        detail: L10n.string("Yardlet already keeps your Mac from sleeping while a task works. Turn this on to keep the display awake and unlocked too, so computer use keeps working."),
+        detail: L10n.string(keepScreenUnlockedDetail),
         values: .onOff, storage: .flag(key: KeepScreenAwakePreference.key, defaultValue: false), asksEveryTime: true,
         keywords: "lock screen, sleep, display, awake")
 
@@ -504,6 +520,18 @@ extension YardletSetting {
         values: choices(PullRequestAutoFixPrompt.self, title: \.title),
         storage: .choice(key: PullRequestAutoFixPrompt.preferenceKey, defaultValue: PullRequestAutoFixPrompt.ask.rawValue),
         keywords: "pull request, PR, checks, GitHub Actions, CI")
+
+#if os(Windows)
+    static let checkForUpdates = YardletSetting(
+        id: "check_for_updates", section: .general, generalGroup: .app, symbol: "arrow.down.circle",
+        title: L10n.string("Automatically check for updates"),
+        values: .onOff,
+        storage: appSwitch({ $0.updateChecks?.get() }, { context, checks in
+            context.updateChecks?.set(checks)
+            return nil
+        }),
+        keywords: "update Yardlet, new version")
+#endif
 }
 
 extension YardletSetting {
@@ -579,7 +607,7 @@ extension YardletSetting {
         detail: L10n.string("Plays with Yardlet's notifications."),
         values: .choices([Choice(value: NotificationSound.standard, title: L10n.string("Default")),
                           Choice(value: NotificationSound.none, title: L10n.string("None"))]
-            + NotificationSound.systemSounds.map { Choice(value: $0, title: $0) }),
+            + NotificationSound.systemSounds.map { Choice(value: $0, title: NotificationSound.title(of: $0)) }),
         storage: .choice(key: NotificationSound.key, defaultValue: NotificationSound.standard),
         keywords: "sound, chime, alert sound, mute, silent")
 }
@@ -645,9 +673,15 @@ extension YardletSetting {
 }
 
 extension YardletSetting {
+#if os(Windows)
+    private static let tokenUsageDetail = "Counts tokens from the records Claude Code, Codex, Antigravity CLI, OpenCode and Grok Build keep on this computer. Turning it off deletes the counts."
+#else
+    private static let tokenUsageDetail = "Counts tokens from the records Claude Code, Codex, Antigravity CLI, OpenCode and Grok Build keep on this Mac. Turning it off deletes the counts."
+#endif
+
     static let tokenUsage = YardletSetting(
         id: "token_usage", section: .usage, symbol: "chart.bar.xaxis", title: L10n.string("Count token usage"),
-        detail: L10n.string("Counts tokens from the records Claude Code, Codex, Antigravity CLI, OpenCode and Grok Build keep on this Mac. Turning it off deletes the counts."),
+        detail: L10n.string(tokenUsageDetail),
         values: .onOff, storage: .flag(key: TokenUsagePreference.key, defaultValue: true),
         offered: { $0.hasUsage },
         keywords: "tokens, cost, statistics")
@@ -660,7 +694,7 @@ extension YardletSetting {
         values: .onOff,
         storage: appSwitch({ context in context.vault.map { $0.isAllowedBuild && $0.isEnabled } }, { context, isOn in
             guard let vault = context.vault, vault.isAllowedBuild else {
-                return L10n.string("Available in team-signed builds of Yardlet.")
+                return HostWords.passwordsUnavailable
             }
             vault.isEnabled = isOn
             return nil
@@ -675,7 +709,7 @@ extension YardletSetting {
         values: .onOff,
         storage: appSwitch({ $0.vault?.offersWallet }, { context, isOn in
             guard let vault = context.vault, vault.isAllowedBuild else {
-                return L10n.string("Available in team-signed builds of Yardlet.")
+                return HostWords.passwordsUnavailable
             }
             vault.isWalletEnabled = isOn
             return nil
@@ -683,10 +717,22 @@ extension YardletSetting {
         asksEveryTime: true,
         keywords: "address, credit card, payment, autofill")
 
+#if os(Windows)
+    private static let remoteConnectionsDetail = "Follow and drive this computer's tasks from Yardlet on your phone or another computer."
+    private static let keepAwakeOnPowerWords = (
+        title: "Keep this computer awake on power",
+        detail: "While plugged in, this computer doesn't sleep on its own. The display can still turn off.")
+#else
+    private static let remoteConnectionsDetail = "Follow and drive this Mac's tasks from Yardlet on your phone or another computer."
+    private static let keepAwakeOnPowerWords = (
+        title: "Keep this Mac awake on power",
+        detail: "While plugged in, this Mac doesn't sleep on its own. The display can still turn off.")
+#endif
+
     static let remoteConnections = YardletSetting(
         id: "remote_connections", section: .remote, symbol: "iphone.radiowaves.left.and.right",
         title: L10n.string("Allow remote connections"),
-        detail: L10n.string("Follow and drive this Mac's tasks from Yardlet on your phone or another computer."),
+        detail: L10n.string(remoteConnectionsDetail),
         values: .onOff,
         storage: appSwitch({ $0.remote?.isEnabled }, { context, isOn in
             context.remote?.setEnabled(isOn)
@@ -707,8 +753,8 @@ extension YardletSetting {
         keywords: "relay, outside network, cellular")
 
     static let keepAwakeOnPower = YardletSetting(
-        id: "keep_awake_on_power", section: .remote, symbol: "powerplug", title: L10n.string("Keep this Mac awake on power"),
-        detail: L10n.string("While plugged in, this Mac doesn't sleep on its own. The display can still turn off."),
+        id: "keep_awake_on_power", section: .remote, symbol: "powerplug", title: L10n.string(keepAwakeOnPowerWords.title),
+        detail: L10n.string(keepAwakeOnPowerWords.detail),
         values: .onOff,
         storage: appSwitch({ $0.remote?.keepsAwakeOnPower }, { context, keepsAwake in
             context.remote?.setKeepsAwakeOnPower(keepsAwake)
@@ -732,17 +778,26 @@ extension YardletSetting {
 
 @MainActor
 enum YardletSettingCatalog {
+    private static var updates: [YardletSetting] {
+#if os(Windows)
+        [.checkForUpdates]
+#else
+        []
+#endif
+    }
+
     static let all: [YardletSetting] = [
         .language, .showInMenuBar, .launchAtLogin, .mailbox, .calendar, .simulator, .computerUse,
+    ] + updates + [
         .sendShortcut, .followUpBehavior, .antigravityLiveSteer, .nextMessageSuggestions, .claudeContextLimit, .idleCompaction, .agentCodeMode, .autoFixFailingCI, .showTaskServers, .continueAfterRestart,
         .keepScreenUnlocked, .keepWorkingWithLidClosed,
         .shareTerminal, .terminalLocation,
     ] + PlatformAppearanceSettings.all + [
-        .personalAgentMessages, .newMail,
         .turnCompletionNotifications, .approvalNotifications, .questionNotifications, .notificationSound,
+        .personalAgentMessages, .newMail,
         .yardletInstructions, .dailyEvaluation,
         .claudeAIConnectors,
-        .agentBrowserTools, .keepCookies, .searchSuggestions, .pageSuggestions, .muteAgentTabs, .memorySaver, .memorySaverLevel,
+        .agentBrowserTools, .searchSuggestions, .pageSuggestions, .muteAgentTabs, .memorySaver, .memorySaverLevel,
         .hideKeysAndTokens,
         .passwordManager, .addressesAndCards,
         .remoteConnections, .connectFromOutside, .keepAwakeOnPower,
@@ -751,6 +806,12 @@ enum YardletSettingCatalog {
         .cliAutomaticUpdates
     ]
 
+#if os(Windows)
+    static let withoutEffectHere: Set<String> = [YardletSetting.agentCodeMode.id]
+#else
+    static let withoutEffectHere: Set<String> = []
+#endif
+
     static func setting(_ id: String) -> YardletSetting? {
         all.first { $0.id == id }
     }
@@ -758,5 +819,16 @@ enum YardletSettingCatalog {
     static func rows(in section: SettingsSection, context: YardletSettingsContext) -> [YardletSetting] {
         all.filter { $0.section == section && $0.shownWhileOn.flatMap(setting)?.section != section
             && $0.isShown(in: context) }
+    }
+
+    static func rowsWithChoices(in section: SettingsSection, context: YardletSettingsContext) -> [YardletSetting] {
+        let rows = rows(in: section, context: context)
+        return withChoices(rows) { !withoutEffectHere.contains($0.id) && $0.offered?(context) ?? true }
+    }
+
+    static func withChoices(_ rows: [YardletSetting], offers: (YardletSetting) -> Bool) -> [YardletSetting] {
+        rows.flatMap { row in
+            [row] + all.filter { $0.shownWhileOn == row.id && $0.section == row.section && offers($0) }
+        }
     }
 }

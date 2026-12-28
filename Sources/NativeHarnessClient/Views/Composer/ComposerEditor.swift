@@ -6,6 +6,7 @@ struct ComposerEditorCommands {
     var commands: [ProviderComposerCommand]
     var isLoading = false
     var error: String?
+    var neverText: Set<String> = []
     var choose: (ProviderComposerCommand) -> Void
     var textEdited: () -> Void = {}
 }
@@ -308,6 +309,7 @@ struct ComposerEditor<Draft: ComposerDraftEditing, Header: View, Chips: View, Fo
         fieldContext.composedReturn = nil
         let shortcut = MacShortcutEvent(event)
         if MacShortcut.composerEscape.matches(shortcut) {
+            if event.isARepeat { return true }
             if typedCommandQuery != nil { dismissedCommandText = draft.text }
             else if typedMention != nil { dismissedMentionText = draft.text }
             else { onEscape() }
@@ -315,7 +317,7 @@ struct ComposerEditor<Draft: ComposerDraftEditing, Header: View, Chips: View, Fo
         }
         if let chord = MacKeyChord(event: shortcut),
            let key = ComposerReturnKey.resolve(chord, send: sendShortcut, draft: draft.text) {
-            takeReturn(key)
+            if key == .newline || !event.isARepeat { takeReturn(key) }
             return true
         }
         if MacShortcut.previousSuggestion.matches(shortcut) { return moveHighlight(by: -1) }
@@ -330,9 +332,10 @@ struct ComposerEditor<Draft: ComposerDraftEditing, Header: View, Chips: View, Fo
             return true
         }
         if let mention = typedMention {
-            guard let match = fileMentions.highlightedMatch else { return false }
-            insertMention(match, replacing: mention)
-            return true
+            let text = draft.text
+            return fileMentions.press(take: { match in
+                if draft.text == text { insertMention(match, replacing: mention) }
+            })
         }
         let modifiers = MacShortcutPreferences.shared.snapshot.overrides[MacShortcut.complete.id] == nil
             ? EventModifiers(shortcutFlags: event.modifierFlags) : []
@@ -383,16 +386,26 @@ struct ComposerEditor<Draft: ComposerDraftEditing, Header: View, Chips: View, Fo
     }
 
     private func takeReturn(_ key: ComposerReturnKey) {
-        if typedCommandQuery != nil {
-            if let command = highlightedCommand { commands?.choose(command) }
-        } else if let mention = typedMention, let match = fileMentions.highlightedMatch {
-            insertMention(match, replacing: mention)
+        if let command = highlightedCommand {
+            commands?.choose(command)
+        } else if let query = typedCommandQuery, commands?.neverText.contains(query.lowercased()) == true {
+            return
         } else {
-            switch key {
-            case .send: onSubmit()
-            case .alternate: (onAlternateSubmit ?? onSubmit)()
-            case .newline: fieldContext.insertLine(into: draft)
-            }
+            let text = draft.text
+            if let mention = typedMention, fileMentions.press(take: { match in
+                if draft.text == text { insertMention(match, replacing: mention) }
+            }, otherwise: {
+                if draft.text == text { answerReturn(key) }
+            }) { return }
+            answerReturn(key)
+        }
+    }
+
+    private func answerReturn(_ key: ComposerReturnKey) {
+        switch key {
+        case .send: onSubmit()
+        case .alternate: (onAlternateSubmit ?? onSubmit)()
+        case .newline: fieldContext.insertLine(into: draft)
         }
     }
 
@@ -433,34 +446,12 @@ extension ComposerEditor where Header == EmptyView, Chips == EmptyView {
     }
 }
 
-enum ComposerTypedLists {
-    static func commandQuery(
-        in text: String, offersCommands: Bool, isFocused: Bool, isCommandMenuOpen: Bool, isBashMode: Bool,
-        dismissedText: String?
-    ) -> String? {
-        guard offersCommands, isFocused, !isCommandMenuOpen, !isBashMode, dismissedText != text else { return nil }
-        return ComposerCommands.query(in: text)
-    }
-
-    static func mention(
-        in text: String, caret: ComposerCaret?, offersMentions: Bool, hasRoots: Bool, isFocused: Bool,
-        isMenuOpen: Bool, isBashMode: Bool, showsCommands: Bool, dismissedText: String?
-    ) -> ComposerMentionToken? {
-        guard offersMentions, hasRoots, isFocused, !isBashMode, !isMenuOpen, !showsCommands,
-              dismissedText != text else { return nil }
-        return ComposerMentions.token(in: text, caret: caret)
-    }
-
+extension ComposerTypedLists {
     static func takesSuggestion(modifiers: EventModifiers, isRepeat: Bool, hasMarkedText: Bool,
                                 take: (() -> Bool)?) -> Bool {
         guard let take, !isRepeat, !hasMarkedText,
               modifiers.intersection([.shift, .option, .control, .command]).isEmpty else { return false }
         return take()
-    }
-
-    static func movedCommandHighlight(_ highlight: Int, by offset: Int, count: Int, hasMarkedText: Bool) -> Int? {
-        guard count > 0, !hasMarkedText else { return nil }
-        return min(max(highlight + offset, 0), count - 1)
     }
 }
 

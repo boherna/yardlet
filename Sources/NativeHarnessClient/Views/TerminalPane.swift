@@ -390,28 +390,6 @@ struct TerminalPane: View {
 }
 
 @MainActor
-enum TerminalCloseQuestion {
-    static func title(closing count: Int) -> String {
-        count > 1 ? L10n.format("Close %d terminals?", count) : L10n.string("Close terminal?")
-    }
-
-    static func message(closing shells: [NativeTerminalSession], titles: [ObjectIdentifier: String]) -> String {
-        if shells.contains(where: \.foregroundIsUnknown) {
-            return L10n.string(shells.count == 1
-                ? "Closing this terminal stops any commands that are running."
-                : "Closing these terminals stops any commands that are running.")
-        }
-        let running = shells.filter(\.isRunningProgram)
-        guard running.count == 1, let shell = running.first else {
-            return L10n.format("Commands are still running in %d terminals. Closing them stops them.", running.count)
-        }
-        let name = titles[ObjectIdentifier(shell)] ?? TerminalTabTitle.defaultTitle(of: shell)
-        return L10n.format(shells.count > 1 ? "A command is still running in %@. Closing the terminals stops it."
-                                            : "A command is still running in %@. Closing the terminal stops it.", name)
-    }
-}
-
-@MainActor
 enum TerminalAppearance {
     static func background(isDark: Bool) -> NSColor {
         isDark ? NativeTerminalSession.backgroundColor : NSColor(calibratedWhite: 0.985, alpha: 1)
@@ -422,27 +400,12 @@ enum TerminalAppearance {
     }
 
     static func palette(isDark: Bool) -> [SwiftTerm.Color] {
-        let hex: [UInt32] = isDark
-            ? [0x202124, 0xf07178, 0x9ccc65, 0xffcb6b, 0x82aaff, 0xc792ea, 0x89ddff, 0xdadce0,
-               0x73777f, 0xff8b92, 0xb5d98a, 0xffdf91, 0xa5c2ff, 0xdbaff5, 0xb0eaff, 0xffffff]
-            : [0x202124, 0xb3261e, 0x216e39, 0x805600, 0x174ea6, 0x7839a5, 0x006778, 0x5f6368,
-               0x6c7075, 0xc0342b, 0x2b7741, 0x916200, 0x285db0, 0x8645ad, 0x147180, 0x3c4043]
-        return hex.map { value in
+        return (isDark ? TerminalPalette.dark : TerminalPalette.light).map { value in
             SwiftTerm.Color(red: UInt16((value >> 16) & 255) * 257,
                             green: UInt16((value >> 8) & 255) * 257,
                             blue: UInt16(value & 255) * 257)
         }
     }
-}
-
-enum TerminalViewer: Hashable {
-    case panel
-    case remote(String)
-}
-
-struct TerminalGrid: Equatable {
-    var columns: Int
-    var rows: Int
 }
 
 @MainActor
@@ -468,6 +431,7 @@ final class NativeTerminalSession: NSObject, @MainActor TerminalViewDelegate, Na
     @ObservationIgnored var focusesWhenShown = false
     var number = 1
     private(set) var isRunning = false
+    var isStarting: Bool { false }
     private(set) var actionError: String?
     private(set) var title: String?
     private(set) var currentDirectory: String?
@@ -482,6 +446,10 @@ final class NativeTerminalSession: NSObject, @MainActor TerminalViewDelegate, Na
     @ObservationIgnored let hosting: any TerminalHosting
     @ObservationIgnored private var started = false
     var process: LocalProcess? { (hosting as? LocalTerminalHosting)?.process }
+    var outputConsumer: (@Sendable (TerminalStreamUpdate) async -> Void)? {
+        get { (hosting as? LocalTerminalHosting)?.outputConsumer }
+        set { (hosting as? LocalTerminalHosting)?.outputConsumer = newValue }
+    }
     @ObservationIgnored var onOutput: ((ArraySlice<UInt8>) -> Void)?
     @ObservationIgnored var onExit: ((Int32?) -> Void)?
     @ObservationIgnored var onStop: (() -> Void)?
@@ -492,8 +460,7 @@ final class NativeTerminalSession: NSObject, @MainActor TerminalViewDelegate, Na
     @ObservationIgnored private var mirror: TerminalBufferMirror?
     @ObservationIgnored private var columns = 80
     @ObservationIgnored private var rows = 24
-    @ObservationIgnored private var viewerSizes: [TerminalViewer: TerminalGrid] = [:]
-    @ObservationIgnored private var recentViewers: [TerminalViewer] = []
+    @ObservationIgnored private var viewers = TerminalViewerSizes()
     @ObservationIgnored private var hostSize: TerminalGrid?
     @ObservationIgnored var onResize: ((TerminalGrid) -> Void)?
     @ObservationIgnored private var lastOutputAt: ContinuousClock.Instant?
@@ -612,6 +579,8 @@ final class NativeTerminalSession: NSObject, @MainActor TerminalViewDelegate, Na
         registerShell()
     }
 
+    func finishStarting() async {}
+
     func dataReceived(slice: ArraySlice<UInt8>) {
         lastOutputAt = .now
         if let terminalView {
@@ -628,7 +597,7 @@ final class NativeTerminalSession: NSObject, @MainActor TerminalViewDelegate, Na
     }
 
     func request(_ viewer: TerminalViewer, columns: Int, rows: Int) {
-        let size = TerminalGrid(columns: max(2, min(columns, 500)), rows: max(2, min(rows, 300)))
+        let size = TerminalGrid.allowed(columns: columns, rows: rows)
         guard hosting is LocalTerminalHosting else {
             self.columns = size.columns
             self.rows = size.rows
@@ -636,30 +605,22 @@ final class NativeTerminalSession: NSObject, @MainActor TerminalViewDelegate, Na
             fitEmulator()
             return
         }
-        viewerSizes[viewer] = size
-        if !recentViewers.contains(viewer) { recentViewers.insert(viewer, at: 0) }
+        viewers.request(viewer, size)
         applyViewerSize()
     }
 
     func use(_ viewer: TerminalViewer) {
-        guard recentViewers.last != viewer else { return }
-        recentViewers.removeAll { $0 == viewer }
-        recentViewers.append(viewer)
-        applyViewerSize()
+        if viewers.use(viewer) { applyViewerSize() }
     }
 
     func removeViewer(_ viewer: TerminalViewer) {
-        guard recentViewers.contains(viewer) else { return }
-        viewerSizes[viewer] = nil
-        recentViewers.removeAll { $0 == viewer }
-        applyViewerSize()
+        if viewers.remove(viewer) { applyViewerSize() }
     }
 
     var size: TerminalGrid { TerminalGrid(columns: columns, rows: rows) }
 
     private func applyViewerSize() {
-        guard hosting is LocalTerminalHosting,
-              let viewer = recentViewers.last(where: { viewerSizes[$0] != nil }), let size = viewerSizes[viewer] else { return }
+        guard hosting is LocalTerminalHosting, let size = viewers.shown else { return }
         if size != self.size {
             columns = size.columns
             rows = size.rows
@@ -1150,24 +1111,5 @@ final class NativeTerminalView: TerminalView {
     @objc func attachSelectionToMessage(_ sender: Any?) {
         guard let text = getSelection(), !text.isEmpty else { return NSSound.beep() }
         attachSelection?(text)
-    }
-}
-
-@MainActor
-enum TerminalSelectionText {
-    static func attach(_ selection: String, from title: String, to draft: some ComposerDraftEditing) {
-        let text = appending(selection, from: title, to: draft.text)
-        draft.text = text
-        draft.rememberSelection(NSRange(location: text.utf16.count, length: 0), in: text)
-    }
-
-    static func appending(_ selection: String, from title: String, to text: String) -> String {
-        let body = selection.trimmingCharacters(in: .newlines)
-        var fence = "```"
-        while body.contains(fence) { fence += "`" }
-        let block = L10n.format("Terminal (%@):", title) + "\n" + fence + "\n" + body + "\n" + fence + "\n"
-        let kept = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : text
-        guard !kept.isEmpty else { return block }
-        return kept + (kept.hasSuffix("\n\n") ? "" : kept.hasSuffix("\n") ? "\n" : "\n\n") + block
     }
 }

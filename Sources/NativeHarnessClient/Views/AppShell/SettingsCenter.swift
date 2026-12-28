@@ -427,12 +427,8 @@ struct SettingsCenterView: View {
     }
 
     private var searchResults: [SettingsSearchItem] {
-        let found = SettingsSearch.results(searchText, in: searchItems)
-        let commands = found.filter { $0.kind == .command }.prefix(Self.commandResultLimit)
-        return found.filter { $0.kind != .command } + commands
+        SettingsSearch.listed(searchText, in: searchItems)
     }
-
-    private static let commandResultLimit = 6
 
     private var selectedResult: SettingsSearchItem? {
         selectedResultID.flatMap { id in searchResults.first { $0.id == id } }
@@ -720,6 +716,7 @@ struct SettingsCenterView: View {
                     setting: setting,
                     hidesCredentials: remoteHost.hostSettingValue(setting) == YardletSetting.on,
                     isAllowedBuild: isAllowedBuild,
+                    fixedNote: RemoteHostSettings.keyHidingNote(remoteHost.hostSettings),
                     onToggle: { hides in
                         requestRemoteSettingChange(setting, to: hides ? YardletSetting.on : YardletSetting.off)
                     }
@@ -1152,13 +1149,15 @@ private struct SettingsAccountSectionRow: View {
 private struct CredentialHidingRow: View {
     @ObservedObject var vault: VaultCenter
     let setting: YardletSetting
+    @State private var refusal: String?
 
     var body: some View {
         CredentialHidingContentRow(
             setting: setting,
             hidesCredentials: vault.hidesCredentials,
             isAllowedBuild: vault.isAllowedBuild,
-            onToggle: { hides in Task { await vault.setHidesCredentials(hides) } }
+            refusal: refusal,
+            onToggle: { hides in Task { refusal = await vault.setHidesCredentials(hides) } }
         )
     }
 }
@@ -1167,11 +1166,13 @@ private struct CredentialHidingContentRow: View {
     let setting: YardletSetting
     let hidesCredentials: Bool
     let isAllowedBuild: Bool
+    var fixedNote = HostWords.keyHidingFixed
+    var refusal: String?
     let onToggle: (Bool) -> Void
 
     var body: some View {
         SettingsRow(title: setting.title, detail: setting.detail,
-                    notes: isAllowedBuild ? [] : [L10n.string("Always on in a build that is not team-signed.")],
+                    notes: isAllowedBuild ? [refusal].compactMap(\.self) : [fixedNote],
                     anchor: setting.id) {
             Toggle(setting.title, isOn: Binding(get: { hidesCredentials }, set: { onToggle($0) }))
                 .labelsHidden()

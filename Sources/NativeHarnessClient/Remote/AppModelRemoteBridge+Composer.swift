@@ -7,6 +7,9 @@ extension AppModelRemoteBridge {
         guard let session = session(taskID), let state = watchComposer(of: session.id) else {
             return .failure(RemoteError(.notFound))
         }
+        if let model, state.connectors?.contains(where: { $0.state == "pending" }) == true {
+            Task { await model.refreshMCPServers(for: session) }
+        }
         return .success(state)
     }
 
@@ -39,12 +42,7 @@ extension AppModelRemoteBridge {
     }
 
     private static func readComposerState(session: SessionRecord, model: AppModel) -> RemoteComposerState {
-        let center = model.connectorCenter
-        let scope = model.connectorScopeBySessionID[session.id] ?? ConnectorTaskScope(harness: session.harness)
-        let list = ComposerConnectorList.make(Self.composerOptions(of: session, in: model).connectors,
-            connectors: center?.agentConnectors ?? [],
-            taskState: { center?.state(of: $0, inTask: session.id, scope: scope) ?? .on },
-            standInServerNames: Set(scope.leftOutNativeServers.map(\.name)))
+        let list = model.composerConnectorList(for: session, slot: Self.composerOptions(of: session, in: model).connectors)
         let rows = list?.rows.map { row in
             RemoteComposerConnector(id: row.id, name: row.name, state: String(describing: row.state),
                 toolCount: row.toolCount, source: row.source == .yardlet ? "yardlet" : "session",
@@ -63,7 +61,7 @@ extension AppModelRemoteBridge {
     func composerAction(taskID: String, action: String, itemID: String?, value: String?) async -> Result<RemoteComposerState, RemoteError> {
         guard let model, let session = session(taskID) else { return .failure(RemoteError(.notFound)) }
         guard !model.isHeld(session, by: TaskBlocker.holdingOffActions) else {
-            return .failure(RemoteError(.busy, "The task is changing on the Mac", reason: .changing))
+            return .failure(RemoteError(.busy, "The task is changing on the \(HostWords.kind)", reason: .changing))
         }
         switch action {
         case "connector":

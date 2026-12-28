@@ -24,8 +24,14 @@ extension AppModel: TaskSuggestionToolHandling {
                                      caller: UUID) async -> Result<String?, PlaceRefusal> {
         if suggestion.startsAsChat { return .success("as a chat with no project, nested under this one") }
         if let cwd = suggestion.cwd {
-            var isDirectory: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: cwd, isDirectory: &isDirectory), isDirectory.boolValue else {
+            let workspace = store.sessions.first { $0.id == caller }?.workspaceURL
+            let folder = URL(filePath: cwd, directoryHint: .isDirectory)
+            guard reaches(folder, from: workspace) else {
+                return .failure(PlaceRefusal(message:
+                    "cwd \"\(cwd)\" is on another computer and in none of the person's projects. Omit cwd to use the "
+                    + "current project."))
+            }
+            guard await DiskLook.answer(at: folder, { DiskLook.holdsFolder(folder) }) else {
                 return .failure(PlaceRefusal(message:
                     "cwd \"\(cwd)\" does not exist or is not a directory. Omit cwd to use the current project."))
             }
@@ -68,18 +74,39 @@ extension AppModel: TaskSuggestionToolHandling {
             }
             parent = named
         }
+        if let cwd = suggestion.cwd, !reaches(URL(filePath: cwd, directoryHint: .isDirectory), from: source.workspaceURL) {
+            return .failure(SuggestedTaskStartFailure(message: L10n.string("Path is outside the task workspace")))
+        }
         let draft = composerDrafts.home
         let place = SuggestedTaskPlace.of(suggestion, from: parent, in: projects.projects,
-                                          worktreeByDefault: { draft.startsInNewWorktree(projectID: $0) })
-        if let folder = place.folder, suggestion.cwd != nil {
-            var isDirectory: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: folder.nativePath, isDirectory: &isDirectory),
-                  isDirectory.boolValue else {
-                return .failure(SuggestedTaskStartFailure(message:
-                    L10n.format("The folder %@ is no longer there.", ProjectSidebarPresentation.displayPath(for: folder))))
-            }
-        }
+                                          worktreeByDefault: { draft.startsInNewWorktree(projectID: $0) },
+                                          isRepository: { RememberedFolders.shared.isInRepository($0) })
         return .success(SuggestedTaskStart(parent: parent, place: place))
+    }
+
+    private func noteGoneFolder(of choice: TaskSuggestionStartChoice, for suggestionID: String, in sourceID: UUID) {
+        guard let folder = choice.place.folder, !RememberedFolders.shared.isFolder(folder),
+              taskSuggestions.progress(of: suggestionID, in: sourceID)?.isUnderWay != true else { return }
+        taskSuggestions.setProgress(.failed(Self.goneFolderMessage(folder)), of: suggestionID, in: sourceID)
+    }
+
+    private static func goneFolderMessage(_ folder: URL) -> String {
+        L10n.format("The folder %@ is no longer there.", ProjectSidebarPresentation.displayPath(for: folder))
+    }
+
+    func refreshSuggestedFolder(of suggestion: ConversationTaskSuggestion, from sourceID: UUID) async {
+        guard let source = store.sessions.first(where: { $0.id == sourceID }) else { return }
+        guard let cwd = suggestion.cwd else {
+            guard case let .success(start) = suggestedTaskStart(for: suggestion, from: source) else { return }
+            if let folder = start.place.folder { await RememberedFolders.shared.refresh(folder) }
+            return
+        }
+        let folder = URL(filePath: cwd, directoryHint: .isDirectory).standardizedFileURL
+        if reaches(folder, from: source.workspaceURL) { await RememberedFolders.shared.refresh(folder) }
+    }
+
+    func reaches(_ folder: URL, from workspace: URL?) -> Bool {
+        WorkspaceFileLocation.isHere(folder, from: [workspace].compactMap { $0 } + projects.projects.flatMap(\.roots))
     }
 
     struct SuggestedTaskStartFailure: Error {
@@ -107,7 +134,8 @@ extension AppModel: TaskSuggestionToolHandling {
 
     func suggestedTaskSettingsLabel(_ choice: TaskSuggestionStartChoice, for suggestion: ConversationTaskSuggestion) -> String {
         let options = TaskSuggestionStartOptions.sessionOptions(for: choice, catalogs: modelCatalogs)
-        let local = suggestion.startsInNewWorktree && choice.place.folder.map { !SuggestedTaskPlace.isInRepository($0) } == true
+        let isInRepository = choice.place.folder.map { RememberedFolders.shared.isInRepository($0) }
+        let local = suggestion.startsInNewWorktree && isInRepository == false
         return [local ? L10n.string("Local") : nil, TaskSuggestionStartOptions.summary(harness: choice.harness, options: options)]
             .compactMap { $0 }.joined(separator: " · ")
     }
@@ -130,6 +158,10 @@ extension AppModel: TaskSuggestionToolHandling {
     }
 
     func startTaskSuggestion(_ suggestion: ConversationTaskSuggestion, from sourceID: UUID) async {
+        await refreshSuggestedFolder(of: suggestion, from: sourceID)
+        if let chosen = taskSuggestions.choice(of: suggestion.id, in: sourceID)?.place.folder {
+            await RememberedFolders.shared.refresh(chosen)
+        }
         guard let source = store.sessions.first(where: { $0.id == sourceID }),
               taskSuggestions.resolution(of: suggestion.id, in: sourceID) == nil,
               taskSuggestions.progress(of: suggestion.id, in: sourceID)?.isUnderWay != true else { return }
@@ -143,6 +175,10 @@ extension AppModel: TaskSuggestionToolHandling {
         let parent = start.parent
         let choice = suggestedTaskChoice(for: suggestion, start: start, in: sourceID)
         let harness = choice.harness, place = choice.place
+        if let folder = place.folder, !RememberedFolders.shared.isFolder(folder) {
+            taskSuggestions.setProgress(.failed(Self.goneFolderMessage(folder)), of: suggestion.id, in: sourceID)
+            return
+        }
         guard let runtime = runtimeSelections.selectedURL(for: harness) else {
             taskSuggestions.setProgress(.failed(L10n.format("%@ is not available in Yardlet.", harness.displayName)),
                                         of: suggestion.id, in: sourceID)
@@ -191,5 +227,73 @@ extension AppModel: TaskSuggestionToolHandling {
             taskSuggestions.setProgress(.failed(L10n.string("The message could not be sent.")),
                                         of: suggestion.id, in: sourceID)
         }
+    }
+
+    func taskSuggestionOptions(_ suggestion: ConversationTaskSuggestion, from session: SessionRecord,
+                               askForFolder: @escaping (@escaping (URL?) -> Void) -> Void) -> TaskSuggestionOptionsContext? {
+        let source = store.sessions.first { $0.id == session.id } ?? session
+        let start: SuggestedTaskStart
+        switch suggestedTaskStart(for: suggestion, from: source) {
+        case let .success(value): start = value
+        case let .failure(failure):
+            taskSuggestions.setProgress(.failed(failure.message), of: suggestion.id, in: source.id)
+            return nil
+        }
+        noteGoneFolder(of: suggestedTaskChoice(for: suggestion, start: start, in: source.id), for: suggestion.id, in: source.id)
+        let parent = start.parent
+        let connections = connections, runtimes = runtimeSelections
+        return TaskSuggestionOptionsContext(
+            choice: { self.suggestedTaskChoice(for: suggestion, start: start, in: source.id) },
+            parentLabel: parent.id == source.id ? nil : suggestedTaskPlaceLabel(for: suggestion, start: start, from: source),
+            projects: projects.visibleGroups(sessions: store.sessions).compactMap(\.project),
+            harnesses: runtimes.newTaskDescriptors,
+            models: NewTaskModelSource(catalogs: modelCatalogs) {
+                await self.refreshModelsIfStale(harness: $0, runtimeURL: $1, connection: $2, workspaceURL: $3)
+            },
+            accounts: { connections.choices(for: [$0]) },
+            checkAccounts: { await connections.checkNewTaskAccounts(for: $0, runtimeSelections: runtimes) },
+            runtimeURL: { runtimes.selectedURL(for: $0) },
+            defaults: { self.suggestedTaskOptions(harness: $0, parent: parent) },
+            connection: { self.suggestedTaskConnection(harness: $0, parent: parent) },
+            isRepository: { RememberedFolders.shared.isInRepository($0) },
+            asksForWorktree: suggestion.startsInNewWorktree,
+            askForFolder: askForFolder,
+            save: { choice in
+                if let earlier = self.suggestedTaskChoice(for: suggestion, start: start, in: source.id).place.folder,
+                   self.taskSuggestions.progress(of: suggestion.id, in: source.id) == .failed(Self.goneFolderMessage(earlier)) {
+                    self.taskSuggestions.setProgress(nil, of: suggestion.id, in: source.id)
+                }
+                self.taskSuggestions.setChoice(choice, of: suggestion.id, in: source.id)
+                self.noteGoneFolder(of: choice, for: suggestion.id, in: source.id)
+            },
+            start: { choice in
+                self.taskSuggestions.setChoice(choice, of: suggestion.id, in: source.id)
+                Task { await self.startTaskSuggestion(suggestion, from: source.id) }
+            })
+    }
+
+    func taskSuggestionActions(for session: SessionRecord, askForFolder: @escaping (@escaping (URL?) -> Void) -> Void,
+                               openTask: @escaping @MainActor (UUID) -> Void) -> TaskSuggestionActions {
+        TaskSuggestionActions(
+            resolution: { self.taskSuggestions.resolution(of: $0, in: session.id) },
+            progress: { self.taskSuggestions.progress(of: $0, in: session.id) },
+            start: { suggestion in Task { await self.startTaskSuggestion(suggestion, from: session.id) } },
+            doHere: { suggestion in Task { await self.doTaskSuggestionHere(suggestion, in: session.id) } },
+            optionsContext: { self.taskSuggestionOptions($0, from: session, askForFolder: askForFolder) },
+            startPlace: { suggestion in
+                let source = self.store.sessions.first { $0.id == session.id } ?? session
+                guard case let .success(start) = self.suggestedTaskStart(for: suggestion, from: source) else {
+                    return TaskSuggestionStartPlace(startsInWorktree: false)
+                }
+                let choice = self.suggestedTaskChoice(for: suggestion, start: start, in: source.id)
+                return TaskSuggestionStartPlace(
+                    label: self.suggestedTaskPlaceLabel(for: suggestion, start: start, choice: choice, from: source),
+                    startsInWorktree: choice.place.folder != nil && choice.place.startsInNewWorktree,
+                    settings: self.suggestedTaskSettingsLabel(choice, for: suggestion))
+            },
+            dismiss: { self.dismissTaskSuggestion($0, in: session.id) },
+            openTask: openTask,
+            canOpenTask: { id in self.store.sessions.contains { $0.id == id } }
+        )
     }
 }

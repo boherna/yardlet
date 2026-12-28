@@ -62,6 +62,34 @@ final class ViewSourceLintTests: XCTestCase {
         }
     }
 
+    func testSettingsAndDiffViewsTakeTokenValuesFromTheDesignSystem() throws {
+        let views = WindowlessRender.repositoryRoot.appending(path: "Sources/NativeHarnessClient/Views")
+        let files = [
+            "DiffCommentViews", "DiffPane", "DiffFileContent", "CodexFileChangeCard", "MarkdownReviewView",
+            "GitDiscardReviewSheet", "CodexReviewTargetSheet", "HarnessSettings/HarnessSettingsSheet",
+            "AppShell/CLIUpdateSettingsView", "AppShell/ConnectorSettingsView", "AppShell/ExternalAgentBridgeSettings",
+            "AppShell/KeyboardShortcutsSettings", "AppShell/RemoteSettingsView", "AppShell/SettingsCenter",
+            "AppShell/VaultSettingsView", "AppShell/YardletAccountSettingsView",
+            "AppShell/YardletInstructionsSettingsView", "AccountListView", "AccountCenterView",
+            "AccountRemovalSheet", "AccountHomeShareSheet", "ProviderConnectionsView",
+        ]
+        let space = "(4|8|12|16|20|24|32|48)"
+        let literals = [
+            #"\b(spacing|rowSpacing): \#(space)\b(?!\.)"#,
+            #"\.padding\(((\.\w+|\[[^\]]*\]), )?([^()]*[?:+] )?\#(space)( :[^()]*)?\)"#,
+            #"cornerRadius: (6|8|12)\b"#,
+        ]
+        for file in files {
+            let text = try String(contentsOf: views.appending(path: "\(file).swift"), encoding: .utf8)
+            for line in text.split(separator: "\n").map(String.init) {
+                for literal in literals {
+                    XCTAssertNil(line.range(of: literal, options: .regularExpression),
+                                 "\(file).swift writes a ParitySpace or ParityRadius value as a number: \(line)")
+                }
+            }
+        }
+    }
+
     func testWindowsHandlersTakeTheirControlFromTheSenderNotAWeakWrapper() throws {
         let sources = WindowlessRender.repositoryRoot.appending(path: "Sources/NativeHarnessClient/WinUI")
         let files = try FileManager.default.contentsOfDirectory(at: sources, includingPropertiesForKeys: nil)
@@ -77,6 +105,19 @@ final class ViewSourceLintTests: XCTestCase {
                 XCTAssertNil(weakCapture.firstMatch(in: captures, range: NSRange(captures.startIndex..., in: captures)),
                              "\(file.lastPathComponent) holds a control weakly in an event handler: [\(captures)]")
             }
+        }
+    }
+
+    func testWindowsOpensThingsOnlyAwayFromTheWindowsThread() throws {
+        let sources = WindowlessRender.repositoryRoot.appending(path: "Sources/NativeHarnessClient")
+        let files = try XCTUnwrap(FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil))
+            .compactMap { $0 as? URL }.filter { $0.pathExtension == "swift" }
+        XCTAssertFalse(files.isEmpty)
+        let places = ["WindowsShellOpening.swift", "WindowsFileExplorer.swift"]
+        for file in files where !places.contains(file.lastPathComponent) {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            XCTAssertFalse(text.contains("ShellExecute"),
+                           "\(file.lastPathComponent) opens something itself: Windows handles input meanwhile, which ends the app")
         }
     }
 }

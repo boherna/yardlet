@@ -1,33 +1,74 @@
 import Foundation
+import Observation
 import WinSDK
+import YardletRemote
+
+enum UpdateCheckPreference {
+    static let key = "YardletChecksForUpdates"
+
+    static func isOn(in defaults: UserDefaults = .yardlet) -> Bool {
+        defaults.object(forKey: key) as? Bool ?? true
+    }
+
+    static func setOn(_ isOn: Bool, in defaults: UserDefaults = .yardlet) {
+        defaults.set(isOn, forKey: key)
+    }
+}
 
 @MainActor
+@Observable
 final class WindowsUpdater {
     static let checkInterval: Duration = .seconds(4 * 60 * 60)
     nonisolated static let feedFileName = "YardletUpdateFeed"
 
-    private let manager: VelopackManager
-    private let log: @MainActor (String) -> Void
-    private var checks: Task<Void, Never>?
-    private var activeCheck: Task<VelopackManager.Outcome, Never>?
-    private var isApplied = false
+    @ObservationIgnored private let manager: any AppUpdateSource
+    @ObservationIgnored private let log: @MainActor (String) -> Void
+    @ObservationIgnored private var checks: Task<Void, Never>?
+    @ObservationIgnored private var activeCheck: Task<AppUpdateOutcome, Never>?
+    @ObservationIgnored private var waiting: Task<Void, Never>?
+    @ObservationIgnored private var isApplied = false
+    @ObservationIgnored var restart = AppUpdateRestart.none
     private(set) var downloaded: String?
+    private(set) var isWaiting = false
+
+    var line: MenuBarMenu.UpdateLine? {
+        isWaiting ? .waiting : downloaded.map { .ready(build: $0) }
+    }
 
     static func installed(log: @escaping @MainActor (String) -> Void) -> WindowsUpdater? {
+#if DEBUG
+        if let standIn = StandInUpdates() { return WindowsUpdater(manager: standIn, log: log) }
+#endif
         guard let library = VelopackLibrary.shared,
               let feed = feed(besides: Bundle.main.executableURL),
               let manager = VelopackManager(library: library, feed: feed) else { return nil }
         return WindowsUpdater(manager: manager, log: log)
     }
 
-    private init(manager: VelopackManager, log: @escaping @MainActor (String) -> Void) {
+    init(manager: any AppUpdateSource, log: @escaping @MainActor (String) -> Void) {
         self.manager = manager
         self.log = log
     }
 
+    var checksAutomatically: Bool {
+        get { UpdateCheckPreference.isOn() }
+        set {
+            guard newValue != UpdateCheckPreference.isOn() else { return }
+            UpdateCheckPreference.setOn(newValue)
+            log("update: automatic checks \(newValue ? "on" : "off")")
+            checks?.cancel()
+            checks = nil
+            checkFromTimeToTime()
+        }
+    }
+
     func start() {
-        guard checks == nil else { return }
         log("update: current \(manager.currentVersion)")
+        checkFromTimeToTime()
+    }
+
+    private func checkFromTimeToTime() {
+        guard checks == nil, downloaded == nil, !isApplied, checksAutomatically else { return }
         checks = Task { [weak self] in
             while !Task.isCancelled {
                 guard let outcome = await self?.checkOnce() else { return }
@@ -44,7 +85,7 @@ final class WindowsUpdater {
 
     var currentVersion: String { manager.currentVersion }
 
-    func check() async -> VelopackManager.Outcome {
+    func check() async -> AppUpdateOutcome {
         if let downloaded { return .downloaded(downloaded) }
         let outcome = await checkOnce()
         log("update: checked, \(outcome.note)")
@@ -55,7 +96,7 @@ final class WindowsUpdater {
         return outcome
     }
 
-    private func checkOnce() async -> VelopackManager.Outcome {
+    private func checkOnce() async -> AppUpdateOutcome {
         if let activeCheck { return await activeCheck.value }
         let manager = manager
         let check = Task.detached { manager.checkAndDownload() }
@@ -69,8 +110,39 @@ final class WindowsUpdater {
         guard !isApplied else { return }
         isApplied = true
         checks?.cancel()
-        guard let version = manager.applyPendingAfterExit() else { return }
+        waiting?.cancel()
+        guard let version = manager.applyPendingAfterExit(restart) else { return }
         log("update: applying \(version) once Yardlet quits")
+    }
+
+    func waitForTasks(activeTasks: @escaping @MainActor () -> Int, now: @escaping @MainActor () -> Date = { SteadyTime.now },
+                      interval: Duration = YardletUpdateWaitPolicy.checkInterval,
+                      restart: @escaping @MainActor () -> Void) {
+        waiting?.cancel()
+        isWaiting = true
+        log("update: waiting for tasks")
+        waiting = Task { [weak self] in
+            var quietSince: Date?
+            while !Task.isCancelled {
+                switch YardletUpdateWaitPolicy.step(activeTasks: activeTasks(), quietSince: quietSince, now: now()) {
+                case let .wait(since):
+                    quietSince = since
+                case .install:
+                    guard let self, self.isWaiting else { return }
+                    self.log("update: no task has run for a while")
+                    return restart()
+                }
+                try? await Task.sleep(for: interval)
+            }
+        }
+    }
+
+    func stopWaiting() {
+        guard isWaiting else { return }
+        waiting?.cancel()
+        waiting = nil
+        isWaiting = false
+        log("update: stopped waiting")
     }
 
     nonisolated static func feed(besides executable: URL?) -> String? {
@@ -85,16 +157,23 @@ final class WindowsUpdater {
 enum VelopackStart {
     static let appUserModelID = "velopack.YardletApp"
 
-    static func run() {
+    static func isHook(_ arguments: [String]) -> Bool {
+        arguments.dropFirst().first?.lowercased().hasPrefix("--veloapp-") == true
+    }
+
+    static func run(appliesWaitingUpdate: Bool) {
         guard let library = VelopackLibrary.shared else { return }
         library.setHookAfterInstall { _, _ in VelopackStart.deployRuntime(within: 25) }
         library.setHookAfterUpdate { _, _ in VelopackStart.deployRuntime(within: 12) }
         library.setHookBeforeUninstall { _, _ in
             QAEventLog.append(WindowsNotificationRegistration.remove(appUserModelID: VelopackStart.appUserModelID,
                                                                      within: 45))
-            QAEventLog.append(WindowsLinkProtocol.remove(
-                executableFolder: Bundle.main.executableURL?.deletingLastPathComponent()))
+            let executable = Bundle.main.executableURL, folder = executable?.deletingLastPathComponent()
+            QAEventLog.append(WindowsLinkProtocol.remove(executableFolder: folder))
+            QAEventLog.append(WindowsBrowserRegistration.remove(executableFolder: folder))
+            QAEventLog.append(WindowsStartupEntry(command: "").uninstall(executable))
         }
+        library.setAutoApplyOnStartup(appliesWaitingUpdate)
         library.appRun(nil)
     }
 
@@ -103,21 +182,7 @@ enum VelopackStart {
     }
 }
 
-final class VelopackManager: @unchecked Sendable {
-    enum Outcome {
-        case none
-        case downloaded(String)
-        case failed(String)
-
-        var note: String {
-            switch self {
-            case .none: "none"
-            case let .downloaded(version): "downloaded \(version)"
-            case let .failed(reason): "failed: \(reason)"
-            }
-        }
-    }
-
+final class VelopackManager: AppUpdateSource, @unchecked Sendable {
     private let library: VelopackLibrary
     private let pointer: UnsafeMutableRawPointer
 
@@ -144,11 +209,11 @@ final class VelopackManager: @unchecked Sendable {
         library.string { library.getCurrentVersion(pointer, $0, $1) }
     }
 
-    func checkAndDownload() -> Outcome {
+    func checkAndDownload() -> AppUpdateOutcome {
         var info: UnsafeMutableRawPointer?
         switch library.checkForUpdates(pointer, &info) {
         case VelopackLibrary.updateAvailable:
-            guard let info else { return .failed("no update information") }
+            guard let info else { return .failed(AppUpdateOutcome.missingInformation) }
             defer { library.freeUpdateInfo(info) }
             let version = Self.version(of: info.load(as: UnsafeMutableRawPointer?.self))
             guard library.downloadUpdates(pointer, info, nil, nil) else { return .failed(library.lastError) }
@@ -160,11 +225,12 @@ final class VelopackManager: @unchecked Sendable {
         }
     }
 
-    func applyPendingAfterExit() -> String? {
+    func applyPendingAfterExit(_ restart: AppUpdateRestart) -> String? {
         var asset: UnsafeMutableRawPointer?
         guard library.updatePendingRestart(pointer, &asset), let asset else { return nil }
         defer { library.freeAsset(asset) }
-        guard library.waitExitThenApplyUpdates(pointer, asset, true, false, nil, 0) else { return nil }
+        guard library.waitExitThenApplyUpdates(pointer, asset, restart != .whileWatched, restart != .none, nil, 0)
+        else { return nil }
         return Self.version(of: asset)
     }
 
@@ -201,8 +267,10 @@ final class VelopackLibrary: @unchecked Sendable {
     typealias LastError = @convention(c) (UnsafeMutablePointer<CChar>?, Int) -> Int
     typealias Hook = @convention(c) (Pointer?, UnsafePointer<CChar>?) -> Void
     typealias SetHook = @convention(c) (Hook?) -> Void
+    typealias SetFlag = @convention(c) (Bool) -> Void
 
     let appRun: Free
+    let setAutoApplyOnStartup: SetFlag
     let setHookAfterInstall: SetHook
     let setHookAfterUpdate: SetHook
     let setHookBeforeUninstall: SetHook
@@ -231,6 +299,7 @@ final class VelopackLibrary: @unchecked Sendable {
             GetProcAddress(module, name).map { unsafeBitCast($0, to: F.self) }
         }
         guard let appRun = load("vpkc_app_run", as: Free.self),
+              let setAutoApplyOnStartup = load("vpkc_app_set_auto_apply_on_startup", as: SetFlag.self),
               let setHookAfterInstall = load("vpkc_app_set_hook_after_install", as: SetHook.self),
               let setHookAfterUpdate = load("vpkc_app_set_hook_after_update", as: SetHook.self),
               let setHookBeforeUninstall = load("vpkc_app_set_hook_before_uninstall", as: SetHook.self),
@@ -250,6 +319,7 @@ final class VelopackLibrary: @unchecked Sendable {
               let getLastError = load("vpkc_get_last_error", as: LastError.self)
         else { return nil }
         self.appRun = appRun
+        self.setAutoApplyOnStartup = setAutoApplyOnStartup
         self.setHookAfterInstall = setHookAfterInstall
         self.setHookAfterUpdate = setHookAfterUpdate
         self.setHookBeforeUninstall = setHookBeforeUninstall

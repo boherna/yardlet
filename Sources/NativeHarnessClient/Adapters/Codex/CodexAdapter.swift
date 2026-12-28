@@ -67,6 +67,7 @@ actor CodexAdapter: HarnessAdapter, CodexCapabilityProviding, CodexPresentationP
     private var historyFreeSessionIDs = Set<UUID>()
     private var instructionSourcesByLocalSessionID: [UUID: [String]] = [:]
     private var serverRequestContexts: [String: ApprovalContext] = [:]
+    private var answeringRequestIDs: Set<String> = []
     private var eventChannel = HarnessEventChannel()
     private var presentationStateByLocalSessionID: [UUID: CodexTaskState] = [:]
     private var runtimeNoticesAwaitingTask: [(method: String, params: JSONValue)] = []
@@ -338,6 +339,8 @@ actor CodexAdapter: HarnessAdapter, CodexCapabilityProviding, CodexPresentationP
                 config: overrides.config, developerInstructions: overrides.developerInstructions, runLocation: runLocation)
         } catch let failure as CodexRPCRequestFailure where failure.isThreadWriterConflict {
             throw CodexThreadHeldElsewhere(providerMessage: failure.localizedDescription)
+        } catch let failure as CodexRPCRequestFailure where failure.isArchivedThread {
+            throw CodexThreadArchived(providerMessage: failure.localizedDescription)
         }
         let resumedThreadID = try threadID(from: response)
         if transferred || checksWorkspace {
@@ -387,7 +390,7 @@ actor CodexAdapter: HarnessAdapter, CodexCapabilityProviding, CodexPresentationP
             return try await transport.request(request(page: .object([
                 "sortDirection": .string("desc"), "itemsView": .string("full"), "limit": .integer(3)
             ])))
-        } catch let failure as CodexRPCRequestFailure where !failure.isThreadWriterConflict {
+        } catch let failure as CodexRPCRequestFailure where !failure.isThreadWriterConflict && !failure.isArchivedThread {
             return try await transport.request(request(page: nil))
         }
     }
@@ -537,6 +540,7 @@ actor CodexAdapter: HarnessAdapter, CodexCapabilityProviding, CodexPresentationP
     }
 
     private func isAnswered(_ requestID: String, in localSessionID: UUID) -> Bool {
+        if answeringRequestIDs.contains(requestID) { return true }
         guard serverRequestContexts[requestID] == nil,
               let request = presentationStateByLocalSessionID[localSessionID]?.serverRequestsByID[requestID]
         else { return false }
@@ -551,7 +555,7 @@ actor CodexAdapter: HarnessAdapter, CodexCapabilityProviding, CodexPresentationP
         try requireRegistered(session)
         guard let context = serverRequestContexts[permissionRequestID],
               context.localSessionID == session.localSessionID else {
-            if isAnswered(permissionRequestID, in: session.localSessionID) { return }
+            if isAnswered(permissionRequestID, in: session.localSessionID) { throw HarnessRequestAlreadyAnswered() }
             throw HarnessAdapterError.invalidProviderEvent(
                 "Unknown or already-resolved permission request"
             )
@@ -577,10 +581,7 @@ actor CodexAdapter: HarnessAdapter, CodexCapabilityProviding, CodexPresentationP
             )
         }
 
-        try await transport.sendResponse(
-            CodexRPCResponse(id: context.rpcID, result: result)
-        )
-        serverRequestContexts.removeValue(forKey: permissionRequestID)
+        try await answer(permissionRequestID, with: result, context: context)
         var state = presentationStateByLocalSessionID[session.localSessionID] ?? .empty
         if taskReducer.resolveServerRequest(
             id: permissionRequestID,
@@ -600,7 +601,7 @@ actor CodexAdapter: HarnessAdapter, CodexCapabilityProviding, CodexPresentationP
         try requireRegistered(session)
         guard let context = serverRequestContexts[serverRequestID],
               context.localSessionID == session.localSessionID else {
-            if isAnswered(serverRequestID, in: session.localSessionID) { return }
+            if isAnswered(serverRequestID, in: session.localSessionID) { throw HarnessRequestAlreadyAnswered() }
             throw HarnessAdapterError.invalidProviderEvent(
                 "Unknown or already-resolved Codex server request"
             )
@@ -610,10 +611,7 @@ actor CodexAdapter: HarnessAdapter, CodexCapabilityProviding, CodexPresentationP
                 "Response does not match Codex server request method (context.method)"
             )
         }
-        try await transport.sendResponse(
-            CodexRPCResponse(id: context.rpcID, result: result)
-        )
-        serverRequestContexts.removeValue(forKey: serverRequestID)
+        try await answer(serverRequestID, with: result, context: context)
         var state = presentationStateByLocalSessionID[session.localSessionID] ?? .empty
         if taskReducer.resolveServerRequest(
             id: serverRequestID,
@@ -623,6 +621,20 @@ actor CodexAdapter: HarnessAdapter, CodexCapabilityProviding, CodexPresentationP
             publish(state, for: session.localSessionID)
         }
         emitPostServerResponseStatus(for: session.localSessionID)
+    }
+
+    private func answer(_ requestID: String, with result: JSONValue, context: ApprovalContext) async throws {
+        serverRequestContexts.removeValue(forKey: requestID)
+        answeringRequestIDs.insert(requestID)
+        defer { answeringRequestIDs.remove(requestID) }
+        do {
+            try await transport.sendResponse(CodexRPCResponse(id: context.rpcID, result: result))
+        } catch {
+            if !transportEnded, handles[context.localSessionID] != nil, serverRequestContexts[requestID] == nil {
+                serverRequestContexts[requestID] = context
+            }
+            throw error
+        }
     }
 
     static func stopAnswer(for method: String) -> CodexServerRequestResponse? {
@@ -643,10 +655,9 @@ actor CodexAdapter: HarnessAdapter, CodexCapabilityProviding, CodexPresentationP
             .sorted { $0.key < $1.key }
         var declined = false
         for (requestID, context) in pending {
-            guard let result = Self.stopAnswer(for: context.method)?.result(for: context.method),
-                  (try? await transport.sendResponse(CodexRPCResponse(id: context.rpcID, result: result))) != nil
-            else { continue }
-            serverRequestContexts.removeValue(forKey: requestID)
+            guard serverRequestContexts[requestID] != nil,
+                  let result = Self.stopAnswer(for: context.method)?.result(for: context.method),
+                  (try? await answer(requestID, with: result, context: context)) != nil else { continue }
             var state = presentationStateByLocalSessionID[localSessionID] ?? .empty
             if taskReducer.resolveServerRequest(id: requestID, response: result, in: &state) {
                 publish(state, for: localSessionID)
@@ -949,13 +960,7 @@ actor CodexAdapter: HarnessAdapter, CodexCapabilityProviding, CodexPresentationP
             )
         )
         let page = capabilityProjector.recentThreadsPage(from: response.result)
-        let workspacePath = workspaceURL.standardizedFileURL.path(percentEncoded: false)
-        return CodexRecentThreadsPage(
-            threads: page.threads.filter {
-                $0.workspaceURL.standardizedFileURL.path(percentEncoded: false) == workspacePath
-            },
-            nextCursor: page.nextCursor
-        )
+        return CodexRecentThreadsPage(threads: page.threads.filter { $0.isIn(workspaceURL) }, nextCursor: page.nextCursor)
     }
 
     func interactiveThreadsPage(cursor: String?, limit: Int64) async throws -> CodexRecentThreadsPage {
@@ -990,13 +995,7 @@ actor CodexAdapter: HarnessAdapter, CodexCapabilityProviding, CodexPresentationP
             )
         )
         let page = capabilityProjector.searchPage(from: response.result)
-        let workspacePath = workspaceURL.standardizedFileURL.path(percentEncoded: false)
-        return CodexThreadSearchPage(
-            matches: page.matches.filter {
-                $0.thread.workspaceURL.standardizedFileURL.path(percentEncoded: false) == workspacePath
-            },
-            nextCursor: page.nextCursor
-        )
+        return CodexThreadSearchPage(matches: page.matches.filter { $0.thread.isIn(workspaceURL) }, nextCursor: page.nextCursor)
     }
 
     func searchOccurrences(
